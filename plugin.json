@@ -2,13 +2,13 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "magpie-bridge",
   "displayName": "Magpie Gateway Bridge",
-  "version": "1.2.0",
-  "description": "Connect Antigravity to external LLM providers on your local Magpie gateway via low-latency MCP tools, parallel model council, and subagents while keeping native AGY login ToS-safe.",
+  "version": "2.0.0",
+  "description": "Connect Antigravity to external LLM providers on your local Magpie gateway with DAG multi-worker swarms, inter-agent @mention boards, isolated git worktrees, and an interactive MCP App Swarm Board UI while keeping native AGY login ToS-safe.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "列出本地 Magpie 网关当前可用的所有外部供应商模型与推理档位",
-    "让 Magpie 上的 GPT-6.2 Sol 和 Claude Opus 5.5 并行审查当前工作区代码",
-    "使用 Magpie 中的 Codex 模型分析架构方案并与当前原生模型对比"
+    "打开 Magpie Swarm Board 并用 GPT-6.2 Astra 与 Claude Opus 5.5 编排开发和验收任务",
+    "让 Magpie 上的 GPT-6.2 Sol 和 Claude Opus 5.5 并行审查当前工作区代码"
   ],
   "author": {
     "name": "creep-crow",
@@ -21,6 +21,9 @@
     "magpie",
     "gateway",
     "multi-model",
+    "swarm",
+    "mcp-app",
+    "worktree",
     "codex",
     "claude",
     "council",

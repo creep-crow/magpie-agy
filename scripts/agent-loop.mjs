@@ -24,6 +24,7 @@ const IGNORED_DIRS = new Set([
 
 const SENSITIVE_BASENAME_RE = /^\.env(?:\..+)?$/i;
 const MAX_SHELL_OUTPUT_CHARS = 16_000;
+const READ_ONLY_BUILTIN_TOOLS = new Set(["read_files_batch", "read_file", "search_text", "list_files"]);
 
 export function canonicalizeExistingPath(targetPath) {
   const abs = path.resolve(targetPath);
@@ -98,10 +99,22 @@ export async function walkWorkspaceFiles(rootDir, currentDir, out, maxEntries = 
   }
 }
 
-export function runBoundedShellCommand(command, cwd, timeoutSec = 60) {
+export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = null) {
   const effectiveTimeoutMs = Math.max(2, Math.min(180, Number(timeoutSec) || 60)) * 1000;
   return new Promise((resolve) => {
     const startedAt = Date.now();
+    if (signal?.aborted) {
+      resolve({
+        exitCode: 130,
+        timedOut: false,
+        aborted: true,
+        durationMs: 0,
+        stdout: "",
+        stderr: "Command cancelled."
+      });
+      return;
+    }
+
     const isWin = process.platform === "win32";
     const child = isWin
       ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
@@ -117,6 +130,7 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60) {
     let stdout = "";
     let stderr = "";
     let timedOut = false;
+    let aborted = false;
 
     const appendBounded = (prev, chunk) => {
       if (prev.length >= MAX_SHELL_OUTPUT_CHARS) return prev;
@@ -133,21 +147,41 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60) {
       stderr = appendBounded(stderr, c);
     });
 
-    const timer = setTimeout(() => {
-      timedOut = true;
+    const killChild = () => {
       try {
         child.kill("SIGKILL");
       } catch {
         // ignore
       }
+    };
+
+    const onAbort = () => {
+      aborted = true;
+      killChild();
+    };
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killChild();
     }, effectiveTimeoutMs);
     timer.unref?.();
 
-    child.on("error", (err) => {
+    const cleanup = () => {
       clearTimeout(timer);
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
+    child.on("error", (err) => {
+      cleanup();
       resolve({
         exitCode: -1,
         timedOut: false,
+        aborted,
         durationMs: Date.now() - startedAt,
         stdout,
         stderr: `${stderr}\nSpawn error: ${err.message}`.trim()
@@ -155,10 +189,11 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60) {
     });
 
     child.on("close", (code) => {
-      clearTimeout(timer);
+      cleanup();
       resolve({
-        exitCode: timedOut ? 124 : (code ?? -1),
+        exitCode: aborted ? 130 : timedOut ? 124 : (code ?? -1),
         timedOut,
+        aborted,
         durationMs: Date.now() - startedAt,
         stdout: stdout.trim(),
         stderr: stderr.trim()
@@ -167,7 +202,7 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60) {
   });
 }
 
-function buildAgentToolSpecs(allowWrite, allowShell) {
+export function buildAgentToolSpecs(allowWrite, allowShell, extraTools = []) {
   const specs = [
     {
       type: "function",
@@ -323,6 +358,14 @@ function buildAgentToolSpecs(allowWrite, allowShell) {
     });
   }
 
+  if (Array.isArray(extraTools) && extraTools.length > 0) {
+    for (const tool of extraTools) {
+      if (tool && typeof tool === "object") {
+        specs.push(tool);
+      }
+    }
+  }
+
   return specs;
 }
 
@@ -344,7 +387,7 @@ async function readSingleConfinedSlice(rawPath, startLineArg, endLineArg, worksp
   return `File: ${rel} (showing lines ${start}-${end} of ${lines.length})\n${body}`;
 }
 
-async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, allowShell, tracker) {
+async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, allowShell, tracker, signal = null) {
   if (name === "read_files_batch") {
     const specs = Array.isArray(args.specs) ? args.specs.slice(0, 8) : [];
     if (specs.length === 0) return "Error: specs must be a non-empty array.";
@@ -507,11 +550,11 @@ async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, allow
     const execCwd = args.subDir
       ? resolveConfinedPath(args.subDir, workspaceRoot, false)
       : workspaceRoot;
-    const res = await runBoundedShellCommand(cmd, execCwd, args.timeoutSec || 60);
+    const res = await runBoundedShellCommand(cmd, execCwd, args.timeoutSec || 60, signal);
     tracker.commandsRun.push({ command: cmd, exitCode: res.exitCode, durationMs: res.durationMs });
     return [
       `Command: ${cmd}`,
-      `Exit code: ${res.exitCode}${res.timedOut ? " (TIMED OUT)" : ""} (${(res.durationMs / 1000).toFixed(2)}s)`,
+      `Exit code: ${res.exitCode}${res.timedOut ? " (TIMED OUT)" : ""}${res.aborted ? " (CANCELLED)" : ""} (${(res.durationMs / 1000).toFixed(2)}s)`,
       res.stdout ? `STDOUT:\n${res.stdout}` : null,
       res.stderr ? `STDERR:\n${res.stderr}` : null
     ]
@@ -522,15 +565,55 @@ async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, allow
   return `Error: unknown tool "${name}".`;
 }
 
-export async function runMagpieAgentTask(params = {}, env = process.env) {
+function raceWithSignal(promise, signal) {
+  if (!signal) return promise;
+  if (signal.aborted) {
+    promise.catch(() => {});
+    const err = new Error("Aborted");
+    err.name = "AbortError";
+    return Promise.reject(err);
+  }
+  return new Promise((resolve, reject) => {
+    const onAbort = () => {
+      const err = new Error("Aborted");
+      err.name = "AbortError";
+      reject(err);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (val) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(val);
+      },
+      (err) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(err);
+      }
+    );
+  });
+}
+
+/**
+ * Creates a reusable multi-turn Magpie agent actor whose `messages[]` array and tracker
+ * persist across wakeups (keeping upstream prompt caches hot), with optional extraTools
+ * and toolExecutor hooks for swarm board/workflow integration.
+ */
+export async function createMagpieAgentActor(params = {}, env = process.env) {
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
   const workspaceRoot = canonicalizeExistingPath(params.workspaceRoot || process.cwd());
   const allowWrite = Boolean(params.allowWrite);
   const allowShell = Boolean(params.allowShell);
   const verifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
-  const maxSteps = Math.max(1, Math.min(30, Number(params.maxSteps) || 12));
+  const defaultMaxSteps = Math.max(1, Math.min(30, Number(params.maxSteps) || 12));
+  const extraTools = Array.isArray(params.extraTools) ? params.extraTools : [];
+  const toolExecutor = typeof params.toolExecutor === "function" ? params.toolExecutor : null;
+  const extraToolNames = new Set(
+    extraTools
+      .map((t) => t?.function?.name || t?.name)
+      .filter((n) => typeof n === "string" && n.length > 0)
+  );
 
-  const prelistedFiles = Array.isArray(params.prelistedFiles) ? params.prelistedFiles : [];
+  const prelistedFiles = Array.isArray(params.prelistedFiles) ? [...params.prelistedFiles] : [];
   const shouldWalk = prelistedFiles.length === 0;
 
   const confinedSeedSpecs = Array.isArray(params.seedFiles)
@@ -560,7 +643,7 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
     throw new Error(`Model "${resolved.modelId}" does not advertise tool_call support.`);
   }
 
-  const tools = buildAgentToolSpecs(allowWrite, allowShell);
+  const tools = buildAgentToolSpecs(allowWrite, allowShell, extraTools);
   const systemPrompt = [
     `You are an autonomous coding & engineering agent running directly on ${resolved.modelId} via Magpie Gateway.`,
     `Workspace root: ${workspaceRoot}`,
@@ -574,22 +657,7 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
     .filter(Boolean)
     .join("\n\n");
 
-  const initialSections = [];
-  if (prelistedFiles.length > 0) {
-    initialSections.push(
-      `## Pre-Indexed Workspace Files (${prelistedFiles.length}${prelistedFiles.length >= 100 ? "+" : ""})\n` +
-        prelistedFiles.join("\n")
-    );
-  }
-  if (seededContext.textBlocks.length > 0) {
-    initialSections.push("## Pre-Loaded Seed Files\n\n" + seededContext.textBlocks.join("\n\n"));
-  }
-  initialSections.push("## Task\n" + String(params.task || "").trim());
-
-  const messages = [
-    { role: "system", content: systemPrompt },
-    { role: "user", content: initialSections.join("\n\n") }
-  ];
+  const messages = [{ role: "system", content: systemPrompt }];
 
   const tracker = {
     filesRead: new Set(),
@@ -599,147 +667,389 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
     dirtySinceVerify: false,
     verifyResult: null,
     totalPromptTokens: 0,
-    totalCompletionTokens: 0
+    totalCompletionTokens: 0,
+    turnsExecuted: 0
   };
 
-  const startedAt = Date.now();
-  let finalAnswer = "";
-  let exhaustedSteps = true;
-  let verifyAttempts = 0;
+  let injectedInitialContext = false;
 
-  for (let step = 1; step <= maxSteps; step++) {
-    const turn = await invokeMagpieRaw({
-      config: cfg,
-      allowedModels,
-      modelId: resolved.modelId,
-      modelMeta: resolved.meta,
-      messages,
-      tools,
-      reasoningEffort: params.reasoningEffort,
-      serviceTier: params.serviceTier,
-      maxTokens: params.maxTokens,
-      endpoint: "chat"
-    });
+  const actor = {
+    cfg,
+    allowedModels,
+    resolvedModel: resolved.modelId,
+    provider: resolved.meta?.owned_by || resolved.modelId.split("/")[0] || "unknown",
+    modelMeta: resolved.meta,
+    workspaceRoot,
+    allowWrite,
+    allowShell,
+    verifyCommand,
+    tools,
+    messages,
+    tracker,
 
-    tracker.totalPromptTokens += Number(turn.usage?.prompt_tokens || 0);
-    tracker.totalCompletionTokens += Number(turn.usage?.completion_tokens || 0);
+    getStats() {
+      return {
+        resolvedModel: resolved.modelId,
+        provider: resolved.meta?.owned_by || resolved.modelId.split("/")[0] || "unknown",
+        allowWrite,
+        allowShell,
+        stepsExecuted: tracker.stepLogs.length,
+        filesRead: Array.from(tracker.filesRead),
+        filesModified: Array.from(tracker.filesModified),
+        commandsRun: [...tracker.commandsRun],
+        verifyResult: tracker.verifyResult,
+        stepLogs: [...tracker.stepLogs],
+        totalPromptTokens: tracker.totalPromptTokens,
+        totalCompletionTokens: tracker.totalCompletionTokens
+      };
+    },
 
-    if (!turn.toolCalls || turn.toolCalls.length === 0) {
-      // Auto-run verifyCommand once edits were made and give the model a self-heal turn on failure
-      if (verifyCommand && (tracker.dirtySinceVerify || verifyAttempts === 0) && verifyAttempts < 2 && step < maxSteps) {
-        verifyAttempts++;
-        const vRes = await runBoundedShellCommand(verifyCommand, workspaceRoot, 90);
-        tracker.verifyResult = { command: verifyCommand, ...vRes };
-        tracker.commandsRun.push({ command: verifyCommand, exitCode: vRes.exitCode, durationMs: vRes.durationMs });
-        tracker.dirtySinceVerify = false;
+    async runVerification(customCommand = null, signal = null) {
+      const cmd = typeof customCommand === "string" && customCommand.trim()
+        ? customCommand.trim()
+        : verifyCommand;
+      if (!cmd) return null;
+      const vRes = await runBoundedShellCommand(cmd, workspaceRoot, 90, signal);
+      tracker.verifyResult = { command: cmd, ...vRes };
+      tracker.commandsRun.push({ command: cmd, exitCode: vRes.exitCode, durationMs: vRes.durationMs });
+      tracker.dirtySinceVerify = false;
+      return tracker.verifyResult;
+    },
 
-        if (vRes.exitCode !== 0) {
-          messages.push({ role: "assistant", content: turn.content || "" });
+    async runTurn(userPrompt, turnOptions = {}) {
+      const startedAt = Date.now();
+      const signal = turnOptions.signal || params.signal || null;
+      const shouldStop = () => Boolean(signal?.aborted || turnOptions.shouldStop?.());
+      const turnMaxSteps = Math.max(1, Math.min(30, Number(turnOptions.maxSteps) || defaultMaxSteps));
+      const turnToolExecutor =
+        typeof turnOptions.toolExecutor === "function" ? turnOptions.toolExecutor : toolExecutor;
+      const skipAutoVerify =
+        typeof turnOptions.skipAutoVerify === "function"
+          ? turnOptions.skipAutoVerify
+          : () => Boolean(turnOptions.skipAutoVerify);
+      const onProgress = typeof turnOptions.onProgress === "function" ? turnOptions.onProgress : null;
+
+      if (shouldStop()) {
+        return {
+          ...actor.getStats(),
+          exhaustedSteps: false,
+          stopped: true,
+          finishedViaTool: false,
+          latencyMs: 0,
+          finalAnswer: ""
+        };
+      }
+
+      const sections = [];
+      if (!injectedInitialContext) {
+        injectedInitialContext = true;
+        if (prelistedFiles.length > 0) {
+          sections.push(
+            `## Pre-Indexed Workspace Files (${prelistedFiles.length}${prelistedFiles.length >= 100 ? "+" : ""})\n` +
+              prelistedFiles.join("\n")
+          );
+        }
+        if (seededContext.textBlocks.length > 0) {
+          sections.push("## Pre-Loaded Seed Files\n\n" + seededContext.textBlocks.join("\n\n"));
+        }
+        sections.push("## Task\n" + String(userPrompt || "").trim());
+      } else {
+        sections.push(String(userPrompt || "").trim());
+      }
+
+      messages.push({ role: "user", content: sections.join("\n\n") });
+      tracker.turnsExecuted++;
+
+      let finalAnswer = "";
+      let exhaustedSteps = true;
+      let stopped = false;
+      let finishedViaTool = false;
+      let verifyAttempts = 0;
+
+      for (let step = 1; step <= turnMaxSteps; step++) {
+        if (shouldStop()) {
+          stopped = true;
+          exhaustedSteps = false;
+          break;
+        }
+
+        let turn;
+        try {
+          turn = await raceWithSignal(
+            invokeMagpieRaw({
+              config: cfg,
+              allowedModels,
+              modelId: resolved.modelId,
+              modelMeta: resolved.meta,
+              messages,
+              tools,
+              reasoningEffort: params.reasoningEffort,
+              serviceTier: params.serviceTier,
+              maxTokens: params.maxTokens,
+              endpoint: "chat"
+            }),
+            signal
+          );
+        } catch (err) {
+          if (err?.name === "AbortError" || shouldStop()) {
+            stopped = true;
+            exhaustedSteps = false;
+            break;
+          }
+          throw err;
+        }
+
+        tracker.totalPromptTokens += Number(turn.usage?.prompt_tokens || 0);
+        tracker.totalCompletionTokens += Number(turn.usage?.completion_tokens || 0);
+
+        if (shouldStop()) {
+          stopped = true;
+          exhaustedSteps = false;
+          break;
+        }
+
+        if (!turn.toolCalls || turn.toolCalls.length === 0) {
+          // Auto-run verifyCommand once edits were made and give the model a self-heal turn on failure
+          if (
+            !skipAutoVerify() &&
+            verifyCommand &&
+            (tracker.dirtySinceVerify || verifyAttempts === 0) &&
+            verifyAttempts < 2 &&
+            step < turnMaxSteps
+          ) {
+            verifyAttempts++;
+            const vRes = await actor.runVerification(null, signal);
+            onProgress?.(actor.getStats());
+
+            if (shouldStop()) {
+              stopped = true;
+              exhaustedSteps = false;
+              break;
+            }
+
+            if (vRes && vRes.exitCode !== 0) {
+              messages.push({ role: "assistant", content: turn.content || "" });
+              messages.push({
+                role: "user",
+                content: [
+                  `Automated verification failed (exit code ${vRes.exitCode}) for \`${verifyCommand}\`. Fix the issue and re-verify:`,
+                  vRes.stdout ? `STDOUT:\n${vRes.stdout}` : null,
+                  vRes.stderr ? `STDERR:\n${vRes.stderr}` : null
+                ]
+                  .filter(Boolean)
+                  .join("\n\n")
+              });
+              continue;
+            }
+          }
+
+          finalAnswer = turn.content || "(No text output returned by model.)";
+          messages.push({ role: "assistant", content: finalAnswer });
+          exhaustedSteps = false;
+          onProgress?.(actor.getStats());
+          break;
+        }
+
+        messages.push({
+          role: "assistant",
+          content: turn.assistantMessage?.content ?? null,
+          tool_calls: turn.toolCalls
+        });
+
+        // Parse tool calls preserving original indices so tool_call_id response order matches
+        const parsedCalls = turn.toolCalls.map((tc, index) => {
+          const fnName = tc.function?.name || "unknown";
+          let parsedArgs = {};
+          try {
+            parsedArgs = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+          } catch (err) {
+            parsedArgs = { __parseError: err.message };
+          }
+          return { index, tc, fnName, parsedArgs };
+        });
+
+        const resultsByIndex = new Array(parsedCalls.length);
+        let stopTurnRequested = false;
+        let toolFinalAnswer = "";
+
+        const runOneCall = async (item) => {
+          const { index, tc, fnName, parsedArgs } = item;
+          let toolOutput;
+          if (parsedArgs.__parseError) {
+            toolOutput = `Error parsing JSON tool arguments: ${parsedArgs.__parseError}`;
+          } else if (shouldStop()) {
+            toolOutput = "Cancelled: swarm stopped.";
+          } else {
+            try {
+              let handled = false;
+              if (turnToolExecutor && extraToolNames.has(fnName)) {
+                const customRes = await turnToolExecutor(fnName, parsedArgs, {
+                  actor,
+                  step,
+                  maxSteps: turnMaxSteps,
+                  tracker,
+                  signal
+                });
+                if (customRes !== undefined) {
+                  handled = true;
+                  if (typeof customRes === "string") {
+                    toolOutput = customRes;
+                  } else if (customRes && typeof customRes === "object") {
+                    toolOutput = String(customRes.output ?? "");
+                    if (customRes.stopTurn) {
+                      stopTurnRequested = true;
+                      if (typeof customRes.finalAnswer === "string" && customRes.finalAnswer.trim()) {
+                        toolFinalAnswer = customRes.finalAnswer.trim();
+                      }
+                    }
+                  } else {
+                    toolOutput = String(customRes ?? "");
+                  }
+                }
+              }
+
+              if (!handled) {
+                toolOutput = await executeAgentToolCall(
+                  fnName,
+                  parsedArgs,
+                  workspaceRoot,
+                  allowWrite,
+                  allowShell,
+                  tracker,
+                  signal
+                );
+              }
+            } catch (err) {
+              toolOutput = `Tool error: ${err instanceof Error ? err.message : String(err)}`;
+            }
+          }
+
+          resultsByIndex[index] = {
+            id: tc.id,
+            fnName,
+            summary: JSON.stringify(parsedArgs).slice(0, 140),
+            content: String(toolOutput ?? "").slice(0, 24_000)
+          };
+        };
+
+        // Run read-only workspace tools in parallel, then mutating workspace tools sequentially,
+        // then custom/extra lifecycle tools (e.g. board_post, finish_task) sequentially so writes
+        // always complete before board notifications and verifyCommand checks!
+        const readCalls = parsedCalls.filter(
+          (c) => READ_ONLY_BUILTIN_TOOLS.has(c.fnName) && !extraToolNames.has(c.fnName)
+        );
+        const mutatingWorkspaceCalls = parsedCalls.filter(
+          (c) => !READ_ONLY_BUILTIN_TOOLS.has(c.fnName) && !extraToolNames.has(c.fnName)
+        );
+        const customCalls = parsedCalls.filter((c) => extraToolNames.has(c.fnName));
+
+        if (readCalls.length > 0) {
+          await Promise.all(readCalls.map((c) => runOneCall(c)));
+        }
+        for (const c of mutatingWorkspaceCalls) {
+          await runOneCall(c);
+        }
+        for (const c of customCalls) {
+          await runOneCall(c);
+        }
+
+        for (const tr of resultsByIndex) {
+          tracker.stepLogs.push({ step, tool: tr.fnName, summary: tr.summary });
           messages.push({
-            role: "user",
-            content: [
-              `Automated verification failed (exit code ${vRes.exitCode}) for \`${verifyCommand}\`. Fix the issue and re-verify:`,
-              vRes.stdout ? `STDOUT:\n${vRes.stdout}` : null,
-              vRes.stderr ? `STDERR:\n${vRes.stderr}` : null
-            ]
-              .filter(Boolean)
-              .join("\n\n")
+            role: "tool",
+            tool_call_id: tr.id,
+            content: tr.content
           });
-          continue;
+        }
+
+        onProgress?.(actor.getStats());
+
+        if (shouldStop()) {
+          stopped = true;
+          exhaustedSteps = false;
+          break;
+        }
+
+        if (stopTurnRequested) {
+          finalAnswer = toolFinalAnswer || "Task completed.";
+          // Close the tool turn cleanly with an assistant text message so future wakeup
+          // user messages maintain strict role alternation across OpenAI/Claude/Gemini proxies.
+          messages.push({ role: "assistant", content: finalAnswer });
+          exhaustedSteps = false;
+          finishedViaTool = true;
+          break;
         }
       }
 
-      finalAnswer = turn.content || "(No text output returned by model.)";
-      exhaustedSteps = false;
-      break;
-    }
-
-    messages.push({
-      role: "assistant",
-      content: turn.assistantMessage?.content ?? null,
-      tool_calls: turn.toolCalls
-    });
-
-    const toolResults = await Promise.all(
-      turn.toolCalls.map(async (tc) => {
-        const fnName = tc.function?.name || "unknown";
-        let parsedArgs = {};
+      if (!stopped && exhaustedSteps && !finalAnswer) {
+        messages.push({
+          role: "user",
+          content: "Step budget reached. Summarize your findings and actions completed so far concisely."
+        });
         try {
-          parsedArgs = tc.function?.arguments ? JSON.parse(tc.function.arguments) : {};
+          const wrapTurn = await raceWithSignal(
+            invokeMagpieRaw({
+              config: cfg,
+              allowedModels,
+              modelId: resolved.modelId,
+              modelMeta: resolved.meta,
+              messages,
+              reasoningEffort: params.reasoningEffort,
+              serviceTier: params.serviceTier,
+              endpoint: "chat"
+            }),
+            signal
+          );
+          tracker.totalPromptTokens += Number(wrapTurn.usage?.prompt_tokens || 0);
+          tracker.totalCompletionTokens += Number(wrapTurn.usage?.completion_tokens || 0);
+          finalAnswer = wrapTurn.content || "(Step limit reached.)";
+          messages.push({ role: "assistant", content: finalAnswer });
         } catch (err) {
-          parsedArgs = { __parseError: err.message };
-        }
-
-        let toolOutput;
-        if (parsedArgs.__parseError) {
-          toolOutput = `Error parsing JSON tool arguments: ${parsedArgs.__parseError}`;
-        } else {
-          try {
-            toolOutput = await executeAgentToolCall(
-              fnName,
-              parsedArgs,
-              workspaceRoot,
-              allowWrite,
-              allowShell,
-              tracker
-            );
-          } catch (err) {
-            toolOutput = `Tool error: ${err instanceof Error ? err.message : String(err)}`;
+          if (err?.name === "AbortError" || shouldStop()) {
+            stopped = true;
+          } else {
+            finalAnswer = "(Step limit reached.)";
           }
         }
+        onProgress?.(actor.getStats());
+      }
 
-        return {
-          id: tc.id,
-          fnName,
-          summary: JSON.stringify(parsedArgs).slice(0, 140),
-          content: String(toolOutput).slice(0, 24_000)
-        };
-      })
-    );
-
-    for (const tr of toolResults) {
-      tracker.stepLogs.push({ step, tool: tr.fnName, summary: tr.summary });
-      messages.push({
-        role: "tool",
-        tool_call_id: tr.id,
-        content: tr.content
-      });
+      return {
+        ...actor.getStats(),
+        exhaustedSteps,
+        stopped,
+        finishedViaTool,
+        latencyMs: Date.now() - startedAt,
+        finalAnswer
+      };
     }
-  }
+  };
 
-  if (exhaustedSteps && !finalAnswer) {
-    messages.push({
-      role: "user",
-      content: "Step budget reached. Summarize your findings and actions completed so far concisely."
-    });
-    const wrapTurn = await invokeMagpieRaw({
-      config: cfg,
-      allowedModels,
-      modelId: resolved.modelId,
-      modelMeta: resolved.meta,
-      messages,
-      reasoningEffort: params.reasoningEffort,
-      serviceTier: params.serviceTier,
-      endpoint: "chat"
-    });
-    finalAnswer = wrapTurn.content || "(Step limit reached.)";
-  }
+  return actor;
+}
+
+export async function runMagpieAgentTask(params = {}, env = process.env) {
+  const actor = await createMagpieAgentActor(params, env);
+  const res = await actor.runTurn(params.task, {
+    maxSteps: params.maxSteps,
+    signal: params.signal
+  });
 
   return {
-    resolvedModel: resolved.modelId,
-    provider: resolved.meta?.owned_by || resolved.modelId.split("/")[0] || "unknown",
-    allowWrite,
-    allowShell,
-    stepsExecuted: tracker.stepLogs.length,
-    exhaustedSteps,
-    filesRead: Array.from(tracker.filesRead),
-    filesModified: Array.from(tracker.filesModified),
-    commandsRun: tracker.commandsRun,
-    verifyResult: tracker.verifyResult,
-    stepLogs: tracker.stepLogs,
-    totalPromptTokens: tracker.totalPromptTokens,
-    totalCompletionTokens: tracker.totalCompletionTokens,
-    latencyMs: Date.now() - startedAt,
-    finalAnswer
+    resolvedModel: res.resolvedModel,
+    provider: res.provider,
+    allowWrite: res.allowWrite,
+    allowShell: res.allowShell,
+    stepsExecuted: res.stepsExecuted,
+    exhaustedSteps: res.exhaustedSteps,
+    filesRead: res.filesRead,
+    filesModified: res.filesModified,
+    commandsRun: res.commandsRun,
+    verifyResult: res.verifyResult,
+    stepLogs: res.stepLogs,
+    totalPromptTokens: res.totalPromptTokens,
+    totalCompletionTokens: res.totalCompletionTokens,
+    latencyMs: res.latencyMs,
+    finalAnswer: res.finalAnswer
   };
 }

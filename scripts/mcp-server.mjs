@@ -17,11 +17,26 @@ import {
   warmupMagpieGateway
 } from "./magpie-client.mjs";
 import { runMagpieAgentTask } from "./agent-loop.mjs";
-import { runMagpieSwarm } from "./swarm-runner.mjs";
+import {
+  startMagpieSwarm,
+  getMagpieSwarmSnapshot,
+  listMagpieSwarms,
+  postToMagpieSwarm,
+  stopMagpieSwarm,
+  mergeMagpieSwarmWorktrees
+} from "./swarm-engine.mjs";
 
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_NAME = "magpie-bridge";
-const SERVER_VERSION = "1.2.0";
+const SERVER_VERSION = "2.0.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
+
+const UI_RESOURCE_URI = "ui://magpie/swarm.html";
+const UI_RESOURCE_MIME = "text/html;profile=mcp-app";
+const DEFAULT_UI_HTML_PATH = path.resolve(__dirname, "..", "assets", "swarm-ui.html");
+const MAX_UI_HTML_BYTES = 10 * 1024 * 1024;
+const MAX_STRUCTURED_SNAPSHOT_BYTES = 450 * 1024;
+const MAX_SWARM_LIST_ITEMS = 50;
 
 function normalizeStringArrayArg(val) {
   if (val === undefined || val === null) return [];
@@ -56,6 +71,140 @@ function normalizeObjectArrayArg(val, fieldName) {
     if (Array.isArray(parsed)) return parsed;
   }
   throw new Error(`'${fieldName}' must be an array of objects (or JSON array string).`);
+}
+
+function normalizeRecipients(rawTo) {
+  const items = normalizeStringArrayArg(rawTo);
+  if (items.length === 0) return ["@all"];
+  return items.map((r) => (r.startsWith("@") ? r : `@${r}`));
+}
+
+function normalizeWorkerDefinitions(rawWorkers) {
+  const workers = normalizeObjectArrayArg(rawWorkers, "workers");
+  return workers.map((w) => {
+    if (!w || typeof w !== "object") {
+      throw new Error("Each worker entry must be an object with 'name' and 'task'.");
+    }
+    const out = {
+      name: String(w.name || "").trim(),
+      task: String(w.task || "").trim()
+    };
+    if (w.role !== undefined) out.role = String(w.role).trim();
+    if (w.model !== undefined) out.model = w.model;
+    if (w.dependsOn !== undefined) out.dependsOn = normalizeStringArrayArg(w.dependsOn);
+    if (w.workspaceRoot !== undefined) out.workspaceRoot = w.workspaceRoot;
+    if (w.seedFiles !== undefined) out.seedFiles = normalizeStringArrayArg(w.seedFiles);
+    if (w.allowWrite !== undefined) out.allowWrite = Boolean(w.allowWrite);
+    if (w.allowShell !== undefined) out.allowShell = Boolean(w.allowShell);
+    if (w.isolatedWorktree !== undefined) out.isolatedWorktree = Boolean(w.isolatedWorktree);
+    if (w.verifyCommand !== undefined) out.verifyCommand = w.verifyCommand;
+    if (w.maxSteps !== undefined) out.maxSteps = Number(w.maxSteps);
+    if (w.maxWakeups !== undefined) out.maxWakeups = Number(w.maxWakeups);
+    if (w.reasoningEffort !== undefined) out.reasoningEffort = w.reasoningEffort;
+    if (w.serviceTier !== undefined) out.serviceTier = w.serviceTier;
+    if (w.system !== undefined) out.system = w.system;
+    return out;
+  });
+}
+
+function truncateText(text, maxChars) {
+  if (typeof text !== "string") return text;
+  if (text.length <= maxChars) return text;
+  return `${text.slice(0, Math.max(0, maxChars - 20))}... [truncated]`;
+}
+
+function trimVerifyResult(verifyResult, maxOutputChars) {
+  if (!verifyResult || typeof verifyResult !== "object") return verifyResult;
+  return {
+    ...verifyResult,
+    stdout: typeof verifyResult.stdout === "string" ? truncateText(verifyResult.stdout, maxOutputChars) : verifyResult.stdout,
+    stderr: typeof verifyResult.stderr === "string" ? truncateText(verifyResult.stderr, maxOutputChars) : verifyResult.stderr,
+    output: typeof verifyResult.output === "string" ? truncateText(verifyResult.output, maxOutputChars) : verifyResult.output
+  };
+}
+
+function trimSnapshotForPayload(snapshot, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTES) {
+  if (!snapshot || typeof snapshot !== "object") return snapshot;
+  const serialized = JSON.stringify(snapshot);
+  if (Buffer.byteLength(serialized, "utf8") <= maxBytes) {
+    return snapshot;
+  }
+
+  const stages = [
+    { msgChars: 4000, summaryChars: 4000, verifyChars: 1500, maxBoard: 80, maxFilesRead: 120 },
+    { msgChars: 1600, summaryChars: 1600, verifyChars: 600, maxBoard: 50, maxFilesRead: 50 },
+    { msgChars: 700, summaryChars: 700, verifyChars: 250, maxBoard: 25, maxFilesRead: 25 },
+    { msgChars: 300, summaryChars: 300, verifyChars: 120, maxBoard: 12, maxFilesRead: 10 }
+  ];
+
+  let trimmed = snapshot;
+  for (const s of stages) {
+    const rawBoard = Array.isArray(snapshot.board) ? snapshot.board : [];
+    const slicedBoard = rawBoard.length > s.maxBoard ? rawBoard.slice(-s.maxBoard) : rawBoard;
+    const rawWorkers = Array.isArray(snapshot.workers) ? snapshot.workers : [];
+
+    trimmed = {
+      ...snapshot,
+      board: slicedBoard.map((m) => ({
+        ...m,
+        text: truncateText(String(m?.text ?? ""), s.msgChars)
+      })),
+      workers: rawWorkers.map((w) => ({
+        ...w,
+        filesRead: Array.isArray(w?.filesRead) ? w.filesRead.slice(0, s.maxFilesRead) : [],
+        verifyResult: trimVerifyResult(w?.verifyResult, s.verifyChars),
+        lastSummary: typeof w?.lastSummary === "string" ? truncateText(w.lastSummary, s.summaryChars) : w?.lastSummary,
+        error: typeof w?.error === "string" ? truncateText(w.error, s.summaryChars) : w?.error
+      }))
+    };
+
+    if (Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes) {
+      return trimmed;
+    }
+  }
+
+  return trimmed;
+}
+
+async function buildGatewaySummary() {
+  const cfg = resolveRuntimeConfig();
+  let timer;
+  try {
+    const data = await Promise.race([
+      fetchMagpieModels({ config: cfg, forceRefresh: false }),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Gateway status check timed out")), 2500);
+        timer.unref?.();
+      })
+    ]);
+    clearTimeout(timer);
+    const models = (data.allowedModels || []).map((m) => ({
+      id: m.id,
+      displayName: m.display_name || m.id,
+      provider: m.owned_by || (m.id.includes("/") ? m.id.split("/")[0] : "external"),
+      reasoning: Boolean(m.reasoning),
+      toolCall: Boolean(m.tool_call)
+    }));
+    return {
+      baseUrl: cfg.baseUrl,
+      online: true,
+      defaultModel: cfg.defaultModel,
+      modelCount: models.length,
+      models,
+      aliases: cfg.aliases || {}
+    };
+  } catch (err) {
+    clearTimeout(timer);
+    return {
+      baseUrl: cfg.baseUrl,
+      online: false,
+      defaultModel: cfg.defaultModel,
+      modelCount: 0,
+      models: [],
+      aliases: cfg.aliases || {},
+      error: err instanceof Error ? err.message : String(err)
+    };
+  }
 }
 
 function formatModelsMarkdown({ allowedModels, blockedModels, baseUrl, cached, cacheMode }, filters = {}, cfg) {
@@ -264,41 +413,181 @@ function formatAgentTaskMarkdown(res) {
   return lines.join("\n");
 }
 
-function formatSwarmMarkdown(swarm) {
+function workerStatusIcon(status) {
+  switch (status) {
+    case "done":
+      return "✅";
+    case "failed":
+      return "❌";
+    case "working":
+      return "🔄";
+    case "waiting":
+      return "💤";
+    case "stopped":
+      return "⏹️";
+    default:
+      return "⏳";
+  }
+}
+
+function formatRecipientsList(to) {
+  if (Array.isArray(to)) return to.join(", ");
+  if (typeof to === "string" && to.trim()) return to.trim();
+  return "@all";
+}
+
+function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
+  if (!snapshot) {
+    return "# Magpie Swarm\n\n_No active swarm snapshot._";
+  }
+  const workers = Array.isArray(snapshot.workers) ? snapshot.workers : [];
+  const board = Array.isArray(snapshot.board) ? snapshot.board : [];
+  const doneCount = workers.filter((w) => w.status === "done").length;
+  const failedCount = workers.filter((w) => w.status === "failed").length;
+  const activeCount = workers.filter((w) => w.status === "working" || w.status === "waiting").length;
+  const wallSec = ((Number(snapshot.wallTimeMs) || 0) / 1000).toFixed(2);
+
   const lines = [
-    `# Magpie Native Parallel Swarm (${swarm.succeeded}/${swarm.totalWorkers} workers succeeded in ${(swarm.wallTimeMs / 1000).toFixed(2)}s)`,
-    ""
-  ];
-  if (swarm.overlappingFiles?.length > 0) {
+    `# Magpie Swarm: ${snapshot.title || "Untitled Swarm"} (\`${snapshot.swarmId}\`)`,
+    `- **Status**: \`${snapshot.status}\` | **Workers**: ${doneCount}/${workers.length} done${failedCount ? `, ${failedCount} failed` : ""}${activeCount ? `, ${activeCount} active` : ""} | **Wall Time**: ${wallSec}s | **Board**: ${board.length} message(s)`,
+    snapshot.workspaceRoot ? `- **Workspace**: \`${snapshot.workspaceRoot}\`` : null
+  ].filter(Boolean);
+
+  if (opts.headerNote) {
+    lines.push(`> ${opts.headerNote}`);
+  }
+  if (opts.timedOutWaiting) {
     lines.push(
-      `> ⚠️ **Overlapping file edits detected**: ${swarm.overlappingFiles
-        .map((o) => `\`${o.file}\` (${o.workers.join(", ")})`)
+      `> ⏱️ Wait timeout reached while swarm is still running in the background. Use \`magpie_swarm_control\` (\`action: "status"\`, \`swarmId: "${snapshot.swarmId}"\`) or \`open_magpie_swarm\` to monitor.`
+    );
+  }
+  if (snapshot.overlappingFiles?.length > 0) {
+    lines.push(
+      `> ⚠️ **Overlapping file edits detected**: ${snapshot.overlappingFiles
+        .map((o) => `\`${o.file}\` (${(o.workers || []).join(", ")})`)
         .join("; ")}`
     );
-    lines.push("");
   }
+  if (snapshot.worktreeMergeSummary) {
+    const m = snapshot.worktreeMergeSummary;
+    const statusLabel = m.ok ? "✅ Clean Merge" : "⚠️ Merge Conflicts";
+    const applied = Array.isArray(m.filesApplied) ? m.filesApplied.length : 0;
+    const conflicts = Array.isArray(m.conflicts) ? m.conflicts.length : 0;
+    lines.push(
+      `- **Worktree Merge**: ${statusLabel} (${applied} file(s) applied${conflicts ? `, ${conflicts} conflict(s)` : ""})`
+    );
+  }
+  lines.push("");
 
-  for (const w of swarm.results) {
-    if (!w.ok) {
-      lines.push(`## ❌ Worker \`${w.name}\` (Failed)`);
-      lines.push(`Error: ${w.error}`);
-      lines.push("");
-      continue;
-    }
+  const sortedWorkers = [...workers].sort((a, b) => (a.phase ?? 0) - (b.phase ?? 0));
+  for (const w of sortedWorkers) {
+    const icon = workerStatusIcon(w.status);
+    const phaseLabel = `Phase ${w.phase ?? 0}`;
+    const roleLabel = w.role || "author";
+    const tokens = w.tokens || { prompt: 0, completion: 0 };
     const verifyBadge = w.verifyResult
       ? ` | verify: ${w.verifyResult.exitCode === 0 ? "✅ PASS" : `❌ EXIT ${w.verifyResult.exitCode}`}`
       : "";
+    const wtBadge = w.isolatedWorktree ? " | worktree" : "";
+    const depsStr = Array.isArray(w.dependsOn) && w.dependsOn.length > 0
+      ? ` | deps: ${w.dependsOn.map((d) => `\`${d}\``).join(", ")}`
+      : "";
+
     lines.push(
-      `## ✅ Worker \`${w.name}\` — \`${w.resolvedModel}\` (${(w.latencyMs / 1000).toFixed(2)}s | ${w.stepsExecuted} tool calls | ${w.totalPromptTokens}in/${w.totalCompletionTokens}out${verifyBadge})`
+      `## ${icon} [${phaseLabel}] \`${w.name}\` (${roleLabel}) — \`${w.model || "default"}\` [${w.status}]`
     );
-    if (w.filesModified?.length > 0) {
+    lines.push(
+      `- ${w.stepsExecuted ?? 0} tool call(s) | ${w.wakeups ?? 0} wakeup(s) | ${tokens.prompt ?? 0}in/${tokens.completion ?? 0}out${verifyBadge}${wtBadge}${depsStr}`
+    );
+    if (Array.isArray(w.filesModified) && w.filesModified.length > 0) {
       lines.push(`- **Modified**: ${w.filesModified.map((f) => `\`${f}\``).join(", ")}`);
     }
-    lines.push("");
-    lines.push(w.finalAnswer);
+    if (w.error) {
+      lines.push(`- **Error**: ${truncateText(String(w.error), 1000)}`);
+    }
+    if (w.lastSummary) {
+      lines.push("");
+      lines.push(truncateText(String(w.lastSummary), 2500));
+    }
     lines.push("");
   }
 
+  if (board.length > 0) {
+    const recent = board.slice(-12);
+    const skipped = board.length - recent.length;
+    lines.push(
+      `### Message Board Highlights (${recent.length}/${board.length} message(s)${skipped > 0 ? `, showing latest ${recent.length}` : ""})`
+    );
+    for (const m of recent) {
+      const snippet = truncateText(String(m.text || "").replace(/\s+/g, " ").trim(), 240);
+      lines.push(
+        `- \`#${m.seq}\` [${m.kind || "message"}] **${m.from}** → ${formatRecipientsList(m.to)}: ${snippet}`
+      );
+    }
+    lines.push("");
+  }
+
+  return lines.join("\n").trim();
+}
+
+function formatSwarmBoardMarkdown(snapshot, sinceSeq = 0) {
+  const board = Array.isArray(snapshot.board) ? snapshot.board : [];
+  const filtered = board.filter((m) => Number(m.seq) > sinceSeq);
+  const lines = [
+    `# Magpie Swarm Board: ${snapshot.title || snapshot.swarmId} (\`${snapshot.swarmId}\`)`,
+    `- **Status**: \`${snapshot.status}\` | **Showing**: ${filtered.length} message(s) after \`#${sinceSeq}\` (total ${board.length})`,
+    ""
+  ];
+  if (filtered.length === 0) {
+    lines.push("_No new board messages._");
+    return lines.join("\n");
+  }
+  for (const m of filtered) {
+    lines.push(`### \`#${m.seq}\` [${m.kind || "message"}] **${m.from}** → ${formatRecipientsList(m.to)} (${m.timestamp || ""})`);
+    lines.push(truncateText(String(m.text || ""), 2000));
+    lines.push("");
+  }
+  return lines.join("\n").trim();
+}
+
+function formatSwarmListMarkdown(swarms) {
+  const lines = [`# Magpie Swarms (${swarms.length})`, ""];
+  if (swarms.length === 0) {
+    lines.push("_No Magpie swarms recorded yet. Start one with `magpie_swarm` or open the Swarm Board with `open_magpie_swarm`._");
+    return lines.join("\n");
+  }
+  lines.push("| Swarm ID | Title | Status | Workers | Board | Updated |");
+  lines.push("| :--- | :--- | :--- | :--- | :--- | :--- |");
+  for (const s of swarms.slice(0, MAX_SWARM_LIST_ITEMS)) {
+    lines.push(
+      `| \`${s.swarmId}\` | ${s.title || "Untitled"} | \`${s.status}\` | ${s.doneCount ?? 0}/${s.workerCount ?? 0} | ${s.boardCount ?? 0} | ${s.updatedAt || s.createdAt || ""} |`
+    );
+  }
+  return lines.join("\n");
+}
+
+function formatWorktreeMergeMarkdown(snapshot, mergeResult) {
+  const ok = Boolean(mergeResult?.ok);
+  const mergedWorkers = Array.isArray(mergeResult?.mergedWorkers) ? mergeResult.mergedWorkers : [];
+  const filesApplied = Array.isArray(mergeResult?.filesApplied) ? mergeResult.filesApplied : [];
+  const conflicts = Array.isArray(mergeResult?.conflicts) ? mergeResult.conflicts : [];
+  const lines = [
+    `# Magpie Swarm Worktree Merge (\`${snapshot?.swarmId || "unknown"}\`)`,
+    `- **Result**: ${ok ? "✅ Clean merge succeeded" : "⚠️ Merge blocked by conflicts"}`,
+    mergedWorkers.length > 0 ? `- **Merged Workers**: ${mergedWorkers.map((w) => `\`${w}\``).join(", ")}` : null,
+    filesApplied.length > 0 ? `- **Files Applied (${filesApplied.length})**: ${filesApplied.map((f) => `\`${f}\``).join(", ")}` : "- **Files Applied**: 0"
+  ].filter(Boolean);
+
+  if (conflicts.length > 0) {
+    lines.push("", "### Conflicts");
+    for (const c of conflicts) {
+      if (typeof c === "string") {
+        lines.push(`- ${c}`);
+      } else {
+        lines.push(`- \`${c.file || c.path || "unknown"}\`: ${c.reason || (Array.isArray(c.workers) ? `edited by ${c.workers.join(", ")}` : JSON.stringify(c))}`);
+      }
+    }
+  }
   return lines.join("\n");
 }
 
@@ -340,48 +629,124 @@ async function runDoctorCheck(cfg) {
   }
 }
 
+const SWARM_UI_META = {
+  ui: {
+    resourceUri: UI_RESOURCE_URI
+  }
+};
+
+const OPEN_SWARM_META = {
+  ui: {
+    resourceUri: UI_RESOURCE_URI
+  },
+  "com.google.antigravity/ui": {
+    entrypoints: [
+      { type: "aux_pane", title: "Magpie Swarm" },
+      { type: "global", title: "Magpie Swarm" }
+    ]
+  }
+};
+
+const APP_ONLY_META = {
+  ui: {
+    visibility: ["app"]
+  }
+};
+
 const TOOL_DEFINITIONS = [
   {
     name: "magpie_swarm",
+    title: "Magpie Swarm",
     description:
-      "Spawn 1 to 8 parallel autonomous coding/review/research workers running DIRECTLY on Magpie external model(s) (e.g. 'auto/gpt-6.2-astra', 'auto/gpt-6.2-sol', 'cpa/claude-opus-5-5') with read_files_batch, apply_edits, write_file, optional run_command (allowShell), and automatic verifyCommand self-healing. Eliminates slow AGY Swarm Gemini middleman workers completely.",
+      "Orchestrate 1 to 8 autonomous Magpie external model workers in DAG phases (dependsOn) with roles ('author', 'verifier', 'researcher'), persistent inter-worker @mention message board, optional git worktree isolation (isolatedWorktree + autoMergeWorktrees), background execution, verifyCommand self-healing, and an interactive Swarm Board MCP App UI.",
+    _meta: SWARM_UI_META,
     inputSchema: {
       type: "object",
       properties: {
+        title: { type: "string", description: "Short human-readable title for this swarm run." },
         workers: {
           type: "array",
           items: {
             type: "object",
             properties: {
-              name: { type: "string", description: "Worker name, e.g. 'p0-agent-store'." },
-              task: { type: "string", description: "Clear task instructions and done criteria for this worker." },
+              name: { type: "string", description: "Unique worker name, e.g. 'author', 'verifier', 'api-dev'." },
+              task: { type: "string", description: "Clear task instructions, file ownership, and done criteria." },
+              role: { type: "string", enum: ["author", "verifier", "researcher"], description: "Worker role (default 'author')." },
               model: { type: "string", description: "Optional per-worker Magpie model ID or alias." },
+              dependsOn: { type: "array", items: { type: "string" }, description: "Upstream worker names that must finish before this worker starts." },
               workspaceRoot: { type: "string", description: "Optional per-worker workspace directory override." },
               seedFiles: { type: "array", items: { type: "string" }, description: "Known files/slices pre-loaded into Turn 0." },
               allowWrite: { type: "boolean" },
               allowShell: { type: "boolean" },
-              verifyCommand: { type: "string", description: "Command run after edits to auto-verify & self-heal." },
-              maxSteps: { type: "integer" },
+              isolatedWorktree: { type: "boolean", description: "Run this worker in its own isolated git worktree branch." },
+              verifyCommand: { type: "string", description: "Command run automatically on finish_task / edits to verify & self-heal." },
+              maxSteps: { type: "integer", description: "Max tool rounds per turn/wakeup (1-30)." },
+              maxWakeups: { type: "integer", description: "Max inter-worker @mention wakeups (default 6)." },
               reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
               serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
               system: { type: "string" }
             },
             required: ["name", "task"]
           },
-          description: "1-8 named workers executed concurrently directly on Magpie models."
+          description: "1-8 named workers orchestrated in DAG phases directly on Magpie models."
         },
         model: { type: "string", description: "Default Magpie model ID/alias for all workers." },
         workspaceRoot: { type: "string", description: "Shared workspace directory root." },
         allowWrite: { type: "boolean", description: "Enable apply_edits/edit_file/write_file for workers (default false)." },
         allowShell: { type: "boolean", description: "Enable workspace-confined run_command for workers (default false)." },
+        isolatedWorktree: { type: "boolean", description: "Give writable workers isolated git worktrees (default false)." },
+        autoMergeWorktrees: { type: "boolean", description: "Automatically merge non-conflicting worker worktrees on completion (default false)." },
         verifyCommand: { type: "string", description: "Optional shared verification command." },
         maxSteps: { type: "integer", description: "Per-worker max tool rounds (1-30, default 12)." },
+        maxBoardMessages: { type: "integer", description: "Max board messages before throttling (default 80)." },
         concurrency: { type: "integer", description: "Max parallel workers (1-8, default workers.length)." },
+        background: { type: "boolean", description: "Launch asynchronously and return immediately with swarmId + initial snapshot (default false)." },
+        waitTimeoutSec: { type: "integer", description: "Max seconds to wait when background=false (default 480)." },
         reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
         serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
         system: { type: "string" }
       },
       required: ["workers"]
+    }
+  },
+  {
+    name: "magpie_swarm_control",
+    title: "Magpie Swarm Control",
+    description:
+      "Inspect status, read the message board, send @mention messages to wake workers, list persistent swarms, stop a running swarm, or merge isolated git worktrees.",
+    _meta: SWARM_UI_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        action: {
+          type: "string",
+          enum: ["status", "board", "send", "list", "stop", "merge"],
+          description: "Control action to execute."
+        },
+        swarmId: { type: "string", description: "Target swarm ID (defaults to the most recent swarm if omitted)." },
+        to: { type: "string", description: "Target recipient(s) for action='send', e.g. '@all', '@author', or '@a,@b' (default '@all')." },
+        kind: {
+          type: "string",
+          enum: ["message", "handoff", "review", "fix_request", "system"],
+          description: "Board message kind for action='send' (default 'message')."
+        },
+        text: { type: "string", description: "Message text for action='send'." },
+        sinceSeq: { type: "integer", description: "Return board messages with seq > sinceSeq for action='board'." }
+      },
+      required: ["action"]
+    }
+  },
+  {
+    name: "open_magpie_swarm",
+    title: "Magpie Swarm",
+    description:
+      "Open the interactive Magpie Swarm Board UI (DAG phases, worker status, live @mention message board, worktree merge, and quick launcher). All arguments are optional.",
+    _meta: OPEN_SWARM_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarmId: { type: "string", description: "Optional swarm ID to focus when opening the Swarm Board." }
+      }
     }
   },
   {
@@ -515,8 +880,101 @@ const TOOL_DEFINITIONS = [
         sessionId: { type: "string" }
       }
     }
+  },
+  // App-only UI tools (hidden from model, callable by the MCP App iframe)
+  {
+    name: "magpie_ui_list_swarms",
+    description: "App-only: list Magpie swarms and current gateway model summary for the Swarm UI.",
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {}
+    }
+  },
+  {
+    name: "magpie_ui_get_swarm",
+    description: "App-only: fetch the latest SwarmSnapshot for a given swarmId.",
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarmId: { type: "string" }
+      },
+      required: ["swarmId"]
+    }
+  },
+  {
+    name: "magpie_ui_post_message",
+    description: "App-only: post a message/@mention to a Magpie swarm board from the Swarm UI.",
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarmId: { type: "string" },
+        to: { description: "Target recipient(s): '@all', '@worker', or array of recipients." },
+        text: { type: "string" },
+        kind: { type: "string", enum: ["message", "handoff", "review", "fix_request", "system"] }
+      },
+      required: ["swarmId", "text"]
+    }
+  },
+  {
+    name: "magpie_ui_stop_swarm",
+    description: "App-only: stop a running Magpie swarm from the Swarm UI.",
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarmId: { type: "string" }
+      },
+      required: ["swarmId"]
+    }
+  },
+  {
+    name: "magpie_ui_merge_worktrees",
+    description: "App-only: merge completed isolated git worktrees into workspaceRoot from the Swarm UI.",
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarmId: { type: "string" }
+      },
+      required: ["swarmId"]
+    }
+  },
+  {
+    name: "magpie_ui_start_swarm",
+    description: "App-only: start a new background Magpie swarm from the Swarm UI Quick Launch form.",
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        title: { type: "string" },
+        model: { type: "string" },
+        workspaceRoot: { type: "string" },
+        allowWrite: { type: "boolean" },
+        allowShell: { type: "boolean" },
+        isolatedWorktree: { type: "boolean" },
+        autoMergeWorktrees: { type: "boolean" },
+        verifyCommand: { type: "string" },
+        maxSteps: { type: "integer" },
+        maxBoardMessages: { type: "integer" },
+        concurrency: { type: "integer" },
+        workers: { type: "array", items: { type: "object" } }
+      },
+      required: ["workers"]
+    }
   }
 ];
+
+function extractToolText(res) {
+  if (typeof res === "string") return res;
+  if (res && typeof res.text === "string") return res.text;
+  if (Array.isArray(res?.content)) {
+    return res.content.map((c) => c?.text || "").filter(Boolean).join("\n");
+  }
+  return JSON.stringify(res?.structuredContent ?? res ?? "", null, 2);
+}
 
 class MagpieMcpServer {
   constructor() {
@@ -582,25 +1040,266 @@ class MagpieMcpServer {
     return process.cwd();
   }
 
+  async resolveSwarmId(explicitId) {
+    if (typeof explicitId === "string" && explicitId.trim()) {
+      return explicitId.trim();
+    }
+    const swarms = await listMagpieSwarms(process.env);
+    if (swarms.length > 0 && swarms[0]?.swarmId) {
+      return swarms[0].swarmId;
+    }
+    throw new Error("No Magpie swarms found. Launch one with magpie_swarm first.");
+  }
+
+  async readSwarmUiHtml() {
+    const htmlPath = process.env.MAGPIE_SWARM_UI_HTML?.trim()
+      ? path.resolve(process.env.MAGPIE_SWARM_UI_HTML.trim())
+      : DEFAULT_UI_HTML_PATH;
+    const html = await fsp.readFile(htmlPath, "utf8");
+    const bytes = Buffer.byteLength(html, "utf8");
+    if (!html.trim()) {
+      throw new Error(`Swarm UI HTML at ${htmlPath} is empty.`);
+    }
+    if (bytes > MAX_UI_HTML_BYTES) {
+      throw new Error(`Swarm UI HTML (${bytes} bytes) exceeds 10 MiB MCP App limit.`);
+    }
+    return html;
+  }
+
   async handleToolCall(name, rawArgs = {}) {
     const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
 
     if (name === "magpie_swarm") {
-      const workers = normalizeObjectArrayArg(args.workers, "workers");
-      const swarm = await runMagpieSwarm({
+      const workers = normalizeWorkerDefinitions(args.workers);
+      const swarmParams = {
+        title: args.title,
         workers,
         model: args.model,
         workspaceRoot: this.resolveEffectiveCwd(args.workspaceRoot),
         allowWrite: Boolean(args.allowWrite),
         allowShell: Boolean(args.allowShell),
+        isolatedWorktree: Boolean(args.isolatedWorktree),
+        autoMergeWorktrees: Boolean(args.autoMergeWorktrees),
         verifyCommand: args.verifyCommand,
         maxSteps: args.maxSteps,
+        maxBoardMessages: args.maxBoardMessages,
         concurrency: args.concurrency,
+        background: Boolean(args.background),
+        waitTimeoutSec: args.waitTimeoutSec,
         reasoningEffort: args.reasoningEffort,
         serviceTier: args.serviceTier,
         system: args.system
-      });
-      return formatSwarmMarkdown(swarm);
+      };
+      const { snapshot, timedOutWaiting } = await startMagpieSwarm(swarmParams, process.env);
+      const trimmed = trimSnapshotForPayload(snapshot);
+      return {
+        text: formatSwarmSnapshotMarkdown(snapshot, { timedOutWaiting }),
+        structuredContent: { swarm: trimmed }
+      };
+    }
+
+    if (name === "magpie_swarm_control") {
+      const action = String(args.action || "status").trim().toLowerCase();
+      if (action === "list") {
+        const swarms = await listMagpieSwarms(process.env);
+        return {
+          text: formatSwarmListMarkdown(swarms),
+          structuredContent: { swarms: swarms.slice(0, MAX_SWARM_LIST_ITEMS) }
+        };
+      }
+      if (action === "status") {
+        const swarmId = await this.resolveSwarmId(args.swarmId);
+        const snapshot = await getMagpieSwarmSnapshot(swarmId, process.env);
+        if (!snapshot) throw new Error(`Swarm not found: ${swarmId}`);
+        return {
+          text: formatSwarmSnapshotMarkdown(snapshot),
+          structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
+        };
+      }
+      if (action === "board") {
+        const swarmId = await this.resolveSwarmId(args.swarmId);
+        const snapshot = await getMagpieSwarmSnapshot(swarmId, process.env);
+        if (!snapshot) throw new Error(`Swarm not found: ${swarmId}`);
+        const sinceSeq = Number.isFinite(Number(args.sinceSeq)) ? Number(args.sinceSeq) : 0;
+        return {
+          text: formatSwarmBoardMarkdown(snapshot, sinceSeq),
+          structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
+        };
+      }
+      if (action === "send") {
+        const swarmId = await this.resolveSwarmId(args.swarmId);
+        const text = String(args.text || "").trim();
+        if (!text) throw new Error("'text' is required when action='send'.");
+        const to = normalizeRecipients(args.to);
+        const kind = String(args.kind || "message").trim() || "message";
+        const snapshot = await postToMagpieSwarm(
+          swarmId,
+          { from: "coordinator", to, kind, text },
+          process.env
+        );
+        return {
+          text: formatSwarmSnapshotMarkdown(snapshot, {
+            headerNote: `Posted \`${kind}\` to ${to.join(", ")}.`
+          }),
+          structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
+        };
+      }
+      if (action === "stop") {
+        const swarmId = await this.resolveSwarmId(args.swarmId);
+        const snapshot = await stopMagpieSwarm(swarmId, process.env);
+        return {
+          text: formatSwarmSnapshotMarkdown(snapshot, {
+            headerNote: "Swarm stop requested."
+          }),
+          structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
+        };
+      }
+      if (action === "merge") {
+        const swarmId = await this.resolveSwarmId(args.swarmId);
+        const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, process.env);
+        return {
+          text: formatWorktreeMergeMarkdown(snapshot, mergeResult),
+          structuredContent: {
+            swarm: trimSnapshotForPayload(snapshot),
+            mergeResult
+          }
+        };
+      }
+      throw new Error(`Unknown magpie_swarm_control action "${action}".`);
+    }
+
+    if (name === "open_magpie_swarm") {
+      const [swarms, gateway] = await Promise.all([
+        listMagpieSwarms(process.env),
+        buildGatewaySummary()
+      ]);
+      const requestedId = typeof args.swarmId === "string" && args.swarmId.trim()
+        ? args.swarmId.trim()
+        : null;
+      const targetId = requestedId || swarms[0]?.swarmId || null;
+      const swarm = targetId ? await getMagpieSwarmSnapshot(targetId, process.env) : null;
+      const trimmedSwarm = trimSnapshotForPayload(swarm);
+      const trimmedSwarms = swarms.slice(0, MAX_SWARM_LIST_ITEMS);
+
+      const text = swarm
+        ? [
+            formatSwarmSnapshotMarkdown(swarm),
+            "",
+            `_Gateway: \`${gateway.baseUrl}\` (${gateway.online ? `online, ${gateway.modelCount} external models` : "offline"}) | ${trimmedSwarms.length} recorded swarm(s)._`
+          ].join("\n")
+        : [
+            "# Magpie Swarm Board",
+            `- **Gateway**: \`${gateway.baseUrl}\` (${gateway.online ? `✅ online, ${gateway.modelCount} external models` : "❌ offline"})`,
+            `- **Swarms**: ${trimmedSwarms.length} recorded`,
+            "",
+            "Start a multi-worker DAG swarm via `magpie_swarm` or use the Quick Launch panel inside the Swarm Board UI."
+          ].join("\n");
+
+      return {
+        text,
+        structuredContent: {
+          swarm: trimmedSwarm,
+          swarms: trimmedSwarms,
+          gateway
+        }
+      };
+    }
+
+    // App-only UI tools
+    if (name === "magpie_ui_list_swarms") {
+      const [swarms, gateway] = await Promise.all([
+        listMagpieSwarms(process.env),
+        buildGatewaySummary()
+      ]);
+      const trimmedSwarms = swarms.slice(0, MAX_SWARM_LIST_ITEMS);
+      return {
+        text: `Listed ${trimmedSwarms.length} swarm(s).`,
+        structuredContent: {
+          swarms: trimmedSwarms,
+          gateway
+        }
+      };
+    }
+
+    if (name === "magpie_ui_get_swarm") {
+      const swarmId = String(args.swarmId || "").trim();
+      if (!swarmId) throw new Error("'swarmId' is required.");
+      const swarm = await getMagpieSwarmSnapshot(swarmId, process.env);
+      if (!swarm) throw new Error(`Swarm not found: ${swarmId}`);
+      return {
+        text: `Swarm ${swarm.swarmId}: ${swarm.status}`,
+        structuredContent: { swarm: trimSnapshotForPayload(swarm) }
+      };
+    }
+
+    if (name === "magpie_ui_post_message") {
+      const swarmId = String(args.swarmId || "").trim();
+      const text = String(args.text || "").trim();
+      if (!swarmId) throw new Error("'swarmId' is required.");
+      if (!text) throw new Error("'text' is required.");
+      const to = normalizeRecipients(args.to);
+      const kind = String(args.kind || "message").trim() || "message";
+      const swarm = await postToMagpieSwarm(
+        swarmId,
+        { from: "user", to, kind, text },
+        process.env
+      );
+      return {
+        text: `Posted ${kind} to ${to.join(", ")} in ${swarmId}.`,
+        structuredContent: { swarm: trimSnapshotForPayload(swarm) }
+      };
+    }
+
+    if (name === "magpie_ui_stop_swarm") {
+      const swarmId = String(args.swarmId || "").trim();
+      if (!swarmId) throw new Error("'swarmId' is required.");
+      const swarm = await stopMagpieSwarm(swarmId, process.env);
+      return {
+        text: `Stopped swarm ${swarm.swarmId}.`,
+        structuredContent: { swarm: trimSnapshotForPayload(swarm) }
+      };
+    }
+
+    if (name === "magpie_ui_merge_worktrees") {
+      const swarmId = String(args.swarmId || "").trim();
+      if (!swarmId) throw new Error("'swarmId' is required.");
+      const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, process.env);
+      return {
+        text: formatWorktreeMergeMarkdown(snapshot, mergeResult),
+        structuredContent: {
+          swarm: trimSnapshotForPayload(snapshot),
+          mergeResult
+        }
+      };
+    }
+
+    if (name === "magpie_ui_start_swarm") {
+      const workers = normalizeWorkerDefinitions(args.workers);
+      const { swarmId, snapshot } = await startMagpieSwarm(
+        {
+          title: args.title,
+          workers,
+          model: args.model,
+          workspaceRoot: this.resolveEffectiveCwd(args.workspaceRoot),
+          allowWrite: Boolean(args.allowWrite),
+          allowShell: Boolean(args.allowShell),
+          isolatedWorktree: Boolean(args.isolatedWorktree),
+          autoMergeWorktrees: Boolean(args.autoMergeWorktrees),
+          verifyCommand: args.verifyCommand,
+          maxSteps: args.maxSteps,
+          maxBoardMessages: args.maxBoardMessages,
+          concurrency: args.concurrency,
+          background: true,
+          reasoningEffort: args.reasoningEffort,
+          serviceTier: args.serviceTier,
+          system: args.system
+        },
+        process.env
+      );
+      return {
+        text: `Started background swarm ${swarmId}.`,
+        structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
+      };
     }
 
     if (name === "magpie_list_models") {
@@ -782,10 +1481,10 @@ class MagpieMcpServer {
 
         this.sendResult(id, {
           protocolVersion,
-          capabilities: { tools: {} },
+          capabilities: { tools: {}, resources: {} },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
           instructions:
-            "Use magpie_swarm (parallel external coding workers) or magpie_agent_task (single coding agent with allowWrite+allowShell+verifyCommand) directly on Turn 1 without reading SKILL.md or schema files. Omit reasoningEffort and serviceTier unless explicitly requested."
+            "Use magpie_swarm (DAG phases, inter-worker @mention board, optional isolatedWorktree, MCP App UI), magpie_swarm_control (status/board/send/list/stop/merge), open_magpie_swarm (interactive Swarm Board UI), or magpie_agent_task directly on Turn 1 without reading SKILL.md or schema files. Omit reasoningEffort and serviceTier unless explicitly requested."
         });
         return;
       }
@@ -801,7 +1500,46 @@ class MagpieMcpServer {
       }
 
       if (method === "resources/list") {
-        this.sendResult(id, { resources: [] });
+        this.sendResult(id, {
+          resources: [
+            {
+              uri: UI_RESOURCE_URI,
+              name: "Magpie Swarm Board",
+              description:
+                "Interactive DAG phase board, worker telemetry, worktree merge controls, and live inter-agent @mention message feed for Magpie Swarm.",
+              mimeType: UI_RESOURCE_MIME,
+              _meta: {
+                ui: {
+                  prefersBorder: false
+                }
+              }
+            }
+          ]
+        });
+        return;
+      }
+
+      if (method === "resources/read") {
+        const uri = String(params?.uri || "").trim();
+        if (uri !== UI_RESOURCE_URI) {
+          this.sendError(id, -32602, `Resource not found: ${uri}`);
+          return;
+        }
+        const html = await this.readSwarmUiHtml();
+        this.sendResult(id, {
+          contents: [
+            {
+              uri: UI_RESOURCE_URI,
+              mimeType: UI_RESOURCE_MIME,
+              text: html,
+              _meta: {
+                ui: {
+                  prefersBorder: false
+                }
+              }
+            }
+          ]
+        });
         return;
       }
 
@@ -814,10 +1552,25 @@ class MagpieMcpServer {
         const toolName = params?.name;
         const toolArgs = params?.arguments || {};
         try {
-          const text = await this.handleToolCall(toolName, toolArgs);
-          this.sendResult(id, {
-            content: [{ type: "text", text }]
-          });
+          const result = await this.handleToolCall(toolName, toolArgs);
+          if (typeof result === "string") {
+            this.sendResult(id, {
+              content: [{ type: "text", text: result }]
+            });
+          } else {
+            const payload = {
+              content: Array.isArray(result.content)
+                ? result.content
+                : [{ type: "text", text: String(result.text ?? "") }]
+            };
+            if (result.structuredContent !== undefined) {
+              payload.structuredContent = result.structuredContent;
+            }
+            if (result.isError) {
+              payload.isError = true;
+            }
+            this.sendResult(id, payload);
+          }
         } catch (toolErr) {
           this.sendResult(id, {
             isError: true,
@@ -909,7 +1662,7 @@ async function runCli(argv) {
   if (sub === "help" || sub === "--help" || sub === "-h") {
     process.stdout.write(
       [
-        "magpie-bridge CLI v1.2.0 (native Magpie swarm + coding agent + keep-alive SSE)",
+        `magpie-bridge CLI v${SERVER_VERSION} (Magpie Swarm DAG + @mention board + MCP App UI + coding agent)`,
         "",
         "Commands:",
         "  node scripts/mcp-server.mjs --cli doctor",
@@ -917,7 +1670,12 @@ async function runCli(argv) {
         "  node scripts/mcp-server.mjs --cli ask [--model <id>] [--effort <lvl>] [--tier <priority|ultrafast>] [--file <path>]... [--cwd <dir>] [--prompt-file <path>] <prompt>",
         "  node scripts/mcp-server.mjs --cli council [--models <m1,m2,...>] [--effort <lvl>] [--tier <priority|ultrafast>] [--file <path>]... <prompt>",
         "  node scripts/mcp-server.mjs --cli agent [--model <id>] [--cwd <dir>] [--seed <path>]... [--write] [--shell] [--verify <cmd>] [--max-steps <n>] [--effort <lvl>] [--prompt-file <path>] <task>",
-        "  node scripts/mcp-server.mjs --cli swarm --spec <swarm-spec.json>",
+        "  node scripts/mcp-server.mjs --cli swarm --spec <swarm-spec.json> [--background]",
+        "  node scripts/mcp-server.mjs --cli swarm-status [--id <swarmId>] [--board] [--since <seq>]",
+        "  node scripts/mcp-server.mjs --cli swarm-send [--id <swarmId>] [--to <@target>] [--kind <message|fix_request|review|handoff>] <text>",
+        "  node scripts/mcp-server.mjs --cli swarm-stop [--id <swarmId>]",
+        "  node scripts/mcp-server.mjs --cli swarm-list",
+        "  node scripts/mcp-server.mjs --cli swarm-merge [--id <swarmId>]",
         "  node scripts/mcp-server.mjs --cli config [--url <url>] [--key <key>] [--default-model <id>] [--default-effort <lvl|default>]",
         ""
       ].join("\n")
@@ -928,7 +1686,7 @@ async function runCli(argv) {
   const server = new MagpieMcpServer();
 
   if (sub === "doctor") {
-    process.stdout.write((await server.handleToolCall("magpie_config", { action: "doctor" })) + "\n");
+    process.stdout.write(extractToolText(await server.handleToolCall("magpie_config", { action: "doctor" })) + "\n");
     return 0;
   }
 
@@ -942,20 +1700,105 @@ async function runCli(argv) {
       else if (argv[i] === "--refresh") refresh = true;
     }
     process.stdout.write(
-      (await server.handleToolCall("magpie_list_models", { provider, search, refresh })) + "\n"
+      extractToolText(await server.handleToolCall("magpie_list_models", { provider, search, refresh })) + "\n"
     );
     return 0;
   }
 
   if (sub === "swarm") {
     let specPath;
+    let background;
     for (let i = 1; i < argv.length; i++) {
       if (argv[i] === "--spec" || argv[i] === "-s") specPath = argv[++i];
+      else if (argv[i] === "--background" || argv[i] === "--bg") background = true;
     }
     if (!specPath) throw new Error("--spec <json-file> is required for --cli swarm.");
     const parsed = JSON.parse(await fsp.readFile(path.resolve(specPath), "utf8"));
+    if (background !== undefined) parsed.background = background;
     const out = await server.handleToolCall("magpie_swarm", parsed);
-    process.stdout.write(out + "\n");
+    process.stdout.write(extractToolText(out) + "\n");
+    return 0;
+  }
+
+  if (sub === "swarm-status") {
+    let swarmId;
+    let board = false;
+    let sinceSeq;
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === "--id" || a === "--swarm") swarmId = argv[++i];
+      else if (a === "--board") board = true;
+      else if (a === "--since") sinceSeq = Number(argv[++i]);
+      else if (!swarmId && !a.startsWith("-")) swarmId = a;
+    }
+    const out = await server.handleToolCall("magpie_swarm_control", {
+      action: board ? "board" : "status",
+      swarmId,
+      sinceSeq
+    });
+    process.stdout.write(extractToolText(out) + "\n");
+    return 0;
+  }
+
+  if (sub === "swarm-send") {
+    let swarmId;
+    let to = "@all";
+    let kind = "message";
+    let textFlag;
+    const textParts = [];
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === "--id" || a === "--swarm") swarmId = argv[++i];
+      else if (a === "--to") to = argv[++i];
+      else if (a === "--kind") kind = argv[++i];
+      else if (a === "--text") textFlag = argv[++i];
+      else textParts.push(a);
+    }
+    const text = textFlag ?? textParts.join(" ");
+    const out = await server.handleToolCall("magpie_swarm_control", {
+      action: "send",
+      swarmId,
+      to,
+      kind,
+      text
+    });
+    process.stdout.write(extractToolText(out) + "\n");
+    return 0;
+  }
+
+  if (sub === "swarm-stop") {
+    let swarmId;
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === "--id" || a === "--swarm") swarmId = argv[++i];
+      else if (!swarmId && !a.startsWith("-")) swarmId = a;
+    }
+    const out = await server.handleToolCall("magpie_swarm_control", {
+      action: "stop",
+      swarmId
+    });
+    process.stdout.write(extractToolText(out) + "\n");
+    return 0;
+  }
+
+  if (sub === "swarm-list") {
+    const out = await server.handleToolCall("magpie_swarm_control", { action: "list" });
+    process.stdout.write(extractToolText(out) + "\n");
+    return 0;
+  }
+
+  if (sub === "swarm-merge") {
+    let swarmId;
+    for (let i = 1; i < argv.length; i++) {
+      const a = argv[i];
+      if (a === "--id" || a === "--swarm") swarmId = argv[++i];
+      else if (!swarmId && !a.startsWith("-")) swarmId = a;
+    }
+    const out = await server.handleToolCall("magpie_swarm_control", {
+      action: "merge",
+      swarmId
+    });
+    process.stdout.write(extractToolText(out) + "\n");
     return 0;
   }
 
@@ -994,7 +1837,7 @@ async function runCli(argv) {
       saveToFile,
       prompt: promptText
     });
-    process.stdout.write(out + "\n");
+    process.stdout.write(extractToolText(out) + "\n");
     return 0;
   }
 
@@ -1022,7 +1865,7 @@ async function runCli(argv) {
       cwd,
       prompt: promptParts.join(" ")
     });
-    process.stdout.write(out + "\n");
+    process.stdout.write(extractToolText(out) + "\n");
     return 0;
   }
 
@@ -1067,7 +1910,7 @@ async function runCli(argv) {
       serviceTier,
       task: taskText
     });
-    process.stdout.write(out + "\n");
+    process.stdout.write(extractToolText(out) + "\n");
     return 0;
   }
 
@@ -1100,7 +1943,7 @@ async function runCli(argv) {
       defaultModel,
       defaultReasoningEffort
     });
-    process.stdout.write(out + "\n");
+    process.stdout.write(extractToolText(out) + "\n");
     return 0;
   }
 

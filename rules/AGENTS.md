@@ -1,13 +1,14 @@
 # Magpie Gateway Bridge — Direct Assignment & Zero-Overhead Routing
 
-When the user asks to assign, delegate, compare, or run tasks on local **Magpie** external models (`codex/*`, `cpa/*`, `ai-studio/*`, `auto/*`, `GPT-6.2 Sol/Astra`, `GPT-6.1 Terra`, `Claude Opus/Sonnet/Fable/Haiku`, or aliases `sol`, `astra`, `terra`, `opus`, `sonnet`, `haiku`, `fable`, `flash`):
+When the user asks to assign, delegate, orchestrate, compare, or run tasks on local **Magpie** external models (`codex/*`, `cpa/*`, `ai-studio/*`, `auto/*`, `GPT-6.2 Sol/Astra`, `GPT-6.1 Terra`, `Claude Opus/Sonnet/Fable/Haiku`):
 
 1. **Zero Read Turns (Never Read Skill or Schema Files)**:
    - Do **NOT** read `skills/magpie/SKILL.md` (it is `/magpie`-only) and do **NOT** read `<appDataDir>/mcp/magpie-bridge_gateway/*.json`.
-   - Use the live model list from `[magpie-bridge snapshot]` (injected at `SessionStart`) and call `call_mcp_tool` (`ServerName: "magpie-bridge_gateway"`) **immediately on Turn 1**.
+   - Call `call_mcp_tool` (`ServerName: "magpie-bridge_gateway"`) **immediately on Turn 1** using the aliases and inline schemas below (call `magpie_list_models` only if you need a model not listed here).
 2. **Direct Assignment Without AGY Middleman Workers**:
-   - **Single autonomous coding/debugging task on a Magpie model**: call `magpie_agent_task` directly (`allowWrite: true`, `allowShell: true`, `verifyCommand`, `seedFiles`). The Magpie model directly reads files, applies multi-hunk edits, runs builds/tests, and self-heals failures.
-   - **Multi-worker parallel assignment on Magpie model(s)** (e.g., running Phase 0 tasks in parallel on `auto/gpt-6.2-astra`): call **`magpie_swarm`** directly in ONE turn — it spawns 1–8 native Magpie coding agents concurrently with zero AGY Gemini middleman overhead. Do **NOT** spawn native `/swarm` Gemini workers just to shell out to `--cli`, unless the user explicitly requested the native `/swarm` UI board.
+   - **Multi-worker / DAG Swarm on Magpie model(s)**: call **`magpie_swarm`** directly in ONE turn — supports DAG `dependsOn` phases, worker roles (`author`, `verifier`, `researcher`), persistent inter-worker `@mention` communication + verifier rework loops, optional `isolatedWorktree` git branches with `autoMergeWorktrees`, `background` execution, and renders directly in the interactive Magpie Swarm Board MCP App UI. Do **NOT** spawn native `/swarm` Gemini workers just to wrap Magpie calls unless the user explicitly asked for native `/swarm`.
+   - **Control & Interactive Swarm Board**: use **`magpie_swarm_control`** (`status`, `board`, `send`, `list`, `stop`, `merge`) to inspect, message, stop, or merge worktrees of persistent swarms; use **`open_magpie_swarm`** to open or focus the interactive Swarm Board in the side pane / sidebar.
+   - **Single autonomous coding/debugging task on a Magpie model**: call **`magpie_agent_task`** directly (`allowWrite: true`, `allowShell: true`, `verifyCommand`, `seedFiles`).
    - **Non-blocking background dispatch**: invoke `invoke_subagent(TypeName="magpie-worker")` (runs on `flash_lite` for <1s routing).
 3. **ToS Safety & Native Model Defaults (1x Standard Usage)**:
    - Keep Antigravity logged in natively; never route `agy/*` through Magpie.
@@ -16,11 +17,17 @@ When the user asks to assign, delegate, compare, or run tasks on local **Magpie*
 4. **Compact File Passing & Batching**:
    - Pass `cwd` + `files: ["src/a.ts:1-120", "ui.png"]` rather than copying files inline.
    - Pack >=2 independent prompts into **ONE** `magpie_batch`; cross-model review into **ONE** `magpie_council`.
-   - Inside `/swarm` workers without MCP, use the CLI path from `[magpie-bridge snapshot]` (`node "<cli>" --cli agent --model <id> --cwd <dir> --write --shell --verify "<cmd>" --prompt-file <file>`).
+   - For shell-only environments without MCP mounted, invoke the installed CLI at `~/.gemini/config/plugins/magpie-bridge/scripts/mcp-server.mjs` (`--cli swarm --spec <file>`, `--cli swarm-status`, `--cli swarm-send`, `--cli swarm-stop`, `--cli agent ...`).
+
+## Built-In Short Aliases
+
+`sol`→`auto/gpt-6.2-sol` | `astra`→`auto/gpt-6.2-astra` | `terra`→`auto/gpt-6.1-terra` | `codex-sol`→`codex/gpt-6.2-sol` | `codex-astra`→`codex/gpt-6.2-astra` | `codex-terra`→`codex/gpt-6.1-terra` | `opus`→`cpa/claude-opus-5-5` | `sonnet`→`cpa/claude-sonnet-5-5` | `haiku`→`cpa/claude-haiku-5-5` | `fable`→`cpa/claude-fable-5-2` | `flash`→`ai-studio/gemini-4-hydrogen`
 
 ## Inline Schemas (`ServerName: "magpie-bridge_gateway"`)
 
-- **`magpie_swarm`**: `{ workers: [{ name: string, task: string, model?: string, seedFiles?: string[], allowWrite?: boolean, allowShell?: boolean, verifyCommand?: string, maxSteps?: 1..30, reasoningEffort?: string, serviceTier?: string }], model?: string, workspaceRoot?: string, allowWrite?: boolean, allowShell?: boolean, verifyCommand?: string, maxSteps?: 1..30, concurrency?: 1..8, reasoningEffort?: string, serviceTier?: string, system?: string }`
+- **`magpie_swarm`**: `{ title?: string, workers: [{ name: string, task: string, role?: "author"|"verifier"|"researcher", model?: string, dependsOn?: string[], workspaceRoot?: string, seedFiles?: string[], allowWrite?: boolean, allowShell?: boolean, isolatedWorktree?: boolean, verifyCommand?: string, maxSteps?: 1..30, maxWakeups?: number, reasoningEffort?: string, serviceTier?: string, system?: string }], model?: string, workspaceRoot?: string, allowWrite?: boolean, allowShell?: boolean, isolatedWorktree?: boolean, autoMergeWorktrees?: boolean, verifyCommand?: string, maxSteps?: 1..30, maxBoardMessages?: number, concurrency?: 1..8, background?: boolean, waitTimeoutSec?: number, reasoningEffort?: string, serviceTier?: string, system?: string }`
+- **`magpie_swarm_control`**: `{ action: "status"|"board"|"send"|"list"|"stop"|"merge", swarmId?: string, to?: string, kind?: "message"|"handoff"|"review"|"fix_request"|"system", text?: string, sinceSeq?: number }`
+- **`open_magpie_swarm`**: `{ swarmId?: string }`
 - **`magpie_agent_task`**: `{ task: string, model?: string, workspaceRoot?: string, seedFiles?: string[], allowWrite?: boolean, allowShell?: boolean, verifyCommand?: string, maxSteps?: 1..30, reasoningEffort?: string, serviceTier?: string, system?: string }`
 - **`magpie_ask`**: `{ prompt: string, model?: string, system?: string, files?: string[], cwd?: string, reasoningEffort?: "default"|"low"|"medium"|"high"|"xhigh"|"max"|"ultra"|"none", serviceTier?: "default"|"priority"|"ultrafast", sessionId?: string, saveToFile?: string, maxTokens?: number, responseFormat?: "text"|"json" }`
 - **`magpie_batch`**: `{ tasks: [{ name?: string, prompt: string, model?: string, files?: string[], reasoningEffort?: string, serviceTier?: string, saveToFile?: string }], defaultModel?: string, system?: string, cwd?: string, concurrency?: 1..8 }`

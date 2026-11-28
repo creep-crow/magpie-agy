@@ -7,19 +7,29 @@ import { fetchMagpieModels } from "./magpie-client.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const CLI_SCRIPT = path.join(__dirname, "mcp-server.mjs");
 
-async function main() {
-  // Drain stdin quickly if Antigravity sends hook payload
-  process.stdin.resume();
+function flushAndExit(payload) {
+  process.stdout.write(`${JSON.stringify(payload)}\n`, () => {
+    process.exit(0);
+  });
+  const guard = setTimeout(() => process.exit(0), 50);
+  guard.unref();
+}
 
+async function main() {
   const cfg = resolveRuntimeConfig();
+  let timer;
   try {
     const { allowedModels } = await Promise.race([
       fetchMagpieModels({ config: cfg }),
-      new Promise((_, reject) => setTimeout(() => reject(new Error("timeout")), 1500))
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error("timeout")), 1200);
+        timer.unref();
+      })
     ]);
+    clearTimeout(timer);
 
     if (!Array.isArray(allowedModels) || allowedModels.length === 0) {
-      process.stdout.write("{}\n");
+      flushAndExit({});
       return;
     }
 
@@ -40,13 +50,13 @@ async function main() {
       `Direct MCP tools on server "magpie-bridge_gateway": magpie_ask, magpie_batch, magpie_council, magpie_agent_task (supports allowWrite+allowShell+verifyCommand), magpie_swarm (direct parallel external coding workers without AGY Swarm overhead). CLI path: ${CLI_SCRIPT}`
     ].join("\n");
 
-    process.stdout.write(JSON.stringify({ injectSteps: [{ userMessage: msg }] }) + "\n");
+    flushAndExit({ injectSteps: [{ userMessage: msg }] });
   } catch {
-    // Fail open silently if local Magpie gateway is offline
-    process.stdout.write("{}\n");
+    clearTimeout(timer);
+    flushAndExit({});
   }
 }
 
 main().catch(() => {
-  process.stdout.write("{}\n");
+  flushAndExit({});
 });

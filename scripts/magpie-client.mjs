@@ -12,11 +12,17 @@ import {
   preloadRawContextSpecs
 } from "./context-loader.mjs";
 import { requestJson, streamChatCompletion } from "./http-transport.mjs";
+import {
+  invokeAnthropicMessagesEndpoint,
+  invokeResponsesEndpoint,
+  prepareChatMessages
+} from "./native-protocols.mjs";
 
 const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const MODEL_FRESH_TTL_MS = 60_000;   // 0ms hot hit without background fetch
 const MODEL_STALE_MAX_MS = 600_000;  // 0ms SWR hit + background refresh
 const MODEL_DISK_MAX_MS = 3_600_000; // 1h L2 disk cache for cold CLI/server startup
+const PROTOCOL_FALLBACK_STATUSES = new Set([400, 404, 415, 501]);
 
 let modelCache = {
   baseUrl: "",
@@ -234,14 +240,50 @@ function findFallbackCandidate(failedModelId, allowedModels) {
 }
 
 /**
+ * Selects the wire protocol ("responses" | "messages" | "chat") for a Magpie model.
+ * Defaults to "auto", choosing native `/v1/responses` for Responses-only models (e.g. `codex/*`)
+ * and native `/v1/messages` for Claude models advertising `/v1/messages`.
+ */
+export function selectProtocolEndpoint(requestedEndpoint, modelId, modelMeta) {
+  const rawEndpoint = String(requestedEndpoint || "auto").trim().toLowerCase();
+  if (rawEndpoint === "chat" || rawEndpoint === "responses" || rawEndpoint === "messages") {
+    return { protocol: rawEndpoint, isAuto: false };
+  }
+
+  const idLower = String(modelId || "").trim().toLowerCase();
+  const metaIdLower = String(modelMeta?.id || "").trim().toLowerCase();
+  const eps = Array.isArray(modelMeta?.native_endpoints) ? modelMeta.native_endpoints : null;
+
+  if (eps && eps.includes("/v1/responses") && !eps.includes("/v1/chat/completions")) {
+    return { protocol: "responses", isAuto: true };
+  }
+  if ((idLower.includes("claude") || metaIdLower.includes("claude")) && eps && eps.includes("/v1/messages")) {
+    return { protocol: "messages", isAuto: true };
+  }
+
+  // Heuristic when modelMeta was not supplied at all
+  if (!modelMeta) {
+    if (idLower.startsWith("codex/")) {
+      return { protocol: "responses", isAuto: true };
+    }
+    if (idLower.includes("claude")) {
+      return { protocol: "messages", isAuto: true };
+    }
+  }
+
+  return { protocol: "chat", isAuto: true };
+}
+
+/**
  * Resolves reasoningEffort ONLY when explicitly requested (or configured via defaultReasoningEffort).
  * When omitted/empty/'default', returns null so the model's native default reasoning effort is untouched.
  */
 export function adaptReasoningEffort(rawEffort, modelMeta, defaultEffort = "") {
   const notes = [];
-  const candidate = rawEffort !== undefined && rawEffort !== null && String(rawEffort).trim() !== ""
-    ? rawEffort
-    : defaultEffort;
+  const candidate =
+    rawEffort !== undefined && rawEffort !== null && String(rawEffort).trim() !== ""
+      ? rawEffort
+      : defaultEffort;
   const requested = String(candidate || "").trim().toLowerCase();
 
   if (!requested || requested === "default" || requested === "auto" || requested === "none" || requested === "off") {
@@ -315,18 +357,37 @@ export function estimateUsageCostUsd(usage, pricing) {
   const promptRate = Number(pricing.prompt || 0);
   const completionRate = Number(pricing.completion || 0);
   const cacheReadRate = Number(pricing.input_cache_read ?? pricing.prompt ?? 0);
+  const cacheWriteRate = Number(pricing.input_cache_write ?? pricing.prompt ?? 0);
   if (!Number.isFinite(promptRate) || !Number.isFinite(completionRate)) return null;
 
-  const totalPrompt = Number(usage.prompt_tokens ?? usage.input_tokens ?? 0);
+  const hasRawAnthropicSplit =
+    usage.prompt_tokens === undefined &&
+    (usage.cache_creation_input_tokens !== undefined || usage.cache_read_input_tokens !== undefined);
+
   const cached = Number(
     usage.prompt_tokens_details?.cached_tokens ??
       usage.input_tokens_details?.cached_tokens ??
+      usage.cache_read_input_tokens ??
       0
   );
-  const uncachedPrompt = Math.max(0, totalPrompt - cached);
+  const cacheWrite = Number(
+    usage.prompt_tokens_details?.cache_write_tokens ??
+      usage.input_tokens_details?.cache_write_tokens ??
+      usage.cache_creation_input_tokens ??
+      0
+  );
+  const totalPrompt = hasRawAnthropicSplit
+    ? Number(usage.input_tokens || 0) + cached + cacheWrite
+    : Number(usage.prompt_tokens ?? usage.input_tokens ?? 0);
+
+  const uncachedPrompt = Math.max(0, totalPrompt - cached - cacheWrite);
   const completion = Number(usage.completion_tokens ?? usage.output_tokens ?? 0);
 
-  const cost = uncachedPrompt * promptRate + cached * cacheReadRate + completion * completionRate;
+  const cost =
+    uncachedPrompt * promptRate +
+    cached * cacheReadRate +
+    cacheWrite * cacheWriteRate +
+    completion * completionRate;
   return cost > 0 ? Number(cost.toFixed(6)) : 0;
 }
 
@@ -430,84 +491,93 @@ export async function clearStoredSession(sessionId, env = process.env) {
   return { cleared: safeId };
 }
 
-async function executeSingleAttempt({
+async function executeProtocolAttempt({
   cfg,
+  protocol,
   modelId,
   modelMeta,
   messages,
   tools,
   toolChoice,
-  reasoningEffort,
-  serviceTier,
+  effort,
+  resolvedTier,
+  baseNotes,
   maxTokens,
   temperature,
-  responseFormat,
-  endpoint
+  responseFormat
 }) {
   const startedAt = Date.now();
-  const { effort, notes: effortNotes } = adaptReasoningEffort(
-    reasoningEffort,
-    modelMeta,
-    cfg.defaultReasoningEffort
-  );
-  const { serviceTier: resolvedTier, notes: tierNotes } = adaptServiceTier(serviceTier, modelMeta);
-  const notes = [...effortNotes, ...tierNotes];
+  const provider = modelMeta?.owned_by || String(modelId || "").split("/")[0] || "unknown";
 
-  if (endpoint === "responses") {
-    const inputItems = messages.map((m) => ({
-      role: m.role === "system" ? "developer" : m.role,
-      content: typeof m.content === "string" ? m.content : JSON.stringify(m.content)
-    }));
-    const body = { model: modelId, input: inputItems };
-    if (effort) body.reasoning = { effort };
-    if (resolvedTier) body.service_tier = resolvedTier;
-    if (Number.isFinite(maxTokens) && maxTokens > 0) body.max_output_tokens = Math.round(maxTokens);
-    if (Number.isFinite(temperature)) body.temperature = temperature;
-
-    const data = await requestJson(`${cfg.baseUrl}/v1/responses`, {
-      method: "POST",
-      headers: { Authorization: `Bearer ${cfg.apiKey}` },
-      body,
-      timeoutMs: cfg.timeoutMs
+  if (protocol === "responses") {
+    const res = await invokeResponsesEndpoint({
+      cfg,
+      modelId,
+      messages,
+      tools,
+      toolChoice,
+      effort,
+      serviceTier: resolvedTier,
+      maxTokens,
+      temperature,
+      responseFormat,
+      startedAt
     });
-
-    let textOut = typeof data.output_text === "string" ? data.output_text : "";
-    const reasoningSummaries = [];
-    if (!textOut && Array.isArray(data.output)) {
-      const chunks = [];
-      for (const item of data.output) {
-        if (item?.type === "message" && Array.isArray(item.content)) {
-          for (const c of item.content) {
-            if (c?.type === "output_text" && c.text) chunks.push(c.text);
-          }
-        } else if (item?.type === "reasoning" && Array.isArray(item.summary)) {
-          for (const s of item.summary) {
-            if (s?.text) reasoningSummaries.push(s.text);
-          }
-        }
-      }
-      textOut = chunks.join("\n");
-    }
-
-    const latencyMs = Date.now() - startedAt;
     return {
-      model: data.model || modelId,
-      provider: modelMeta?.owned_by || modelId.split("/")[0] || "unknown",
-      content: textOut,
-      reasoning: reasoningSummaries.join("\n") || null,
-      toolCalls: [],
-      finishReason: data.status || "completed",
-      usage: data.usage || null,
-      estimatedCostUsd: estimateUsageCostUsd(data.usage, modelMeta?.pricing),
-      ttftMs: latencyMs,
-      latencyMs,
+      model: res.model || modelId,
+      provider,
+      protocolUsed: "responses",
+      content: res.content,
+      reasoning: res.reasoning,
+      assistantMessage: res.assistantMessage,
+      toolCalls: res.toolCalls,
+      finishReason: res.finishReason,
+      usage: res.usage,
+      estimatedCostUsd: estimateUsageCostUsd(res.usage, modelMeta?.pricing),
+      ttftMs: res.ttftMs,
+      latencyMs: res.latencyMs,
       appliedEffort: effort,
       appliedServiceTier: resolvedTier,
-      notes
+      notes: [...baseNotes]
     };
   }
 
-  const body = { model: modelId, messages };
+  if (protocol === "messages") {
+    const res = await invokeAnthropicMessagesEndpoint({
+      cfg,
+      modelId,
+      modelMeta,
+      messages,
+      tools,
+      toolChoice,
+      effort,
+      maxTokens,
+      temperature,
+      responseFormat,
+      startedAt
+    });
+    return {
+      model: res.model || modelId,
+      provider,
+      protocolUsed: "messages",
+      content: res.content,
+      reasoning: res.reasoning,
+      assistantMessage: res.assistantMessage,
+      toolCalls: res.toolCalls,
+      finishReason: res.finishReason,
+      usage: res.usage,
+      estimatedCostUsd: estimateUsageCostUsd(res.usage, modelMeta?.pricing),
+      ttftMs: res.ttftMs,
+      latencyMs: res.latencyMs,
+      appliedEffort: effort,
+      appliedServiceTier: resolvedTier,
+      notes: [...baseNotes]
+    };
+  }
+
+  // Default / explicit "chat" (/v1/chat/completions)
+  const chatMessages = prepareChatMessages(messages);
+  const body = { model: modelId, messages: chatMessages };
   if (effort) body.reasoning_effort = effort;
   if (resolvedTier) body.service_tier = resolvedTier;
   if (Number.isFinite(maxTokens) && maxTokens > 0) body.max_tokens = Math.round(maxTokens);
@@ -532,7 +602,8 @@ async function executeSingleAttempt({
 
     return {
       model: streamed.model || modelId,
-      provider: modelMeta?.owned_by || modelId.split("/")[0] || "unknown",
+      provider,
+      protocolUsed: "chat",
       content: streamed.content,
       reasoning: streamed.reasoning,
       assistantMessage: streamed.assistantMessage,
@@ -544,7 +615,7 @@ async function executeSingleAttempt({
       latencyMs: streamed.latencyMs,
       appliedEffort: effort,
       appliedServiceTier: resolvedTier,
-      notes
+      notes: [...baseNotes]
     };
   }
 
@@ -562,16 +633,23 @@ async function executeSingleAttempt({
       : Array.isArray(msg.content)
         ? msg.content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("")
         : "";
-  const reasoning = msg.reasoning_content || msg.reasoning || null;
+  const reasoningRaw = msg.reasoning_content || msg.reasoning || null;
+  const reasoning = typeof reasoningRaw === "string" && reasoningRaw ? reasoningRaw : null;
   const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
   const latencyMs = Date.now() - startedAt;
 
   return {
     model: data.model || modelId,
-    provider: modelMeta?.owned_by || modelId.split("/")[0] || "unknown",
+    provider,
+    protocolUsed: "chat",
     content,
-    reasoning: typeof reasoning === "string" ? reasoning : null,
-    assistantMessage: msg,
+    reasoning,
+    assistantMessage: {
+      role: "assistant",
+      content: content || (toolCalls.length > 0 ? null : ""),
+      ...(reasoning ? { reasoning_content: reasoning } : {}),
+      ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {})
+    },
     toolCalls,
     finishReason: choice?.finish_reason || "stop",
     usage: data.usage || null,
@@ -580,8 +658,88 @@ async function executeSingleAttempt({
     latencyMs,
     appliedEffort: effort,
     appliedServiceTier: resolvedTier,
-    notes
+    notes: [...baseNotes]
   };
+}
+
+async function executeSingleAttempt({
+  cfg,
+  modelId,
+  modelMeta,
+  allowedModels,
+  messages,
+  tools,
+  toolChoice,
+  reasoningEffort,
+  serviceTier,
+  maxTokens,
+  temperature,
+  responseFormat,
+  endpoint
+}) {
+  if (
+    isTosBlockedModel(modelId, cfg.tosBlockedProviders) ||
+    (modelMeta && isTosBlockedModel(modelMeta, cfg.tosBlockedProviders))
+  ) {
+    throw new Error(
+      `Refused model "${modelId}": routing Antigravity (AGY) account models through Magpie is blocked to protect Google Antigravity ToS compliance.`
+    );
+  }
+
+  let effectiveMeta = modelMeta || null;
+  if (!effectiveMeta) {
+    const idLower = String(modelId || "").toLowerCase();
+    const pool = Array.isArray(allowedModels) && allowedModels.length > 0 ? allowedModels : modelCache.allowedModels;
+    effectiveMeta = pool.find((m) => m?.id?.toLowerCase() === idLower) || null;
+  }
+
+  const { effort, notes: effortNotes } = adaptReasoningEffort(
+    reasoningEffort,
+    effectiveMeta,
+    cfg.defaultReasoningEffort
+  );
+  const { serviceTier: resolvedTier, notes: tierNotes } = adaptServiceTier(serviceTier, effectiveMeta);
+  const baseNotes = [...effortNotes, ...tierNotes];
+
+  const { protocol, isAuto } = selectProtocolEndpoint(endpoint, modelId, effectiveMeta);
+  const attemptArgs = {
+    cfg,
+    protocol,
+    modelId,
+    modelMeta: effectiveMeta,
+    messages,
+    tools,
+    toolChoice,
+    effort,
+    resolvedTier,
+    baseNotes,
+    maxTokens,
+    temperature,
+    responseFormat
+  };
+
+  try {
+    return await executeProtocolAttempt(attemptArgs);
+  } catch (err) {
+    const status = Number(err?.status || 0);
+    if (
+      isAuto &&
+      (protocol === "responses" || protocol === "messages") &&
+      !err?.receivedAnyPayload &&
+      PROTOCOL_FALLBACK_STATUSES.has(status)
+    ) {
+      const recoveredChat = await executeProtocolAttempt({
+        ...attemptArgs,
+        protocol: "chat"
+      });
+      recoveredChat.notes = [
+        `Auto-protocol fallback from "${protocol}" -> "chat" after HTTP ${status} (${String(err.message || "").slice(0, 140)}).`,
+        ...(recoveredChat.notes || [])
+      ];
+      return recoveredChat;
+    }
+    throw err;
+  }
 }
 
 export async function invokeMagpieRaw(options) {
@@ -647,7 +805,7 @@ export async function askMagpieModel(params = {}, env = process.env) {
     maxTokens: params.maxTokens,
     temperature: params.temperature,
     responseFormat: params.responseFormat,
-    endpoint: params.endpoint === "responses" ? "responses" : "chat"
+    endpoint: params.endpoint || "auto"
   });
 
   const postWrites = [];
@@ -692,9 +850,10 @@ export async function askMagpieModel(params = {}, env = process.env) {
 
 export async function runMagpieCouncil(params = {}, env = process.env) {
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
-  const requestedModels = Array.isArray(params.models) && params.models.length > 0
-    ? params.models.slice(0, 6)
-    : ["codex/gpt-6.2-sol", "cpa/claude-opus-5-5"];
+  const requestedModels =
+    Array.isArray(params.models) && params.models.length > 0
+      ? params.models.slice(0, 6)
+      : ["codex/gpt-6.2-sol", "cpa/claude-opus-5-5"];
 
   const startedAt = Date.now();
   const [{ allowedModels }, preloadedFiles] = await Promise.all([
@@ -724,7 +883,7 @@ export async function runMagpieCouncil(params = {}, env = process.env) {
       serviceTier: params.serviceTier,
       maxTokens: params.maxTokens,
       temperature: params.temperature,
-      endpoint: "chat"
+      endpoint: params.endpoint || "auto"
     });
     return {
       requestedModel: rawModel,
@@ -782,7 +941,8 @@ export async function runMagpieBatch(params = {}, env = process.env) {
             reasoningEffort: item.reasoningEffort ?? params.reasoningEffort,
             serviceTier: item.serviceTier ?? params.serviceTier,
             saveToFile: item.saveToFile,
-            maxTokens: item.maxTokens || params.maxTokens
+            maxTokens: item.maxTokens || params.maxTokens,
+            endpoint: item.endpoint || params.endpoint
           },
           env
         );

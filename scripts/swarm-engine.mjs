@@ -304,6 +304,7 @@ function buildSnapshot(runtime) {
     name: w.name,
     role: w.role,
     model: w.model,
+    protocolsUsed: [...(w.protocolsUsed || [])],
     dependsOn: [...w.dependsOn],
     phase: w.phase,
     status: w.status,
@@ -485,6 +486,7 @@ function buildWakeupPrompt(runtime, worker, inboxMessages) {
 
 function syncActorStatsToWorker(worker, stats) {
   worker.model = stats.resolvedModel || worker.model;
+  worker.protocolsUsed = Array.isArray(stats.protocolsUsed) ? [...stats.protocolsUsed] : worker.protocolsUsed || [];
   worker.stepsExecuted = stats.stepsExecuted;
   worker.filesRead = stats.filesRead;
   worker.filesModified = stats.filesModified;
@@ -791,6 +793,8 @@ async function executeWorkerJob(runtime, worker, reason) {
       worker.actor = await createMagpieAgentActor(
         {
           model: worker.requestedModel || runtime.defaultModel,
+          endpoint: worker.endpoint,
+          inheritWorkspaceRules: worker.inheritWorkspaceRules,
           workspaceRoot: effectiveWorkspace,
           seedFiles: worker.seedFiles,
           allowWrite: worker.allowWrite,
@@ -1237,12 +1241,15 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       branch: null,
       baseCommit: null,
       verifyCommand: typeof rawVerifyCommand === "string" ? rawVerifyCommand.trim() : "",
-      maxSteps: Math.max(1, Math.min(30, Number(spec?.maxSteps ?? params.maxSteps) || 12)),
+      maxSteps: Math.max(1, Math.min(50, Number(spec?.maxSteps ?? params.maxSteps) || 16)),
       maxWakeups: Math.max(1, Math.min(20, Number(spec?.maxWakeups) || DEFAULT_MAX_WAKEUPS)),
+      endpoint: spec?.endpoint ?? params.endpoint,
+      inheritWorkspaceRules: spec?.inheritWorkspaceRules ?? params.inheritWorkspaceRules,
       // Strictly preserve native defaults: NEVER inject reasoningEffort or serviceTier unless explicitly passed!
       reasoningEffort: spec?.reasoningEffort ?? params.reasoningEffort,
       serviceTier: spec?.serviceTier ?? params.serviceTier,
       customSystem: typeof spec?.system === "string" ? spec.system.trim() : "",
+      protocolsUsed: [],
       stepsExecuted: 0,
       wakeups: 0,
       filesRead: [],

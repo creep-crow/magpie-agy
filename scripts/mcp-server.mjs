@@ -16,7 +16,11 @@ import {
   runMagpieCouncil,
   warmupMagpieGateway
 } from "./magpie-client.mjs";
-import { runMagpieAgentTask } from "./agent-loop.mjs";
+import {
+  clearSavedAgent,
+  listSavedAgents,
+  runMagpieAgentTask
+} from "./agent-loop.mjs";
 import {
   startMagpieSwarm,
   getMagpieSwarmSnapshot,
@@ -28,7 +32,7 @@ import {
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_NAME = "magpie-bridge";
-const SERVER_VERSION = "2.0.0";
+const SERVER_VERSION = "2.1.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const UI_RESOURCE_URI = "ui://magpie/swarm.html";
@@ -100,6 +104,8 @@ function normalizeWorkerDefinitions(rawWorkers) {
     if (w.verifyCommand !== undefined) out.verifyCommand = w.verifyCommand;
     if (w.maxSteps !== undefined) out.maxSteps = Number(w.maxSteps);
     if (w.maxWakeups !== undefined) out.maxWakeups = Number(w.maxWakeups);
+    if (w.endpoint !== undefined) out.endpoint = String(w.endpoint).trim();
+    if (w.inheritWorkspaceRules !== undefined) out.inheritWorkspaceRules = Boolean(w.inheritWorkspaceRules);
     if (w.reasoningEffort !== undefined) out.reasoningEffort = w.reasoningEffort;
     if (w.serviceTier !== undefined) out.serviceTier = w.serviceTier;
     if (w.system !== undefined) out.system = w.system;
@@ -295,6 +301,7 @@ function formatAskResultMarkdown(res, includeReasoning = false) {
   const metaParts = [
     `model=\`${res.model}\``,
     `provider=\`${res.provider}\``,
+    res.protocolUsed ? `proto=\`${res.protocolUsed}\`` : null,
     `effort=\`${res.appliedEffort || "default"}\``,
     res.appliedServiceTier ? `tier=\`${res.appliedServiceTier}\`` : null,
     timingStr
@@ -389,9 +396,26 @@ function formatBatchMarkdown(batch) {
 function formatAgentTaskMarkdown(res) {
   const modeBits = [res.allowWrite ? "READ-WRITE" : "READ-ONLY"];
   if (res.allowShell) modeBits.push("SHELL");
+  const protoStr =
+    Array.isArray(res.protocolsUsed) && res.protocolsUsed.length > 0
+      ? ` | **Protocol**: \`${res.protocolsUsed.join(",")}\``
+      : "";
+  const resumeBadge = res.resumed ? " (resumed)" : "";
+  const compactStr = res.compactedToolOutputs
+    ? ` | **Compacted**: ${res.compactedToolOutputs} output(s)`
+    : "";
+  const rulesParts = [];
+  if (Array.isArray(res.staticRuleFiles) && res.staticRuleFiles.length > 0) {
+    rulesParts.push(`static: ${res.staticRuleFiles.map((f) => `\`${f}\``).join(", ")}`);
+  }
+  if (Array.isArray(res.activatedGlobRules) && res.activatedGlobRules.length > 0) {
+    rulesParts.push(`glob: ${res.activatedGlobRules.map((f) => `\`${f}\``).join(", ")}`);
+  }
+
   const lines = [
-    `# Magpie Autonomous Agent Report (\`${res.resolvedModel}\`)`,
-    `- **Mode**: ${modeBits.join("+")} | **Tool Calls**: ${res.stepsExecuted} | **Latency**: ${(res.latencyMs / 1000).toFixed(2)}s | **Tokens**: ${res.totalPromptTokens}in / ${res.totalCompletionTokens}out`,
+    `# Magpie Autonomous Agent Report (\`${res.resolvedModel}\` — \`${res.agentId}\`${resumeBadge})`,
+    `- **Agent ID**: \`${res.agentId}\` | **Mode**: ${modeBits.join("+")}${protoStr} | **Tool Calls**: ${res.stepsExecuted} | **Latency**: ${(res.latencyMs / 1000).toFixed(2)}s | **Tokens**: ${res.totalPromptTokens}in / ${res.totalCompletionTokens}out${compactStr}`,
+    rulesParts.length > 0 ? `- **Workspace Rules**: ${rulesParts.join(" | ")}` : null,
     res.filesRead.length > 0 ? `- **Files Read (${res.filesRead.length})**: ${res.filesRead.map((f) => `\`${f}\``).join(", ")}` : null,
     res.filesModified.length > 0 ? `- **Files Modified (${res.filesModified.length})**: ${res.filesModified.map((f) => `\`${f}\``).join(", ")}` : null,
     res.verifyResult
@@ -680,8 +704,10 @@ const TOOL_DEFINITIONS = [
               allowShell: { type: "boolean" },
               isolatedWorktree: { type: "boolean", description: "Run this worker in its own isolated git worktree branch." },
               verifyCommand: { type: "string", description: "Command run automatically on finish_task / edits to verify & self-heal." },
-              maxSteps: { type: "integer", description: "Max tool rounds per turn/wakeup (1-30)." },
+              maxSteps: { type: "integer", description: "Max tool rounds per turn/wakeup (1-50, default 16)." },
               maxWakeups: { type: "integer", description: "Max inter-worker @mention wakeups (default 6)." },
+              endpoint: { type: "string", enum: ["auto", "chat", "responses", "messages"] },
+              inheritWorkspaceRules: { type: "boolean", description: "Inherit workspace AGENTS.md / GEMINI.md / .agents/rules (default true)." },
               reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
               serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
               system: { type: "string" }
@@ -691,17 +717,19 @@ const TOOL_DEFINITIONS = [
           description: "1-8 named workers orchestrated in DAG phases directly on Magpie models."
         },
         model: { type: "string", description: "Default Magpie model ID/alias for all workers." },
+        endpoint: { type: "string", enum: ["auto", "chat", "responses", "messages"], description: "Wire protocol ('auto' uses native /v1/responses for Codex and /v1/messages for Claude)." },
         workspaceRoot: { type: "string", description: "Shared workspace directory root." },
         allowWrite: { type: "boolean", description: "Enable apply_edits/edit_file/write_file for workers (default false)." },
         allowShell: { type: "boolean", description: "Enable workspace-confined run_command for workers (default false)." },
         isolatedWorktree: { type: "boolean", description: "Give writable workers isolated git worktrees (default false)." },
         autoMergeWorktrees: { type: "boolean", description: "Automatically merge non-conflicting worker worktrees on completion (default false)." },
         verifyCommand: { type: "string", description: "Optional shared verification command." },
-        maxSteps: { type: "integer", description: "Per-worker max tool rounds (1-30, default 12)." },
+        maxSteps: { type: "integer", description: "Per-worker max tool rounds (1-50, default 16)." },
         maxBoardMessages: { type: "integer", description: "Max board messages before throttling (default 80)." },
         concurrency: { type: "integer", description: "Max parallel workers (1-8, default workers.length)." },
         background: { type: "boolean", description: "Launch asynchronously and return immediately with swarmId + initial snapshot (default false)." },
         waitTimeoutSec: { type: "integer", description: "Max seconds to wait when background=false (default 480)." },
+        inheritWorkspaceRules: { type: "boolean", description: "Inherit workspace AGENTS.md / GEMINI.md / .agents/rules (default true)." },
         reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
         serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
         system: { type: "string" }
@@ -752,18 +780,22 @@ const TOOL_DEFINITIONS = [
   {
     name: "magpie_agent_task",
     description:
-      "Run a single autonomous multi-step coding/research agent DIRECTLY on a Magpie external model with Turn-0 file map + seedFiles, read_files_batch, apply_edits, optional run_command (allowShell), and automatic verifyCommand self-healing.",
+      "Run a persistent, resumable autonomous multi-step coding/research agent DIRECTLY on a Magpie external model with native /v1/responses & /v1/messages protocols, workspace rules & glob-rule inheritance, ripgrep search, outline_files, git_diff, view_image, instant post-edit syntax checks, and verifyCommand self-healing.",
     inputSchema: {
       type: "object",
       properties: {
-        task: { type: "string", description: "Clear task instructions and completion criteria." },
+        task: { type: "string", description: "Clear task instructions and completion criteria (or follow-up prompt when resuming)." },
+        agentId: { type: "string", description: "Optional custom ID for saving this persistent subagent session." },
+        resumeAgentId: { type: "string", description: "Resume a previously saved subagent session by agentId with warm message/tool/rule context." },
         model: { type: "string", description: "Tool-capable Magpie model ID or alias." },
+        endpoint: { type: "string", enum: ["auto", "chat", "responses", "messages"], description: "Wire protocol ('auto' selects native /v1/responses for Codex, /v1/messages for Claude, or /v1/chat/completions)." },
         workspaceRoot: { type: "string", description: "Workspace root confining all file/shell operations." },
-        seedFiles: { type: "array", items: { type: "string" }, description: "Known files/slices pre-loaded into Turn 0." },
+        seedFiles: { type: "array", items: { type: "string" }, description: "Known files/slices pre-loaded into the prompt." },
         allowWrite: { type: "boolean", description: "Allow apply_edits/edit_file/write_file inside workspaceRoot." },
         allowShell: { type: "boolean", description: "Allow workspace-confined run_command for tests/builds." },
         verifyCommand: { type: "string", description: "Optional command run automatically after edits to verify & self-heal." },
-        maxSteps: { type: "integer", description: "Max tool-calling rounds (1-30, default 12)." },
+        maxSteps: { type: "integer", description: "Max tool-calling rounds (1-50, default 16)." },
+        inheritWorkspaceRules: { type: "boolean", description: "Automatically inherit workspace AGENTS.md, GEMINI.md, and .agents/rules (default true)." },
         reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
         serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
         system: { type: "string" }
@@ -799,7 +831,7 @@ const TOOL_DEFINITIONS = [
         cwd: { type: "string" },
         reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"] },
         serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
-        endpoint: { type: "string", enum: ["chat", "responses"] },
+        endpoint: { type: "string", enum: ["auto", "chat", "responses", "messages"] },
         sessionId: { type: "string" },
         saveToFile: { type: "string" },
         includeReasoning: { type: "boolean" },
@@ -866,18 +898,30 @@ const TOOL_DEFINITIONS = [
   {
     name: "magpie_config",
     description:
-      "Check Magpie gateway health ('doctor'), inspect or update persistent gateway settings, or manage sessions.",
+      "Check Magpie gateway health ('doctor'), inspect or update persistent gateway settings, or manage multi-turn sessions and saved subagents.",
     inputSchema: {
       type: "object",
       properties: {
-        action: { type: "string", enum: ["doctor", "status", "update", "list_sessions", "clear_session"] },
+        action: {
+          type: "string",
+          enum: [
+            "doctor",
+            "status",
+            "update",
+            "list_sessions",
+            "clear_session",
+            "list_agents",
+            "clear_agent"
+          ]
+        },
         baseUrl: { type: "string" },
         apiKey: { type: "string" },
         defaultModel: { type: "string" },
         defaultReasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
         timeoutMs: { type: "integer" },
         aliases: { type: "object", additionalProperties: { type: "string" } },
-        sessionId: { type: "string" }
+        sessionId: { type: "string" },
+        agentId: { type: "string", description: "Saved subagent ID (or 'all') when action='clear_agent'." }
       }
     }
   },
@@ -1075,6 +1119,8 @@ class MagpieMcpServer {
         title: args.title,
         workers,
         model: args.model,
+        endpoint: args.endpoint,
+        inheritWorkspaceRules: args.inheritWorkspaceRules,
         workspaceRoot: this.resolveEffectiveCwd(args.workspaceRoot),
         allowWrite: Boolean(args.allowWrite),
         allowShell: Boolean(args.allowShell),
@@ -1280,6 +1326,8 @@ class MagpieMcpServer {
           title: args.title,
           workers,
           model: args.model,
+          endpoint: args.endpoint,
+          inheritWorkspaceRules: args.inheritWorkspaceRules,
           workspaceRoot: this.resolveEffectiveCwd(args.workspaceRoot),
           allowWrite: Boolean(args.allowWrite),
           allowShell: Boolean(args.allowShell),
@@ -1370,29 +1418,66 @@ class MagpieMcpServer {
       if (!args.task || !String(args.task).trim()) {
         throw new Error("'task' is required for magpie_agent_task.");
       }
-      const res = await runMagpieAgentTask({
-        task: args.task,
-        model: args.model,
-        workspaceRoot: this.resolveEffectiveCwd(args.workspaceRoot),
-        seedFiles: normalizeStringArrayArg(args.seedFiles),
-        allowWrite: Boolean(args.allowWrite),
-        allowShell: Boolean(args.allowShell),
-        verifyCommand: args.verifyCommand,
-        maxSteps: args.maxSteps,
-        reasoningEffort: args.reasoningEffort,
-        serviceTier: args.serviceTier,
-        system: args.system
-      });
-      return formatAgentTaskMarkdown(res);
+      const isResume = Boolean(args.resumeAgentId && String(args.resumeAgentId).trim());
+      const res = await runMagpieAgentTask(
+        {
+          task: args.task,
+          agentId: args.agentId,
+          resumeAgentId: args.resumeAgentId,
+          model: args.model,
+          endpoint: args.endpoint,
+          inheritWorkspaceRules: args.inheritWorkspaceRules,
+          workspaceRoot:
+            isResume && !args.workspaceRoot
+              ? undefined
+              : this.resolveEffectiveCwd(args.workspaceRoot),
+          seedFiles: normalizeStringArrayArg(args.seedFiles),
+          allowWrite:
+            args.allowWrite !== undefined
+              ? Boolean(args.allowWrite)
+              : isResume
+                ? undefined
+                : false,
+          allowShell:
+            args.allowShell !== undefined
+              ? Boolean(args.allowShell)
+              : isResume
+                ? undefined
+                : false,
+          verifyCommand: args.verifyCommand,
+          maxSteps: args.maxSteps,
+          reasoningEffort: args.reasoningEffort,
+          serviceTier: args.serviceTier,
+          system: args.system
+        },
+        process.env
+      );
+      return {
+        text: formatAgentTaskMarkdown(res),
+        structuredContent: {
+          agentId: res.agentId,
+          resumed: Boolean(res.resumed),
+          resolvedModel: res.resolvedModel,
+          provider: res.provider,
+          protocolsUsed: res.protocolsUsed || [],
+          stepsExecuted: res.stepsExecuted,
+          compactedToolOutputs: res.compactedToolOutputs || 0,
+          filesRead: res.filesRead,
+          filesModified: res.filesModified,
+          staticRuleFiles: res.staticRuleFiles || [],
+          activatedGlobRules: res.activatedGlobRules || [],
+          verifyResult: trimVerifyResult(res.verifyResult, 2000)
+        }
+      };
     }
 
     if (name === "magpie_config") {
       const action = String(args.action || "doctor").trim().toLowerCase();
       if (action === "doctor") {
-        return runDoctorCheck(resolveRuntimeConfig());
+        return runDoctorCheck(resolveRuntimeConfig({}, process.env));
       }
       if (action === "status") {
-        const cfg = resolveRuntimeConfig();
+        const cfg = resolveRuntimeConfig({}, process.env);
         return [
           "# Magpie Bridge Runtime Configuration",
           `- **baseUrl**: \`${cfg.baseUrl}\``,
@@ -1412,21 +1497,24 @@ class MagpieMcpServer {
         if (typeof parsedAliases === "string" && parsedAliases.trim().startsWith("{")) {
           parsedAliases = JSON.parse(parsedAliases);
         }
-        const updated = await updateStoredConfig({
-          baseUrl: args.baseUrl,
-          apiKey: args.apiKey,
-          defaultModel: args.defaultModel,
-          defaultReasoningEffort: args.defaultReasoningEffort,
-          timeoutMs: args.timeoutMs,
-          aliases: parsedAliases
-        });
+        const updated = await updateStoredConfig(
+          {
+            baseUrl: args.baseUrl,
+            apiKey: args.apiKey,
+            defaultModel: args.defaultModel,
+            defaultReasoningEffort: args.defaultReasoningEffort,
+            timeoutMs: args.timeoutMs,
+            aliases: parsedAliases
+          },
+          process.env
+        );
         return (
           `Updated configuration in \`${updated.configPath}\`.\n\n` +
           (await runDoctorCheck(updated))
         );
       }
       if (action === "list_sessions") {
-        const sessions = await listStoredSessions();
+        const sessions = await listStoredSessions(process.env);
         if (sessions.length === 0) return "No stored multi-turn Magpie sessions.";
         return [
           "# Stored Magpie Sessions",
@@ -1437,8 +1525,36 @@ class MagpieMcpServer {
       }
       if (action === "clear_session") {
         if (!args.sessionId) throw new Error("'sessionId' is required when action='clear_session'.");
-        const res = await clearStoredSession(args.sessionId);
+        const res = await clearStoredSession(args.sessionId, process.env);
         return `Cleared Magpie session: \`${res.cleared}\`.`;
+      }
+      if (action === "list_agents") {
+        const agents = await listSavedAgents(process.env);
+        if (agents.length === 0) {
+          return {
+            text: "No saved Magpie subagent sessions.",
+            structuredContent: { agents: [] }
+          };
+        }
+        return {
+          text: [
+            `# Saved Magpie Subagent Sessions (${agents.length})`,
+            ...agents.map(
+              (a) =>
+                `- \`${a.agentId}\` — model: \`${a.model}\`, turns: ${a.turnsExecuted}, msgs: ${a.messageCount}, modified: ${a.filesModifiedCount}, updated: ${a.updatedAt}`
+            )
+          ].join("\n"),
+          structuredContent: { agents }
+        };
+      }
+      if (action === "clear_agent") {
+        const targetId = args.agentId || args.sessionId;
+        if (!targetId) throw new Error("'agentId' is required when action='clear_agent'.");
+        const res = await clearSavedAgent(targetId, process.env);
+        return {
+          text: `Cleared saved Magpie agent: \`${res.cleared}\`.`,
+          structuredContent: res
+        };
       }
       throw new Error(`Unknown magpie_config action "${action}".`);
     }
@@ -1669,7 +1785,8 @@ async function runCli(argv) {
         "  node scripts/mcp-server.mjs --cli models [--provider <name>] [--search <kw>] [--refresh]",
         "  node scripts/mcp-server.mjs --cli ask [--model <id>] [--effort <lvl>] [--tier <priority|ultrafast>] [--file <path>]... [--cwd <dir>] [--prompt-file <path>] <prompt>",
         "  node scripts/mcp-server.mjs --cli council [--models <m1,m2,...>] [--effort <lvl>] [--tier <priority|ultrafast>] [--file <path>]... <prompt>",
-        "  node scripts/mcp-server.mjs --cli agent [--model <id>] [--cwd <dir>] [--seed <path>]... [--write] [--shell] [--verify <cmd>] [--max-steps <n>] [--effort <lvl>] [--prompt-file <path>] <task>",
+        "  node scripts/mcp-server.mjs --cli agent [--resume <agentId>] [--agent-id <id>] [--model <id>] [--endpoint <auto|chat|responses|messages>] [--cwd <dir>] [--seed <path>]... [--write] [--shell] [--verify <cmd>] [--max-steps <n>] [--effort <lvl>] [--prompt-file <path>] <task>",
+        "  node scripts/mcp-server.mjs --cli agent-list",
         "  node scripts/mcp-server.mjs --cli swarm --spec <swarm-spec.json> [--background]",
         "  node scripts/mcp-server.mjs --cli swarm-status [--id <swarmId>] [--board] [--since <seq>]",
         "  node scripts/mcp-server.mjs --cli swarm-send [--id <swarmId>] [--to <@target>] [--kind <message|fix_request|review|handoff>] <text>",
@@ -1870,10 +1987,14 @@ async function runCli(argv) {
   }
 
   if (sub === "agent") {
+    let agentId;
+    let resumeAgentId;
     let model;
+    let endpoint;
     let workspaceRoot;
-    let allowWrite = false;
-    let allowShell = false;
+    let allowWriteFlag;
+    let allowShellFlag;
+    let inheritWorkspaceRules;
     let verifyCommand;
     let maxSteps;
     let reasoningEffort;
@@ -1883,11 +2004,15 @@ async function runCli(argv) {
     const taskParts = [];
     for (let i = 1; i < argv.length; i++) {
       const a = argv[i];
-      if (a === "--model" || a === "-m") model = argv[++i];
+      if (a === "--resume" || a === "-r") resumeAgentId = argv[++i];
+      else if (a === "--agent-id") agentId = argv[++i];
+      else if (a === "--model" || a === "-m") model = argv[++i];
+      else if (a === "--endpoint") endpoint = argv[++i];
       else if (a === "--cwd") workspaceRoot = argv[++i];
       else if (a === "--seed") seedFiles.push(argv[++i]);
-      else if (a === "--write") allowWrite = true;
-      else if (a === "--shell") allowShell = true;
+      else if (a === "--write") allowWriteFlag = true;
+      else if (a === "--shell") allowShellFlag = true;
+      else if (a === "--no-rules") inheritWorkspaceRules = false;
       else if (a === "--verify") verifyCommand = argv[++i];
       else if (a === "--max-steps") maxSteps = Number(argv[++i]);
       else if (a === "--effort" || a === "-e") reasoningEffort = argv[++i];
@@ -1899,11 +2024,15 @@ async function runCli(argv) {
       ? await fsp.readFile(path.resolve(promptFile), "utf8")
       : taskParts.join(" ");
     const out = await server.handleToolCall("magpie_agent_task", {
+      agentId,
+      resumeAgentId,
       model,
+      endpoint,
+      inheritWorkspaceRules,
       workspaceRoot,
       seedFiles,
-      allowWrite,
-      allowShell,
+      allowWrite: allowWriteFlag !== undefined ? allowWriteFlag : resumeAgentId ? undefined : false,
+      allowShell: allowShellFlag !== undefined ? allowShellFlag : resumeAgentId ? undefined : false,
       verifyCommand,
       maxSteps,
       reasoningEffort,
@@ -1914,11 +2043,19 @@ async function runCli(argv) {
     return 0;
   }
 
+  if (sub === "agent-list" || sub === "agents") {
+    const out = await server.handleToolCall("magpie_config", { action: "list_agents" });
+    process.stdout.write(extractToolText(out) + "\n");
+    return 0;
+  }
+
   if (sub === "config") {
     let baseUrl;
     let apiKey;
     let defaultModel;
     let defaultReasoningEffort;
+    let listAgents = false;
+    let clearAgent;
     let hasMutation = false;
     for (let i = 1; i < argv.length; i++) {
       const a = argv[i];
@@ -1934,7 +2071,24 @@ async function runCli(argv) {
       } else if (a === "--default-effort") {
         defaultReasoningEffort = argv[++i];
         hasMutation = true;
+      } else if (a === "--list-agents") {
+        listAgents = true;
+      } else if (a === "--clear-agent") {
+        clearAgent = argv[++i];
       }
+    }
+    if (clearAgent) {
+      const out = await server.handleToolCall("magpie_config", {
+        action: "clear_agent",
+        agentId: clearAgent
+      });
+      process.stdout.write(extractToolText(out) + "\n");
+      return 0;
+    }
+    if (listAgents) {
+      const out = await server.handleToolCall("magpie_config", { action: "list_agents" });
+      process.stdout.write(extractToolText(out) + "\n");
+      return 0;
     }
     const out = await server.handleToolCall("magpie_config", {
       action: hasMutation ? "update" : "status",

@@ -2,8 +2,8 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "magpie-bridge",
   "displayName": "Magpie Gateway Bridge",
-  "version": "2.0.0",
-  "description": "Connect Antigravity to external LLM providers on your local Magpie gateway with DAG multi-worker swarms, inter-agent @mention boards, isolated git worktrees, and an interactive MCP App Swarm Board UI while keeping native AGY login ToS-safe.",
+  "version": "2.1.0",
+  "description": "Connect Antigravity to external LLM providers on your local Magpie gateway with native /v1/responses & /v1/messages protocols, workspace rules inheritance, resumable coding agents, DAG multi-worker swarms, isolated git worktrees, and an interactive MCP App Swarm Board UI while keeping native AGY login ToS-safe.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "列出本地 Magpie 网关当前可用的所有外部供应商模型与推理档位",

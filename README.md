@@ -2,9 +2,9 @@
 
 **Language**: English | [简体中文](./README.zh-CN.md)
 
-An official-spec [Google Antigravity](https://antigravity.google) plugin that connects Antigravity to external LLM providers hosted on a local **Magpie** gateway (default `http://127.0.0.1:3425`). It delivers a DAG multi-worker Swarm engine with a shared `@mention` message board, isolated Git worktrees with conflict-checked merging, an interactive Simplified Chinese **`Magpie 蜂群看板`** MCP App UI, and low-latency streaming—while keeping your native Antigravity subscription login untouched and ToS-compliant.
+An official-spec [Google Antigravity](https://antigravity.google) plugin that connects Antigravity to external LLM providers hosted on a local **Magpie** gateway (default `http://127.0.0.1:3425`). It combines native wire-protocol routing (`/v1/responses`, `/v1/messages`, `/v1/chat/completions`), resumable autonomous coding agents with workspace rules inheritance and code intelligence, a DAG multi-worker Swarm engine with a shared `@mention` message board, isolated Git worktrees with conflict-checked merging, and an interactive Simplified Chinese **`Magpie 蜂群看板`** MCP App UI—while keeping your native Antigravity subscription login untouched and ToS-compliant.
 
-> **中文简介**：本插件让 Google Antigravity（AGY）在保持官方账号原生登录、完整使用 AGY 原生订阅模型的前提下，无缝将单次问答、多文件并发批处理、多模型并行会审、单路自主编码，以及支持 DAG 阶段依赖编排、Worker 间 `@mention` 实时协作返工、Git Worktree 隔离合并与交互式中文 **`Magpie 蜂群看板`** 的多路外部模型蜂群任务，直接派发给本地 Magpie 网关接入的第三方供应商模型（如 `codex`、`cpa`、`ai-studio` 等）。
+> **中文简介**：本插件让 Google Antigravity（AGY）在保持官方账号原生登录、完整使用 AGY 原生订阅模型的前提下，无缝将单次问答、并发批处理、多模型并行会审、支持续跑与项目规则继承的自主编码子代理，以及支持 DAG 阶段依赖编排、Worker 间 `@mention` 实时协作返工、Git Worktree 隔离合并与交互式中文 **`Magpie 蜂群看板`** 的多路外部模型蜂群任务，直接通过原生协议（`/v1/responses`、`/v1/messages`、`/v1/chat/completions`）派发给本地 Magpie 网关接入的第三方供应商模型（如 `codex`、`cpa`、`ai-studio` 等）。
 
 ---
 
@@ -22,10 +22,11 @@ flowchart LR
 
   subgraph BRIDGE["magpie-bridge_gateway (Local Stdio MCP Server)"]
     direction TB
+    AGENT["Resumable Coding Agent (Rules + Code Intel + Vision)"]
     SWARM["DAG Swarm Engine (dependsOn + Author/Verifier Rework)"]
     BOARD["Shared @mention Board (#seq Persisted State)"]
     WT["Git Worktree Manager (Isolation + Conflict-Checked Merge)"]
-    PIPE["Keep-Alive TCP_NODELAY SSE + SWR/Disk + mtime LRU Cache"]
+    PROTO["Native Wire Drivers (/v1/responses + /v1/messages + /v1/chat)"]
   end
 
   subgraph LOCAL["Local Magpie Gateway (http://127.0.0.1:3425)"]
@@ -46,10 +47,11 @@ flowchart LR
   RULES --> BRIDGE
   DISP --> BRIDGE
   UI <--> SWARM
+  SWARM --> AGENT
   SWARM <--> BOARD
   SWARM <--> WT
-  SWARM --> PIPE
-  PIPE -->|"Task Prompt + Workspace Slices Only (No AGY System Prompt)"| GUARD
+  AGENT --> PROTO
+  PROTO -->|"Task Prompt + Project Rules + Workspace Slices Only"| GUARD
   GUARD --> CODEX
   GUARD --> CPA
   GUARD --> AISTUDIO
@@ -62,20 +64,23 @@ flowchart LR
 ### 1. ToS-Safe & Clean Prompt Boundary
 - **Native AGY Authentication Preserved**: Antigravity stays signed in natively to Google; you never sign into Antigravity inside Magpie or reroute Antigravity's own traffic.
 - **Built-In Upstream Guardrail**: Automatically filters and blocks any upstream provider belonging to `agy`, `antigravity`, `google-antigravity`, or `gemini-cli-agy` (extensible via `MAGPIE_EXCLUDE_PROVIDERS`).
-- **Strict Prompt Isolation**: Antigravity's internal system prompt, skills catalog, and chat history are never sent to Magpie. External models receive only the explicit task prompt, workspace file slices, and swarm board transcript—reducing token overhead and maximizing upstream prompt cache hits.
+- **Strict Prompt Isolation**: Antigravity's internal system prompt, skills catalog, and chat history are never sent to Magpie. External models receive only the explicit task prompt, project workspace rules, targeted file slices, and swarm board transcript—reducing token overhead and maximizing upstream prompt cache hits.
 
-### 2. Native Model Defaults & Standard `1x` Usage Tier
-- **Unaltered Reasoning Effort**: Leaves `reasoning_effort` unset by default, respecting each external model's native reasoning behavior unless explicitly requested.
+### 2. Native Wire Protocols, Model Defaults & Standard `1x` Usage Tier
+- **Automatic Native Protocol Routing (`endpoint: "auto"`)**: Speaks each provider's native streaming wire protocol automatically—OpenAI Responses SSE (`/v1/responses`) for Codex models with encrypted reasoning item continuity across tool turns, Anthropic Messages SSE (`/v1/messages`) for Claude models with thinking signature preservation and rolling ephemeral prompt-cache breakpoints, and OpenAI Chat Completions SSE (`/v1/chat/completions`) with automatic fallback.
+- **Unaltered Reasoning Effort**: Leaves reasoning effort unset by default across all three wire protocols, respecting each external model's native reasoning behavior unless explicitly requested.
 - **Standard `1x` Usage Tier by Default**: Never auto-enables paid or high-quota fast tiers (`priority` / `ultrafast`). `service_tier` is sent only when you explicitly specify it.
 
-### 3. DAG Swarm Engine, Shared `@mention` Board & Rework Loops
+### 3. Full-Parity Autonomous Subagent (`magpie_agent_task`)
+- **Workspace Rules & Glob-Rule Inheritance**: Automatically loads project `AGENTS.md`, `GEMINI.md`, and `.agents/rules/*.md` (`always_on` rules into the static cached system prompt, plus dynamic once-per-session `[Activated Project Rule]` injection when `glob`-scoped rule patterns match read or edited files).
+- **Code Intelligence & Instant Post-Edit Syntax Diagnostics**: Equips external agents with ripgrep-powered `search_text` (`rg` → `git grep` → JS fallback with `fileGlob`), multi-language structural symbol outlining (`outline_files` for up to 15 files with 1-based line ranges), read-only `git_diff` (even when `allowShell: false`), and sub-second post-edit syntax validation (`node --check`, `JSON.parse`, `py_compile`) injected directly into `apply_edits`, `edit_file`, and `write_file` results.
+- **Mid-Loop Multimodal Vision (`view_image`)**: Vision-capable models can inspect 1–4 workspace images (`.png`, `.jpg`, `.jpeg`, `.webp`, `.gif`) mid-loop to verify UI screenshots, diagrams, or rendered plots across `/v1/responses`, `/v1/messages`, and `/v1/chat/completions`.
+- **Persistent Resumable `agentId` & Smart Context Compaction**: Supports up to 50 tool rounds per turn, persists full multi-turn agent state under `${PLUGIN_DATA}/agents/<agentId>.json` for warm follow-ups via `resumeAgentId` (or `--cli agent --resume <agentId>`), and applies cache-friendly sliding tool-output compaction only when total message history crosses 180K characters.
+
+### 4. DAG Swarm Engine, Shared `@mention` Board & Isolated Git Worktrees
 - **Topological DAG Phases (`magpie_swarm`)**: Orchestrate 1–8 external Magpie workers across dependency phases (`dependsOn`), mixing models and roles (`author`, `verifier`, `researcher`) in a single tool call. Downstream workers launch automatically with upstream summaries and board context once all dependencies complete.
 - **Persistent Inter-Agent `@mention` Board**: Workers collaborate through a persisted `#seq` message board using `board_post`, `board_read`, and `finish_task` while retaining warm conversation histories across wakeups—enabling live `verifier` → `author` `fix_request` rework loops without cold restarts.
-- **Autonomous Coding Agent (`magpie_agent_task`)**: Run a focused multi-step coding or investigation loop on any tool-capable Magpie model with `read_files_batch`, `search_text`, atomic `apply_edits`, `write_file`, workspace-confined `run_command`, and `verifyCommand` self-healing.
-
-### 4. Isolated Git Worktrees & Safe Merge
-- **Per-Worker Branch Isolation**: Set `isolatedWorktree: true` to run writable workers in dedicated temporary Git worktrees (`magpie-swarm/<swarmId>/<worker>`) stored under `${PLUGIN_DATA}/worktrees/`, leaving your active working directory clean during parallel edits.
-- **Conflict-Checked Merging**: Automatically detects overlapping file modifications across workers before touching the main workspace. Merge conflict-free changes automatically (`autoMergeWorktrees: true`), on demand via `magpie_swarm_control` (`action: "merge"`), via `--cli swarm-merge`, or with one click in **`Magpie 蜂群看板`**.
+- **Per-Worker Branch Isolation & Safe Merge**: Set `isolatedWorktree: true` to run writable workers in dedicated temporary Git worktrees (`magpie-swarm/<swarmId>/<worker>`), with automatic overlap/dirty-tree conflict detection before merging (`autoMergeWorktrees: true`, `magpie_swarm_control` `action: "merge"`, `--cli swarm-merge`, or one click in **`Magpie 蜂群看板`**).
 
 ### 5. Interactive Simplified Chinese **`Magpie 蜂群看板`** MCP App UI
 - **Native Antigravity Surfaces**: Built on the MCP Apps standard (`ui://magpie/swarm.html`, `text/html;profile=mcp-app`), **`Magpie 蜂群看板`** renders inline in chat, opens from the side pane `+` menu (`aux_pane`), and launches full-page from the global sidebar (`global`).
@@ -92,7 +97,7 @@ flowchart LR
 
 - **Google Antigravity** (Desktop App, CLI, or IDE extension)
 - **Node.js** `>= 20` (zero external runtime npm dependencies)
-- **Git** (optional; required only when using `isolatedWorktree` mode)
+- **Git** (optional; used by `git_diff` and required when using `isolatedWorktree` mode)
 - A running local **Magpie** gateway (default `http://127.0.0.1:3425`, API key `magpie`) with one or more non-AGY external providers configured
 
 ---
@@ -124,7 +129,7 @@ agy plugin install .
 
 ## Everyday Usage Guide
 
-> **Tip — One-Time MCP Permission Grant**: Add `mcp(magpie-bridge_gateway/*)` to your Antigravity tool allowlist / auto-approve rules once so multi-step Swarm launches, status polling, `@mention` messages, and worktree merges execute smoothly without repetitive confirmation prompts.
+> **Tip — One-Time MCP Permission Grant**: Add `mcp(magpie-bridge_gateway/*)` to your Antigravity tool allowlist / auto-approve rules once so multi-step Swarm launches, status polling, `@mention` messages, resumable agent tasks, and worktree merges execute smoothly without repetitive confirmation prompts.
 
 ### 1. Open **`Magpie 蜂群看板`** (Swarm Board UI)
 - Click **`Magpie 蜂群看板`** in Antigravity's left global sidebar or the side pane `+` menu.
@@ -132,9 +137,13 @@ agy plugin install .
   - **中文**：`打开 Magpie 蜂群看板，查看最近的蜂群任务状态`
   - **English**: `Open the Magpie Swarm Board UI and show recent swarm runs.`
 
-### 2. Single Autonomous Coding Agent (`magpie_agent_task`)
-- **中文**：`用 Magpie 的 astra 在当前工作区实现 JWT 刷新令牌轮换逻辑，允许写文件并运行 npm test 自检修复。`
-- **English**: `Use Magpie astra as an autonomous coding agent in this workspace to implement JWT refresh-token rotation with write access and verify using "npm test".`
+### 2. Autonomous Coding Agent & Warm Follow-Up (`magpie_agent_task` + `resumeAgentId`)
+- **Initial task**:
+  - **中文**：`用 Magpie 的 astra 在当前工作区实现 JWT 刷新令牌轮换逻辑，允许写文件并运行 npm test 自检修复。`
+  - **English**: `Use Magpie astra as an autonomous coding agent in this workspace to implement JWT refresh-token rotation with write access and verify using "npm test".`
+- **Resume with warm context (`resumeAgentId`) & visual check (`view_image`)**:
+  - **中文**：`继续刚才那个 Magpie 子代理（resumeAgentId），检查 artifacts/login-preview.png 截图并补全并发刷新竞态测试。`
+  - **English**: `Resume that Magpie agent via resumeAgentId to inspect artifacts/login-preview.png with view_image and add concurrent refresh race tests.`
 
 ### 3. Multi-Phase DAG Swarm + Verifier Rework Loop + Isolated Worktrees (`magpie_swarm` & `magpie_swarm_control`)
 - **中文**：`用 magpie_swarm 开启隔离 Git Worktree：Phase 0 由 astra（author）重构 src/cache.ts 并跑单测；Phase 1 由 opus（verifier，依赖 author）审查边界条件并在发现问题时 @author 发起 fix_request 返工，全部通过后等我确认再合并 worktree。`
@@ -170,15 +179,15 @@ By default, native model reasoning effort and standard `1x` quota are preserved.
 
 | Tool | Purpose |
 | :--- | :--- |
-| `magpie_swarm` | Orchestrate 1–8 external Magpie workers in DAG phases (`dependsOn`) with `author`/`verifier`/`researcher` roles, persistent `@mention` board, optional `isolatedWorktree` + `autoMergeWorktrees`, `verifyCommand`, `background` execution, and inline/pane **`Magpie 蜂群看板`** rendering. |
+| `magpie_swarm` | Orchestrate 1–8 external Magpie workers in DAG phases (`dependsOn`) with `author`/`verifier`/`researcher` roles, native wire protocols, workspace rules inheritance, persistent `@mention` board, optional `isolatedWorktree` + `autoMergeWorktrees`, `verifyCommand`, `background` execution, and inline/pane **`Magpie 蜂群看板`** rendering. |
 | `magpie_swarm_control` | Control persistent swarms: `status`, `board` (`sinceSeq`), `send` (`@mention` wakeup with `message`/`handoff`/`review`/`fix_request`/`system`), `list`, `stop`, and `merge` (conflict-checked worktree merge). |
 | `open_magpie_swarm` | Open or focus the interactive **`Magpie 蜂群看板`** MCP App UI (`aux_pane` and `global` sidebar entrypoints; `swarmId` optional). |
-| `magpie_agent_task` | Run a single autonomous multi-step coding or research loop on a Magpie model inside `workspaceRoot` with `seedFiles`, `allowWrite`, `allowShell`, and `verifyCommand` self-healing. |
-| `magpie_ask` | Query any Magpie model with concurrent workspace `files` slices (`path:start-end`), image/audio attachments, multi-turn `sessionId`, `responseFormat`, and optional `saveToFile`. |
+| `magpie_agent_task` | Run or resume (`agentId` / `resumeAgentId`, up to 50 steps with smart context compaction) an autonomous coding/research agent with workspace `AGENTS.md`/`GEMINI.md`/`.agents/rules` inheritance, native `/v1/responses` & `/v1/messages` continuity, `rg` `search_text`, `outline_files`, `git_diff`, `view_image`, instant post-edit syntax checks, and `verifyCommand` self-healing. |
+| `magpie_ask` | Query any Magpie model with concurrent workspace `files` slices (`path:start-end`), image/audio attachments, native `endpoint` selection, multi-turn `sessionId`, `responseFormat`, and optional `saveToFile`. |
 | `magpie_batch` | Execute 2–12 independent prompts or per-file tasks concurrently in a single call. |
 | `magpie_council` | Query 2–6 Magpie models in parallel over shared preloaded files for cross-review or architecture comparison. |
 | `magpie_list_models` | List available external models, providers, context windows, reasoning levels, optional service tiers, and aliases (0 ms SWR cache, optional `refresh`). |
-| `magpie_config` | Run gateway health & ToS guardrail checks (`doctor`), inspect (`status`) or persist configuration (`update`), and manage multi-turn sessions (`list_sessions`, `clear_session`). |
+| `magpie_config` | Run gateway health & ToS guardrail checks (`doctor`), inspect (`status`) or persist configuration (`update`), and manage multi-turn sessions (`list_sessions`, `clear_session`) or saved subagents (`list_agents`, `clear_agent`). |
 
 ### MCP App UI Resource & App-Only Tools (6)
 
@@ -221,7 +230,7 @@ Save a spec file such as `swarm-spec.json` to launch a multi-phase DAG swarm wit
   "isolatedWorktree": true,
   "autoMergeWorktrees": false,
   "verifyCommand": "npm test",
-  "maxSteps": 16,
+  "maxSteps": 20,
   "workers": [
     {
       "name": "author",
@@ -269,8 +278,10 @@ node ./scripts/mcp-server.mjs --cli ask --model sol --file plugin.json "Summariz
 # 4. Multi-model council over shared files
 node ./scripts/mcp-server.mjs --cli council --models sol,opus --file README.md "Review clarity and accuracy"
 
-# 5. Autonomous coding agent with workspace edits & verification command
+# 5. Autonomous coding agent (returns resumable agentId; supports --resume, --endpoint, --max-steps)
 node ./scripts/mcp-server.mjs --cli agent --model astra --cwd . --seed src/app.ts --write --shell --verify "npm test" --prompt-file task.txt
+node ./scripts/mcp-server.mjs --cli agent --resume <agentId> "Add edge-case unit tests for empty payloads"
+node ./scripts/mcp-server.mjs --cli agent-list
 
 # 6. Launch a DAG swarm from JSON spec (add --background for async execution)
 node ./scripts/mcp-server.mjs --cli swarm --spec ./swarm-spec.json --background
@@ -291,8 +302,10 @@ node ./scripts/mcp-server.mjs --cli swarm-stop --id <swarmId>
 # 11. Merge completed isolated git worktrees (with conflict checks)
 node ./scripts/mcp-server.mjs --cli swarm-merge --id <swarmId>
 
-# 12. View or persist gateway configuration
+# 12. View or persist gateway configuration & manage saved agents
 node ./scripts/mcp-server.mjs --cli config
+node ./scripts/mcp-server.mjs --cli config --list-agents
+node ./scripts/mcp-server.mjs --cli config --clear-agent <agentId>
 node ./scripts/mcp-server.mjs --cli config --url http://127.0.0.1:3425 --key magpie --default-model auto/gpt-6.2-sol --default-effort default
 ```
 
@@ -302,7 +315,7 @@ node ./scripts/mcp-server.mjs --cli config --url http://127.0.0.1:3425 --key mag
 
 Settings are resolved in the following order (highest priority first):
 
-1. **Per-Call Arguments / CLI Flags** (`model`, `reasoningEffort`, `serviceTier`, `workspaceRoot`, etc.)
+1. **Per-Call Arguments / CLI Flags** (`model`, `endpoint`, `reasoningEffort`, `serviceTier`, `workspaceRoot`, etc.)
 2. **Environment Variables**
    - `MAGPIE_BASE_URL` — Gateway base URL (default: `http://127.0.0.1:3425`)
    - `MAGPIE_API_KEY` — Gateway API key (default: `magpie`)
@@ -318,9 +331,10 @@ Settings are resolved in the following order (highest priority first):
      - `config.json` — Saved gateway URL, API key, default model, and custom aliases
      - `models-cache.json` — L2 disk cache for `/v1/models`
      - `sessions/` — Multi-turn `magpie_ask` conversation histories
+     - `agents/` — Resumable `magpie_agent_task` subagent sessions (`resumeAgentId`)
      - `swarms/` — Persisted DAG swarm snapshots and `#seq` board logs
      - `worktrees/` — Temporary per-worker Git worktrees for `isolatedWorktree` runs
-4. **Built-In Defaults** (`http://127.0.0.1:3425`, API key `magpie`, model `auto/gpt-6.2-sol`, native reasoning effort, standard `1x` tier)
+4. **Built-In Defaults** (`http://127.0.0.1:3425`, API key `magpie`, model `auto/gpt-6.2-sol`, `endpoint: "auto"`, native reasoning effort, standard `1x` tier)
 
 ---
 
@@ -364,8 +378,11 @@ node ./scripts/build-ui.mjs --clean
     ├── swarm-engine.mjs       # Persistent DAG scheduler & @mention message board engine
     ├── worktree-manager.mjs   # Isolated Git worktree creation, conflict detection & merge
     ├── swarm-runner.mjs       # Compatibility wrapper backed by swarm-engine.mjs
-    ├── agent-loop.mjs         # Multi-turn autonomous coding actor loop & shell verification
-    ├── magpie-client.mjs      # SWR/disk model cache, ask/batch/council engines
+    ├── agent-loop.mjs         # Resumable autonomous coding actor loop, vision & compaction
+    ├── workspace-rules.mjs    # Project AGENTS.md / GEMINI.md & glob-scoped rules loader
+    ├── code-intel.mjs         # Ripgrep search, symbol outliner, git_diff & syntax diagnostics
+    ├── native-protocols.mjs   # Native OpenAI /v1/responses & Anthropic /v1/messages SSE drivers
+    ├── magpie-client.mjs      # Protocol auto-router, SWR/disk model cache & ask/batch/council
     ├── context-loader.mjs     # Concurrent file/multimodal loader & mtime LRU slice cache
     ├── http-transport.mjs     # Pooled Keep-Alive TCP_NODELAY + SSE transport with failover
     ├── config.mjs             # Config priority resolution, persistence & ToS guardrail
@@ -384,7 +401,7 @@ agy plugin validate --strict .
 # Rebuild and verify the single-file MCP App UI bundle
 node ./scripts/build-ui.mjs
 
-# Run end-to-end verification suite (DAG, @mention rework, worktrees, UI & gateway checks)
+# Run end-to-end verification suite (native protocols, rules, code-intel, vision, resume, DAG & worktrees)
 node ./scripts/self-test.mjs
 ```
 

@@ -1,14 +1,23 @@
+import crypto from "node:crypto";
 import { spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import { resolveRuntimeConfig } from "./config.mjs";
+import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
 import { loadContextFiles, parseFileSpec } from "./context-loader.mjs";
 import {
   fetchMagpieModels,
+  getModelInputModalities,
   invokeMagpieRaw,
   resolveModelSelection
 } from "./magpie-client.mjs";
+import { loadWorkspaceRules } from "./workspace-rules.mjs";
+import {
+  getWorkspaceGitDiff,
+  outlineWorkspaceFiles,
+  runPostEditSyntaxCheck,
+  searchWorkspaceText
+} from "./code-intel.mjs";
 
 const IGNORED_DIRS = new Set([
   ".git",
@@ -22,9 +31,30 @@ const IGNORED_DIRS = new Set([
   ".cache"
 ]);
 
+const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const SENSITIVE_BASENAME_RE = /^\.env(?:\..+)?$/i;
 const MAX_SHELL_OUTPUT_CHARS = 16_000;
-const READ_ONLY_BUILTIN_TOOLS = new Set(["read_files_batch", "read_file", "search_text", "list_files"]);
+const DEFAULT_MAX_STEPS = 16;
+const MAX_ALLOWED_STEPS = 50;
+
+const COMPACTION_CHAR_THRESHOLD = 180_000;
+const COMPACTION_MIN_TOOL_MESSAGES = 8;
+const COMPACTION_KEEP_RECENT_TOOLS = 6;
+const COMPACTION_TOOL_OUTPUT_MIN_CHARS = 1_200;
+const COMPACTION_HEAD_CHARS = 400;
+const MAX_PERSISTED_DATA_URL_CHARS = 512_000;
+
+const READ_ONLY_BUILTIN_TOOLS = new Set([
+  "read_files_batch",
+  "read_file",
+  "outline_files",
+  "search_text",
+  "list_files",
+  "git_diff",
+  "view_image"
+]);
+
+let tmpAgentWriteCounter = 0;
 
 export function canonicalizeExistingPath(targetPath) {
   const abs = path.resolve(targetPath);
@@ -202,7 +232,9 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
   });
 }
 
-export function buildAgentToolSpecs(allowWrite, allowShell, extraTools = []) {
+export function buildAgentToolSpecs(allowWrite, allowShell, extraTools = [], options = {}) {
+  const supportsImage = Boolean(options?.supportsImage);
+
   const specs = [
     {
       type: "function",
@@ -242,13 +274,34 @@ export function buildAgentToolSpecs(allowWrite, allowShell, extraTools = []) {
     {
       type: "function",
       function: {
+        name: "outline_files",
+        description:
+          "Extract structural symbol & section outlines (exports, classes, methods, functions, types, headings) with exact 1-based line numbers for up to 15 workspace files in one call.",
+        parameters: {
+          type: "object",
+          properties: {
+            paths: {
+              type: "array",
+              items: { type: "string" },
+              description: "1-15 relative file paths inside workspaceRoot."
+            }
+          },
+          required: ["paths"]
+        }
+      }
+    },
+    {
+      type: "function",
+      function: {
         name: "search_text",
-        description: "Search UTF-8 workspace files concurrently for a text substring or regex.",
+        description:
+          "Fast workspace text or regex search powered by ripgrep (rg -> git grep -> JS fallback). Supports optional subDir and fileGlob.",
         parameters: {
           type: "object",
           properties: {
             query: { type: "string" },
             subDir: { type: "string" },
+            fileGlob: { type: "string", description: "Optional glob filter such as '*.ts' or 'src/**/*.py'." },
             isRegex: { type: "boolean" },
             caseSensitive: { type: "boolean" },
             maxMatches: { type: "integer" }
@@ -271,8 +324,50 @@ export function buildAgentToolSpecs(allowWrite, allowShell, extraTools = []) {
           }
         }
       }
+    },
+    {
+      type: "function",
+      function: {
+        name: "git_diff",
+        description:
+          "Safe read-only Git status and diff inspection inside workspaceRoot (available even when allowShell=false).",
+        parameters: {
+          type: "object",
+          properties: {
+            paths: {
+              type: "array",
+              items: { type: "string" },
+              description: "Optional relative file or directory paths to scope the diff."
+            },
+            staged: { type: "boolean", description: "Inspect staged (--cached) diff instead of working tree." },
+            statOnly: { type: "boolean", description: "Return compact --stat summary instead of full patch hunks." }
+          }
+        }
+      }
     }
   ];
+
+  if (supportsImage) {
+    specs.push({
+      type: "function",
+      function: {
+        name: "view_image",
+        description:
+          "Inspect 1-4 workspace image files (.png, .jpg, .jpeg, .webp, .gif) inside workspaceRoot using multimodal vision.",
+        parameters: {
+          type: "object",
+          properties: {
+            paths: {
+              type: "array",
+              items: { type: "string" },
+              description: "1-4 relative image file paths inside workspaceRoot (.png, .jpg, .jpeg, .webp, .gif)."
+            }
+          },
+          required: ["paths"]
+        }
+      }
+    });
+  }
 
   if (allowWrite) {
     specs.push(
@@ -281,7 +376,7 @@ export function buildAgentToolSpecs(allowWrite, allowShell, extraTools = []) {
         function: {
           name: "apply_edits",
           description:
-            "Apply multiple exact target->replacement hunks to one file atomically in a single call. Prefer this over multiple edit_file calls.",
+            "Apply multiple exact target->replacement hunks to one file atomically in a single call (runs instant syntax diagnostics automatically). Prefer this over multiple edit_file calls.",
           parameters: {
             type: "object",
             properties: {
@@ -307,7 +402,8 @@ export function buildAgentToolSpecs(allowWrite, allowShell, extraTools = []) {
         type: "function",
         function: {
           name: "edit_file",
-          description: "Replace an exact target snippet in an existing UTF-8 workspace file.",
+          description:
+            "Replace an exact target snippet in an existing UTF-8 workspace file (runs instant syntax diagnostics automatically).",
           parameters: {
             type: "object",
             properties: {
@@ -324,7 +420,8 @@ export function buildAgentToolSpecs(allowWrite, allowShell, extraTools = []) {
         type: "function",
         function: {
           name: "write_file",
-          description: "Create or overwrite a UTF-8 file inside the workspace.",
+          description:
+            "Create or overwrite a UTF-8 file inside the workspace (runs instant syntax diagnostics automatically).",
           parameters: {
             type: "object",
             properties: {
@@ -369,7 +466,55 @@ export function buildAgentToolSpecs(allowWrite, allowShell, extraTools = []) {
   return specs;
 }
 
-async function readSingleConfinedSlice(rawPath, startLineArg, endLineArg, workspaceRoot, tracker) {
+function appendActivatedGlobRules(baseText, touchedRelPaths, workspaceRules, activatedGlobRules) {
+  if (!workspaceRules || typeof workspaceRules.matchGlobRules !== "function") {
+    return baseText;
+  }
+  const newlyMatched = [];
+  for (const rawRel of touchedRelPaths) {
+    if (!rawRel) continue;
+    const cleanRel = String(rawRel).replace(/\\/g, "/").replace(/^\.\//, "");
+    const hits = workspaceRules.matchGlobRules(cleanRel, activatedGlobRules) || [];
+    for (const rule of hits) {
+      if (rule && rule.relPath && rule.body) {
+        newlyMatched.push(rule);
+        activatedGlobRules.add(rule.relPath);
+      }
+    }
+  }
+  if (newlyMatched.length === 0) return baseText;
+  const blocks = newlyMatched.map(
+    (r) => `[Activated Project Rule: ${r.relPath}]\n${String(r.body).trim()}`
+  );
+  return `${baseText}\n\n${blocks.join("\n\n")}`;
+}
+
+async function finalizeFileWriteResult(baseMsg, filePath, rel, workspaceRules, activatedGlobRules) {
+  let out = baseMsg;
+  try {
+    const syn = await runPostEditSyntaxCheck(filePath);
+    if (syn?.checked) {
+      if (syn.ok) {
+        out += " [syntax OK]";
+      } else {
+        out += `\n⚠️ Instant Syntax Diagnostic Failed:\n${String(syn.diagnostic || "").trim()}\nFix this syntax error before finishing.`;
+      }
+    }
+  } catch {
+    // Non-fatal if syntax checker binary is unavailable
+  }
+  return appendActivatedGlobRules(out, [rel], workspaceRules, activatedGlobRules);
+}
+
+async function readSingleConfinedSlice(
+  rawPath,
+  startLineArg,
+  endLineArg,
+  workspaceRoot,
+  tracker,
+  workspaceRules,
+  activatedGlobRules
+) {
   const filePath = resolveConfinedPath(rawPath, workspaceRoot, false);
   const rel = path.relative(workspaceRoot, filePath).replace(/\\/g, "/");
   const raw = await fsp.readFile(filePath, "utf8");
@@ -378,16 +523,37 @@ async function readSingleConfinedSlice(rawPath, startLineArg, endLineArg, worksp
   const end = Math.min(lines.length, Math.min(start + 299, Number(endLineArg) || start + 249));
   tracker.filesRead.add(rel);
   if (start > lines.length) {
-    return `File ${rel} has only ${lines.length} line(s).`;
+    return appendActivatedGlobRules(
+      `File ${rel} has only ${lines.length} line(s).`,
+      [rel],
+      workspaceRules,
+      activatedGlobRules
+    );
   }
   const body = lines
     .slice(start - 1, end)
     .map((line, i) => `${start + i}: ${line}`)
     .join("\n");
-  return `File: ${rel} (showing lines ${start}-${end} of ${lines.length})\n${body}`;
+  return appendActivatedGlobRules(
+    `File: ${rel} (showing lines ${start}-${end} of ${lines.length})\n${body}`,
+    [rel],
+    workspaceRules,
+    activatedGlobRules
+  );
 }
 
-async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, allowShell, tracker, signal = null) {
+async function executeAgentToolCall(
+  name,
+  args,
+  workspaceRoot,
+  allowWrite,
+  allowShell,
+  tracker,
+  signal = null,
+  toolContext = {}
+) {
+  const { workspaceRules = null, activatedGlobRules = new Set(), supportsImage = false } = toolContext;
+
   if (name === "read_files_batch") {
     const specs = Array.isArray(args.specs) ? args.specs.slice(0, 8) : [];
     if (specs.length === 0) return "Error: specs must be a non-empty array.";
@@ -400,7 +566,9 @@ async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, allow
             parsed.startLine || 1,
             parsed.endLine || (parsed.startLine ? parsed.startLine + 249 : 250),
             workspaceRoot,
-            tracker
+            tracker,
+            workspaceRules,
+            activatedGlobRules
           );
         } catch (err) {
           return `Error reading "${rawSpec}": ${err.message}`;
@@ -411,7 +579,49 @@ async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, allow
   }
 
   if (name === "read_file") {
-    return readSingleConfinedSlice(args.path, args.startLine, args.endLine, workspaceRoot, tracker);
+    return readSingleConfinedSlice(
+      args.path,
+      args.startLine,
+      args.endLine,
+      workspaceRoot,
+      tracker,
+      workspaceRules,
+      activatedGlobRules
+    );
+  }
+
+  if (name === "outline_files") {
+    const rawPaths = Array.isArray(args.paths)
+      ? args.paths.slice(0, 15)
+      : typeof args.paths === "string"
+        ? [args.paths]
+        : [];
+    if (rawPaths.length === 0) {
+      return "Error: paths must be a non-empty array of 1-15 relative file paths.";
+    }
+    const confinedRels = [];
+    for (const p of rawPaths) {
+      const abs = resolveConfinedPath(p, workspaceRoot, false);
+      confinedRels.push(path.relative(workspaceRoot, abs).replace(/\\/g, "/"));
+    }
+    const res = await outlineWorkspaceFiles({
+      workspaceRoot,
+      paths: confinedRels,
+      maxFiles: 15
+    });
+    const outlined =
+      Array.isArray(res?.filesOutlined) && res.filesOutlined.length > 0
+        ? res.filesOutlined
+        : confinedRels;
+    for (const rel of outlined) {
+      tracker.filesRead.add(rel);
+    }
+    return appendActivatedGlobRules(
+      res?.formatted || "No outline extracted.",
+      outlined,
+      workspaceRules,
+      activatedGlobRules
+    );
   }
 
   if (name === "list_files") {
@@ -430,54 +640,91 @@ async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, allow
     const query = String(args.query || "");
     if (!query) return "Error: query must not be empty.";
     const targetDir = resolveConfinedPath(args.subDir || ".", workspaceRoot, false);
-    const maxMatches = Math.max(1, Math.min(120, Number(args.maxMatches) || 50));
-    const files = [];
-    await walkWorkspaceFiles(workspaceRoot, targetDir, files, 500);
+    const relSubDir = path.relative(workspaceRoot, targetDir).replace(/\\/g, "/") || ".";
+    const maxMatches = Math.max(1, Math.min(150, Number(args.maxMatches) || 60));
+    const res = await searchWorkspaceText({
+      workspaceRoot,
+      query,
+      subDir: relSubDir,
+      isRegex: Boolean(args.isRegex),
+      caseSensitive: Boolean(args.caseSensitive),
+      fileGlob: typeof args.fileGlob === "string" && args.fileGlob.trim() ? args.fileGlob.trim() : undefined,
+      maxMatches
+    });
+    if (res?.formatted) return res.formatted;
+    return res?.matchCount > 0 ? `${res.matchCount} match(es) found.` : `No matches for "${query}".`;
+  }
 
-    let matcher;
-    if (args.isRegex) {
-      matcher = new RegExp(query, args.caseSensitive ? "" : "i");
-    } else {
-      const needle = args.caseSensitive ? query : query.toLowerCase();
-      matcher = {
-        test: (line) => (args.caseSensitive ? line.includes(needle) : line.toLowerCase().includes(needle))
-      };
+  if (name === "git_diff") {
+    const rawPaths = Array.isArray(args.paths)
+      ? args.paths
+      : typeof args.paths === "string"
+        ? [args.paths]
+        : [];
+    const confinedPaths = rawPaths.map((p) => {
+      const abs = resolveConfinedPath(p, workspaceRoot, false);
+      return path.relative(workspaceRoot, abs).replace(/\\/g, "/") || ".";
+    });
+    const res = await getWorkspaceGitDiff({
+      workspaceRoot,
+      paths: confinedPaths,
+      staged: Boolean(args.staged),
+      statOnly: Boolean(args.statOnly)
+    });
+    return (
+      res?.formatted ||
+      (res?.isGitRepo ? "Working tree clean (no changes)." : "Workspace is not inside a Git repository.")
+    );
+  }
+
+  if (name === "view_image") {
+    if (!supportsImage) {
+      return "Error: view_image is disabled because the current model does not advertise image input support.";
     }
-
-    const hits = [];
-    for (let offset = 0; offset < files.length && hits.length < maxMatches; offset += 24) {
-      const slice = files.slice(offset, offset + 24);
-      const batchHits = await Promise.all(
-        slice.map(async (rel) => {
-          const abs = path.join(workspaceRoot, rel);
-          try {
-            const stat = await fsp.stat(abs);
-            if (stat.size > 512 * 1024) return [];
-            const text = await fsp.readFile(abs, "utf8");
-            if (text.includes("\0")) return [];
-            const local = [];
-            const lines = text.split(/\r?\n/);
-            for (let i = 0; i < lines.length; i++) {
-              if (matcher.test(lines[i])) {
-                local.push(`${rel}:${i + 1}: ${lines[i].slice(0, 220)}`);
-                if (local.length >= 25) break;
-              }
-            }
-            return local;
-          } catch {
-            return [];
-          }
-        })
-      );
-      for (const arr of batchHits) {
-        for (const h of arr) {
-          hits.push(h);
-          if (hits.length >= maxMatches) break;
-        }
-        if (hits.length >= maxMatches) break;
+    const rawPaths = Array.isArray(args.paths)
+      ? args.paths.slice(0, 4)
+      : typeof args.path === "string"
+        ? [args.path]
+        : [];
+    if (rawPaths.length === 0) {
+      return "Error: paths must be a non-empty array of 1-4 workspace image paths.";
+    }
+    const confinedRels = [];
+    for (const rawP of rawPaths) {
+      const abs = resolveConfinedPath(rawP, workspaceRoot, false);
+      const ext = path.extname(abs).toLowerCase();
+      if (!ALLOWED_IMAGE_EXTS.has(ext)) {
+        return `Error: "${rawP}" is not a supported image file (.png, .jpg, .jpeg, .webp, .gif).`;
       }
+      let st;
+      try {
+        st = await fsp.stat(abs);
+      } catch (err) {
+        return `Error: image file "${rawP}" not found (${err.message}).`;
+      }
+      if (!st.isFile()) {
+        return `Error: "${rawP}" is not a regular file.`;
+      }
+      const rel = path.relative(workspaceRoot, abs).replace(/\\/g, "/");
+      confinedRels.push(rel);
+      tracker.filesRead.add(rel);
     }
-    return hits.length > 0 ? hits.join("\n") : `No matches for "${query}".`;
+
+    const loaded = await loadContextFiles(confinedRels, {
+      cwd: workspaceRoot,
+      supportsImage: true,
+      supportsAudio: false
+    });
+    if (!Array.isArray(loaded.multimodalParts) || loaded.multimodalParts.length === 0) {
+      return `Error loading image(s): ${(loaded.warnings || []).join("; ") || "no valid image data loaded."}`;
+    }
+
+    const headerLines = [
+      `Attached image(s): ${confinedRels.join(", ")}`,
+      ...(loaded.textBlocks || []),
+      ...(loaded.warnings || []).map((w) => `Warning: ${w}`)
+    ];
+    return [{ type: "text", text: headerLines.join("\n") }, ...loaded.multimodalParts];
   }
 
   if (name === "apply_edits") {
@@ -505,18 +752,31 @@ async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, allow
     await fsp.writeFile(filePath, content, "utf8");
     tracker.filesModified.add(rel);
     tracker.dirtySinceVerify = true;
-    return `Applied ${hunks.length} edit hunk(s) to ${rel} atomically.`;
+    return finalizeFileWriteResult(
+      `Applied ${hunks.length} edit hunk(s) to ${rel} atomically.`,
+      filePath,
+      rel,
+      workspaceRules,
+      activatedGlobRules
+    );
   }
 
   if (name === "write_file") {
     if (!allowWrite) return "Error: write_file is disabled because allowWrite=false.";
     const filePath = resolveConfinedPath(args.path, workspaceRoot, true);
     const rel = path.relative(workspaceRoot, filePath).replace(/\\/g, "/");
+    const contentStr = String(args.content ?? "");
     await fsp.mkdir(path.dirname(filePath), { recursive: true });
-    await fsp.writeFile(filePath, String(args.content ?? ""), "utf8");
+    await fsp.writeFile(filePath, contentStr, "utf8");
     tracker.filesModified.add(rel);
     tracker.dirtySinceVerify = true;
-    return `Wrote ${Buffer.byteLength(String(args.content ?? ""), "utf8")} bytes to ${rel}.`;
+    return finalizeFileWriteResult(
+      `Wrote ${Buffer.byteLength(contentStr, "utf8")} bytes to ${rel}.`,
+      filePath,
+      rel,
+      workspaceRules,
+      activatedGlobRules
+    );
   }
 
   if (name === "edit_file") {
@@ -540,7 +800,13 @@ async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, allow
     await fsp.writeFile(filePath, updated, "utf8");
     tracker.filesModified.add(rel);
     tracker.dirtySinceVerify = true;
-    return `Updated ${rel} successfully.`;
+    return finalizeFileWriteResult(
+      `Updated ${rel} successfully.`,
+      filePath,
+      rel,
+      workspaceRules,
+      activatedGlobRules
+    );
   }
 
   if (name === "run_command") {
@@ -563,6 +829,210 @@ async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, allow
   }
 
   return `Error: unknown tool "${name}".`;
+}
+
+/**
+ * Smart sliding tool-output compaction:
+ * Triggers ONLY when total serialized `messages` exceeds `charThreshold` (default 180,000 chars)
+ * AND there are at least `minToolMessages` (default 8) tool messages. Compacts `role: "tool"`
+ * outputs older than the most recent `keepRecentTools` (default 6) that exceed `maxToolChars`
+ * (default 1,200 chars), keeping the prefix static and cache-friendly on normal turns.
+ */
+export function compactMessagesIfNeeded(messages, options = {}) {
+  if (!Array.isArray(messages) || messages.length === 0) {
+    return { compactedCount: 0, charsSaved: 0 };
+  }
+
+  const charThreshold = options.charThreshold ?? COMPACTION_CHAR_THRESHOLD;
+  const minToolMessages = options.minToolMessages ?? COMPACTION_MIN_TOOL_MESSAGES;
+  const keepRecentTools = options.keepRecentTools ?? COMPACTION_KEEP_RECENT_TOOLS;
+  const maxToolChars = options.maxToolChars ?? COMPACTION_TOOL_OUTPUT_MIN_CHARS;
+  const headChars = options.headChars ?? COMPACTION_HEAD_CHARS;
+
+  const toolIndices = [];
+  for (let i = 0; i < messages.length; i++) {
+    if (messages[i]?.role === "tool") {
+      toolIndices.push(i);
+    }
+  }
+  if (toolIndices.length < minToolMessages) {
+    return { compactedCount: 0, charsSaved: 0 };
+  }
+
+  const serializedLen = JSON.stringify(messages).length;
+  if (serializedLen <= charThreshold) {
+    return { compactedCount: 0, charsSaved: 0 };
+  }
+
+  const cutoff = Math.max(0, toolIndices.length - keepRecentTools);
+  let compactedCount = 0;
+  let charsSaved = 0;
+
+  for (let t = 0; t < cutoff; t++) {
+    const msg = messages[toolIndices[t]];
+    if (!msg) continue;
+
+    if (typeof msg.content === "string") {
+      if (msg.content.startsWith("[Compacted earlier tool output (")) continue;
+      if (msg.content.length > maxToolChars) {
+        const origLen = msg.content.length;
+        const head = msg.content.slice(0, headChars);
+        const replacement = `[Compacted earlier tool output (${origLen} chars) — first lines:\n${head}\n... Re-read slice if still needed]`;
+        msg.content = replacement;
+        compactedCount++;
+        charsSaved += Math.max(0, origLen - replacement.length);
+      }
+    } else if (Array.isArray(msg.content)) {
+      const rawSerialized = JSON.stringify(msg.content);
+      if (rawSerialized.length > maxToolChars) {
+        const origLen = rawSerialized.length;
+        const textJoined = msg.content
+          .filter((p) => p?.type === "text" && typeof p.text === "string")
+          .map((p) => p.text)
+          .join("\n");
+        const head = (textJoined || "[multimodal image output]").slice(0, headChars);
+        const replacement = `[Compacted earlier tool output (${origLen} chars) — first lines:\n${head}\n... Re-read slice if still needed]`;
+        msg.content = replacement;
+        compactedCount++;
+        charsSaved += Math.max(0, origLen - replacement.length);
+      }
+    }
+  }
+
+  return { compactedCount, charsSaved };
+}
+
+function generateAgentId() {
+  const ts = Date.now().toString(36);
+  const rand = crypto.randomBytes(3).toString("hex");
+  return `ag_${ts}_${rand}`;
+}
+
+function sanitizeAgentId(rawId) {
+  const cleaned = String(rawId || "")
+    .trim()
+    .replace(/[^a-zA-Z0-9._-]/g, "_")
+    .slice(0, 80);
+  if (!cleaned) {
+    throw new Error("Invalid agentId.");
+  }
+  return cleaned;
+}
+
+function getAgentsDir(env = process.env) {
+  return path.join(resolveDataDir(env), "agents");
+}
+
+function getAgentFilePath(agentId, env = process.env) {
+  return path.join(getAgentsDir(env), `${sanitizeAgentId(agentId)}.json`);
+}
+
+function sanitizeMessagesForAgentStorage(messages) {
+  if (!Array.isArray(messages)) return [];
+  return messages.map((m) => {
+    if (!m || typeof m !== "object") return m;
+    if (!Array.isArray(m.content)) return { ...m };
+    const nextParts = [];
+    for (const part of m.content) {
+      if (
+        part?.type === "image_url" &&
+        typeof part?.image_url?.url === "string" &&
+        part.image_url.url.length > MAX_PERSISTED_DATA_URL_CHARS
+      ) {
+        nextParts.push({
+          type: "text",
+          text: "[Large image data omitted in persisted session; call view_image again if needed]"
+        });
+      } else {
+        nextParts.push(part);
+      }
+    }
+    return { ...m, content: nextParts };
+  });
+}
+
+async function writeAgentJsonAtomic(filePath, payload) {
+  await fsp.mkdir(path.dirname(filePath), { recursive: true });
+  const json = `${JSON.stringify(payload, null, 2)}\n`;
+  const tmpPath = `${filePath}.${process.pid}.${++tmpAgentWriteCounter}.tmp`;
+  await fsp.writeFile(tmpPath, json, "utf8");
+  try {
+    await fsp.rename(tmpPath, filePath);
+  } catch {
+    await fsp.writeFile(filePath, json, "utf8");
+    await fsp.rm(tmpPath, { force: true }).catch(() => {});
+  }
+}
+
+export async function loadSavedAgent(agentId, env = process.env) {
+  const filePath = getAgentFilePath(agentId, env);
+  try {
+    const raw = await fsp.readFile(filePath, "utf8");
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === "object" && Array.isArray(parsed.messages) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function listSavedAgents(env = process.env) {
+  const dir = getAgentsDir(env);
+  try {
+    const entries = await fsp.readdir(dir);
+    const out = [];
+    await Promise.all(
+      entries
+        .filter((name) => name.endsWith(".json") && !name.includes(".tmp"))
+        .map(async (name) => {
+          try {
+            const raw = JSON.parse(await fsp.readFile(path.join(dir, name), "utf8"));
+            if (!raw || typeof raw !== "object") return;
+            out.push({
+              agentId: raw.agentId || name.slice(0, -5),
+              model: raw.model || "unknown",
+              provider: raw.provider || "unknown",
+              workspaceRoot: raw.workspaceRoot || "",
+              allowWrite: Boolean(raw.allowWrite),
+              allowShell: Boolean(raw.allowShell),
+              turnsExecuted: Number(raw.turnsExecuted || 1),
+              messageCount: Array.isArray(raw.messages) ? raw.messages.length : 0,
+              filesReadCount: Array.isArray(raw.filesRead) ? raw.filesRead.length : 0,
+              filesModifiedCount: Array.isArray(raw.filesModified) ? raw.filesModified.length : 0,
+              createdAt: raw.createdAt || null,
+              updatedAt: raw.updatedAt || null,
+              lastSummary: raw.lastSummary || ""
+            });
+          } catch {
+            // ignore malformed JSON
+          }
+        })
+    );
+    return out.sort((a, b) =>
+      String(b.updatedAt || b.createdAt || "").localeCompare(String(a.updatedAt || a.createdAt || ""))
+    );
+  } catch {
+    return [];
+  }
+}
+
+export async function clearSavedAgent(agentId, env = process.env) {
+  const dir = getAgentsDir(env);
+  if (agentId === "*" || agentId === "all") {
+    try {
+      const entries = await fsp.readdir(dir);
+      await Promise.all(
+        entries
+          .filter((name) => name.endsWith(".json") || name.endsWith(".tmp"))
+          .map((name) => fsp.rm(path.join(dir, name), { force: true }))
+      );
+    } catch {
+      // directory may not exist yet
+    }
+    return { cleared: "all" };
+  }
+  const safeId = sanitizeAgentId(agentId);
+  await fsp.rm(path.join(dir, `${safeId}.json`), { force: true });
+  return { cleared: safeId };
 }
 
 function raceWithSignal(promise, signal) {
@@ -594,17 +1064,29 @@ function raceWithSignal(promise, signal) {
 }
 
 /**
- * Creates a reusable multi-turn Magpie agent actor whose `messages[]` array and tracker
- * persist across wakeups (keeping upstream prompt caches hot), with optional extraTools
- * and toolExecutor hooks for swarm board/workflow integration.
+ * Creates a reusable multi-turn Magpie agent actor whose `messages[]` array, workspace rules,
+ * native protocol items, and tracker persist across wakeups or resumed sessions.
  */
 export async function createMagpieAgentActor(params = {}, env = process.env) {
+  const priorSession = params.priorSession && typeof params.priorSession === "object" ? params.priorSession : null;
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
-  const workspaceRoot = canonicalizeExistingPath(params.workspaceRoot || process.cwd());
-  const allowWrite = Boolean(params.allowWrite);
-  const allowShell = Boolean(params.allowShell);
+  const workspaceRoot = canonicalizeExistingPath(
+    params.workspaceRoot || priorSession?.workspaceRoot || process.cwd()
+  );
+  const allowWrite =
+    params.allowWrite !== undefined ? Boolean(params.allowWrite) : Boolean(priorSession?.allowWrite);
+  const allowShell =
+    params.allowShell !== undefined ? Boolean(params.allowShell) : Boolean(priorSession?.allowShell);
+  const inheritWorkspaceRules =
+    params.inheritWorkspaceRules !== undefined
+      ? Boolean(params.inheritWorkspaceRules)
+      : priorSession?.inheritWorkspaceRules !== false;
+  const defaultEndpoint = params.endpoint || priorSession?.endpoint || "auto";
   const verifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
-  const defaultMaxSteps = Math.max(1, Math.min(30, Number(params.maxSteps) || 12));
+  const defaultMaxSteps = Math.max(
+    1,
+    Math.min(MAX_ALLOWED_STEPS, Number(params.maxSteps) || DEFAULT_MAX_STEPS)
+  );
   const extraTools = Array.isArray(params.extraTools) ? params.extraTools : [];
   const toolExecutor = typeof params.toolExecutor === "function" ? params.toolExecutor : null;
   const extraToolNames = new Set(
@@ -613,8 +1095,9 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
       .filter((n) => typeof n === "string" && n.length > 0)
   );
 
+  const hasPriorMessages = Array.isArray(priorSession?.messages) && priorSession.messages.length > 0;
   const prelistedFiles = Array.isArray(params.prelistedFiles) ? [...params.prelistedFiles] : [];
-  const shouldWalk = prelistedFiles.length === 0;
+  const shouldWalk = !hasPriorMessages && prelistedFiles.length === 0;
 
   const confinedSeedSpecs = Array.isArray(params.seedFiles)
     ? params.seedFiles.filter((spec) => {
@@ -628,50 +1111,75 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
       })
     : [];
 
-  const [{ allowedModels }, , seededContext] = await Promise.all([
+  const [{ allowedModels }, , seededContext, workspaceRules] = await Promise.all([
     params.preloadedModels
       ? Promise.resolve({ allowedModels: params.preloadedModels })
       : fetchMagpieModels({ config: cfg }),
     shouldWalk ? walkWorkspaceFiles(workspaceRoot, workspaceRoot, prelistedFiles, 100) : Promise.resolve(),
     confinedSeedSpecs.length > 0
       ? loadContextFiles(confinedSeedSpecs, { cwd: workspaceRoot, supportsImage: false, supportsAudio: false })
-      : Promise.resolve({ textBlocks: [] })
+      : Promise.resolve({ textBlocks: [] }),
+    inheritWorkspaceRules
+      ? params.preloadedRules
+        ? Promise.resolve(params.preloadedRules)
+        : loadWorkspaceRules(workspaceRoot)
+      : Promise.resolve(null)
   ]);
 
-  const resolved = resolveModelSelection(params.model, allowedModels, cfg);
+  const requestedModel = params.model || priorSession?.model;
+  const resolved = resolveModelSelection(requestedModel, allowedModels, cfg);
   if (resolved.meta && resolved.meta.tool_call === false) {
     throw new Error(`Model "${resolved.modelId}" does not advertise tool_call support.`);
   }
 
-  const tools = buildAgentToolSpecs(allowWrite, allowShell, extraTools);
+  const modalities = getModelInputModalities(resolved.meta);
+  const supportsImage = Boolean(modalities.supportsImage);
+  const tools = buildAgentToolSpecs(allowWrite, allowShell, extraTools, { supportsImage });
+
+  const staticRulesText =
+    inheritWorkspaceRules && workspaceRules?.staticRulesText
+      ? String(workspaceRules.staticRulesText).trim()
+      : "";
+
   const systemPrompt = [
     `You are an autonomous coding & engineering agent running directly on ${resolved.modelId} via Magpie Gateway.`,
     `Workspace root: ${workspaceRoot}`,
-    "Efficiency rules: Batch multiple reads via read_files_batch (or emit parallel tool calls in one turn); use apply_edits for multi-hunk changes in one file.",
+    "Efficiency rules: Use search_text (ripgrep) and outline_files before broad reads; batch multiple reads via read_files_batch (or parallel tool calls in one turn); use apply_edits for multi-hunk changes in one file.",
     allowWrite
-      ? "Mode: READ-WRITE. Read exact target lines before editing, make clean minimal edits, and verify your changes."
+      ? "Mode: READ-WRITE. Read exact target lines before editing, make clean minimal edits, fix any instant syntax diagnostics immediately, and verify your changes."
       : "Mode: READ-ONLY. Return a concise report with exact file paths and line numbers.",
     allowShell ? "Shell verification enabled via run_command (confined to workspaceRoot)." : "",
+    staticRulesText,
     params.system ? String(params.system).trim() : ""
   ]
     .filter(Boolean)
     .join("\n\n");
 
-  const messages = [{ role: "system", content: systemPrompt }];
+  const messages = hasPriorMessages
+    ? priorSession.messages.map((m) => ({ ...m }))
+    : [{ role: "system", content: systemPrompt }];
+
+  const activatedGlobRules = new Set(
+    Array.isArray(priorSession?.activatedGlobRules) ? priorSession.activatedGlobRules : []
+  );
 
   const tracker = {
-    filesRead: new Set(),
-    filesModified: new Set(),
+    filesRead: new Set(Array.isArray(priorSession?.filesRead) ? priorSession.filesRead : []),
+    filesModified: new Set(Array.isArray(priorSession?.filesModified) ? priorSession.filesModified : []),
+    activatedGlobRules,
+    staticRuleFiles: Array.isArray(workspaceRules?.staticRuleFiles) ? [...workspaceRules.staticRuleFiles] : [],
+    protocolsUsed: new Set(Array.isArray(priorSession?.protocolsUsed) ? priorSession.protocolsUsed : []),
     commandsRun: [],
     stepLogs: [],
+    compactedToolOutputs: 0,
     dirtySinceVerify: false,
     verifyResult: null,
     totalPromptTokens: 0,
     totalCompletionTokens: 0,
-    turnsExecuted: 0
+    turnsExecuted: Number(priorSession?.turnsExecuted || 0)
   };
 
-  let injectedInitialContext = false;
+  let injectedInitialContext = hasPriorMessages;
 
   const actor = {
     cfg,
@@ -679,7 +1187,12 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     resolvedModel: resolved.modelId,
     provider: resolved.meta?.owned_by || resolved.modelId.split("/")[0] || "unknown",
     modelMeta: resolved.meta,
+    supportsImage,
+    inheritWorkspaceRules,
+    endpoint: defaultEndpoint,
     workspaceRoot,
+    workspaceRules,
+    activatedGlobRules,
     allowWrite,
     allowShell,
     verifyCommand,
@@ -691,11 +1204,15 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
       return {
         resolvedModel: resolved.modelId,
         provider: resolved.meta?.owned_by || resolved.modelId.split("/")[0] || "unknown",
+        protocolsUsed: Array.from(tracker.protocolsUsed),
         allowWrite,
         allowShell,
         stepsExecuted: tracker.stepLogs.length,
+        compactedToolOutputs: tracker.compactedToolOutputs,
         filesRead: Array.from(tracker.filesRead),
         filesModified: Array.from(tracker.filesModified),
+        staticRuleFiles: [...tracker.staticRuleFiles],
+        activatedGlobRules: Array.from(activatedGlobRules),
         commandsRun: [...tracker.commandsRun],
         verifyResult: tracker.verifyResult,
         stepLogs: [...tracker.stepLogs],
@@ -705,9 +1222,10 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     },
 
     async runVerification(customCommand = null, signal = null) {
-      const cmd = typeof customCommand === "string" && customCommand.trim()
-        ? customCommand.trim()
-        : verifyCommand;
+      const cmd =
+        typeof customCommand === "string" && customCommand.trim()
+          ? customCommand.trim()
+          : verifyCommand;
       if (!cmd) return null;
       const vRes = await runBoundedShellCommand(cmd, workspaceRoot, 90, signal);
       tracker.verifyResult = { command: cmd, ...vRes };
@@ -720,7 +1238,11 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
       const startedAt = Date.now();
       const signal = turnOptions.signal || params.signal || null;
       const shouldStop = () => Boolean(signal?.aborted || turnOptions.shouldStop?.());
-      const turnMaxSteps = Math.max(1, Math.min(30, Number(turnOptions.maxSteps) || defaultMaxSteps));
+      const turnMaxSteps = Math.max(
+        1,
+        Math.min(MAX_ALLOWED_STEPS, Number(turnOptions.maxSteps) || defaultMaxSteps)
+      );
+      const turnEndpoint = turnOptions.endpoint || defaultEndpoint || "auto";
       const turnToolExecutor =
         typeof turnOptions.toolExecutor === "function" ? turnOptions.toolExecutor : toolExecutor;
       const skipAutoVerify =
@@ -754,6 +1276,9 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         }
         sections.push("## Task\n" + String(userPrompt || "").trim());
       } else {
+        if (seededContext.textBlocks.length > 0) {
+          sections.push("## Additional Seed Files\n\n" + seededContext.textBlocks.join("\n\n"));
+        }
         sections.push(String(userPrompt || "").trim());
       }
 
@@ -773,6 +1298,11 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
           break;
         }
 
+        const compaction = compactMessagesIfNeeded(messages);
+        if (compaction.compactedCount > 0) {
+          tracker.compactedToolOutputs += compaction.compactedCount;
+        }
+
         let turn;
         try {
           turn = await raceWithSignal(
@@ -786,7 +1316,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
               reasoningEffort: params.reasoningEffort,
               serviceTier: params.serviceTier,
               maxTokens: params.maxTokens,
-              endpoint: "chat"
+              endpoint: turnEndpoint
             }),
             signal
           );
@@ -799,8 +1329,13 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
           throw err;
         }
 
-        tracker.totalPromptTokens += Number(turn.usage?.prompt_tokens || 0);
-        tracker.totalCompletionTokens += Number(turn.usage?.completion_tokens || 0);
+        if (turn.protocolUsed) {
+          tracker.protocolsUsed.add(turn.protocolUsed);
+        }
+        tracker.totalPromptTokens += Number(turn.usage?.prompt_tokens ?? turn.usage?.input_tokens ?? 0);
+        tracker.totalCompletionTokens += Number(
+          turn.usage?.completion_tokens ?? turn.usage?.output_tokens ?? 0
+        );
 
         if (shouldStop()) {
           stopped = true;
@@ -809,7 +1344,6 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         }
 
         if (!turn.toolCalls || turn.toolCalls.length === 0) {
-          // Auto-run verifyCommand once edits were made and give the model a self-heal turn on failure
           if (
             !skipAutoVerify() &&
             verifyCommand &&
@@ -828,7 +1362,15 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
             }
 
             if (vRes && vRes.exitCode !== 0) {
-              messages.push({ role: "assistant", content: turn.content || "" });
+              if (turn.assistantMessage && typeof turn.assistantMessage === "object") {
+                messages.push({
+                  ...turn.assistantMessage,
+                  role: "assistant",
+                  content: turn.content ?? turn.assistantMessage.content ?? ""
+                });
+              } else {
+                messages.push({ role: "assistant", content: turn.content || "" });
+              }
               messages.push({
                 role: "user",
                 content: [
@@ -844,19 +1386,36 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
           }
 
           finalAnswer = turn.content || "(No text output returned by model.)";
-          messages.push({ role: "assistant", content: finalAnswer });
+          if (turn.assistantMessage && typeof turn.assistantMessage === "object") {
+            messages.push({
+              ...turn.assistantMessage,
+              role: "assistant",
+              content: finalAnswer
+            });
+          } else {
+            messages.push({ role: "assistant", content: finalAnswer });
+          }
           exhaustedSteps = false;
           onProgress?.(actor.getStats());
           break;
         }
 
-        messages.push({
-          role: "assistant",
-          content: turn.assistantMessage?.content ?? null,
-          tool_calls: turn.toolCalls
-        });
+        // Preserve full serializable turn.assistantMessage verbatim (including _nativeResponsesItems,
+        // _nativeAnthropicBlocks, reasoning_content, signatures, etc.) across multi-step tool turns!
+        if (turn.assistantMessage && typeof turn.assistantMessage === "object") {
+          messages.push({
+            ...turn.assistantMessage,
+            role: "assistant",
+            tool_calls: turn.assistantMessage.tool_calls || turn.toolCalls
+          });
+        } else {
+          messages.push({
+            role: "assistant",
+            content: turn.content ?? null,
+            tool_calls: turn.toolCalls
+          });
+        }
 
-        // Parse tool calls preserving original indices so tool_call_id response order matches
         const parsedCalls = turn.toolCalls.map((tc, index) => {
           const fnName = tc.function?.name || "unknown";
           let parsedArgs = {};
@@ -892,10 +1451,12 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
                 });
                 if (customRes !== undefined) {
                   handled = true;
-                  if (typeof customRes === "string") {
+                  if (typeof customRes === "string" || Array.isArray(customRes)) {
                     toolOutput = customRes;
                   } else if (customRes && typeof customRes === "object") {
-                    toolOutput = String(customRes.output ?? "");
+                    toolOutput = Array.isArray(customRes.output)
+                      ? customRes.output
+                      : String(customRes.output ?? "");
                     if (customRes.stopTurn) {
                       stopTurnRequested = true;
                       if (typeof customRes.finalAnswer === "string" && customRes.finalAnswer.trim()) {
@@ -916,7 +1477,12 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
                   allowWrite,
                   allowShell,
                   tracker,
-                  signal
+                  signal,
+                  {
+                    workspaceRules,
+                    activatedGlobRules,
+                    supportsImage
+                  }
                 );
               }
             } catch (err) {
@@ -924,17 +1490,29 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
             }
           }
 
+          const normalizedContent = Array.isArray(toolOutput)
+            ? toolOutput
+            : String(toolOutput ?? "").slice(0, 24_000);
+
+          let stepSummary = JSON.stringify(parsedArgs).slice(0, 140);
+          if (typeof normalizedContent === "string") {
+            if (normalizedContent.includes("Instant Syntax Diagnostic Failed")) {
+              stepSummary += " -> [syntax FAILED]";
+            } else if (normalizedContent.includes("[syntax OK]")) {
+              stepSummary += " -> [syntax OK]";
+            }
+          } else if (Array.isArray(normalizedContent)) {
+            stepSummary += ` -> [${normalizedContent.length - 1} image(s)]`;
+          }
+
           resultsByIndex[index] = {
             id: tc.id,
             fnName,
-            summary: JSON.stringify(parsedArgs).slice(0, 140),
-            content: String(toolOutput ?? "").slice(0, 24_000)
+            summary: stepSummary,
+            content: normalizedContent
           };
         };
 
-        // Run read-only workspace tools in parallel, then mutating workspace tools sequentially,
-        // then custom/extra lifecycle tools (e.g. board_post, finish_task) sequentially so writes
-        // always complete before board notifications and verifyCommand checks!
         const readCalls = parsedCalls.filter(
           (c) => READ_ONLY_BUILTIN_TOOLS.has(c.fnName) && !extraToolNames.has(c.fnName)
         );
@@ -972,8 +1550,6 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
 
         if (stopTurnRequested) {
           finalAnswer = toolFinalAnswer || "Task completed.";
-          // Close the tool turn cleanly with an assistant text message so future wakeup
-          // user messages maintain strict role alternation across OpenAI/Claude/Gemini proxies.
           messages.push({ role: "assistant", content: finalAnswer });
           exhaustedSteps = false;
           finishedViaTool = true;
@@ -996,14 +1572,27 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
               messages,
               reasoningEffort: params.reasoningEffort,
               serviceTier: params.serviceTier,
-              endpoint: "chat"
+              endpoint: turnEndpoint
             }),
             signal
           );
-          tracker.totalPromptTokens += Number(wrapTurn.usage?.prompt_tokens || 0);
-          tracker.totalCompletionTokens += Number(wrapTurn.usage?.completion_tokens || 0);
+          if (wrapTurn.protocolUsed) {
+            tracker.protocolsUsed.add(wrapTurn.protocolUsed);
+          }
+          tracker.totalPromptTokens += Number(wrapTurn.usage?.prompt_tokens ?? wrapTurn.usage?.input_tokens ?? 0);
+          tracker.totalCompletionTokens += Number(
+            wrapTurn.usage?.completion_tokens ?? wrapTurn.usage?.output_tokens ?? 0
+          );
           finalAnswer = wrapTurn.content || "(Step limit reached.)";
-          messages.push({ role: "assistant", content: finalAnswer });
+          if (wrapTurn.assistantMessage && typeof wrapTurn.assistantMessage === "object") {
+            messages.push({
+              ...wrapTurn.assistantMessage,
+              role: "assistant",
+              content: finalAnswer
+            });
+          } else {
+            messages.push({ role: "assistant", content: finalAnswer });
+          }
         } catch (err) {
           if (err?.name === "AbortError" || shouldStop()) {
             stopped = true;
@@ -1029,21 +1618,80 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
 }
 
 export async function runMagpieAgentTask(params = {}, env = process.env) {
-  const actor = await createMagpieAgentActor(params, env);
+  const resumeRaw = typeof params.resumeAgentId === "string" ? params.resumeAgentId.trim() : "";
+  const customAgentRaw = typeof params.agentId === "string" ? params.agentId.trim() : "";
+
+  let priorSession = null;
+  let agentId;
+  let resumed = false;
+
+  if (resumeRaw) {
+    const safeResumeId = sanitizeAgentId(resumeRaw);
+    priorSession = await loadSavedAgent(safeResumeId, env);
+    if (!priorSession) {
+      throw new Error(`Saved Magpie agent session "${safeResumeId}" was not found.`);
+    }
+    agentId = customAgentRaw ? sanitizeAgentId(customAgentRaw) : safeResumeId;
+    resumed = true;
+  } else {
+    agentId = customAgentRaw ? sanitizeAgentId(customAgentRaw) : generateAgentId();
+  }
+
+  const actor = await createMagpieAgentActor(
+    {
+      ...params,
+      priorSession
+    },
+    env
+  );
+
   const res = await actor.runTurn(params.task, {
     maxSteps: params.maxSteps,
+    endpoint: params.endpoint,
     signal: params.signal
   });
 
+  const nowIso = new Date().toISOString();
+  const persistedPayload = {
+    agentId,
+    model: actor.resolvedModel,
+    provider: actor.provider,
+    endpoint: actor.endpoint,
+    workspaceRoot: actor.workspaceRoot,
+    allowWrite: actor.allowWrite,
+    allowShell: actor.allowShell,
+    inheritWorkspaceRules: actor.inheritWorkspaceRules,
+    createdAt: priorSession?.createdAt || nowIso,
+    updatedAt: nowIso,
+    turnsExecuted: actor.tracker.turnsExecuted,
+    totalStepsExecuted: (Number(priorSession?.totalStepsExecuted) || 0) + res.stepsExecuted,
+    filesRead: res.filesRead,
+    filesModified: res.filesModified,
+    activatedGlobRules: res.activatedGlobRules,
+    protocolsUsed: res.protocolsUsed,
+    lastSummary: String(res.finalAnswer || "").slice(0, 1200),
+    messages: sanitizeMessagesForAgentStorage(actor.messages)
+  };
+
+  if (params.persistSession !== false) {
+    await writeAgentJsonAtomic(getAgentFilePath(agentId, env), persistedPayload);
+  }
+
   return {
+    agentId,
+    resumed,
     resolvedModel: res.resolvedModel,
     provider: res.provider,
+    protocolsUsed: res.protocolsUsed,
     allowWrite: res.allowWrite,
     allowShell: res.allowShell,
     stepsExecuted: res.stepsExecuted,
+    compactedToolOutputs: res.compactedToolOutputs,
     exhaustedSteps: res.exhaustedSteps,
     filesRead: res.filesRead,
     filesModified: res.filesModified,
+    staticRuleFiles: res.staticRuleFiles,
+    activatedGlobRules: res.activatedGlobRules,
     commandsRun: res.commandsRun,
     verifyResult: res.verifyResult,
     stepLogs: res.stepLogs,

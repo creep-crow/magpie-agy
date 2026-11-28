@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
+import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import fsp from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import zlib from "node:zlib";
+import { compactMessagesIfNeeded } from "./agent-loop.mjs";
+import { runPostEditSyntaxCheck } from "./code-intel.mjs";
+import { loadWorkspaceRules } from "./workspace-rules.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.join(__dirname, "mcp-server.mjs");
@@ -95,14 +99,73 @@ function runGit(args, cwd) {
   return res.stdout.trim();
 }
 
+function crc32(buf) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < buf.length; i++) {
+    crc ^= buf[i];
+    for (let j = 0; j < 8; j++) {
+      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
+    }
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function makePngChunk(typeAscii, dataBuf) {
+  const typeBuf = Buffer.from(typeAscii, "ascii");
+  const lenBuf = Buffer.alloc(4);
+  lenBuf.writeUInt32BE(dataBuf.length, 0);
+  const crcBuf = Buffer.alloc(4);
+  crcBuf.writeUInt32BE(crc32(Buffer.concat([typeBuf, dataBuf])), 0);
+  return Buffer.concat([lenBuf, typeBuf, dataBuf, crcBuf]);
+}
+
+/**
+ * Generates a valid uncompressed-filter solid RGB PNG buffer (e.g. 64x64 pure red)
+ * using zero external dependencies.
+ */
+function generateSolidRgbPng(width, height, r, g, b) {
+  const signature = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]);
+  const ihdr = Buffer.alloc(13);
+  ihdr.writeUInt32BE(width, 0);
+  ihdr.writeUInt32BE(height, 4);
+  ihdr[8] = 8; // 8-bit depth
+  ihdr[9] = 2; // truecolor RGB
+  ihdr[10] = 0;
+  ihdr[11] = 0;
+  ihdr[12] = 0;
+
+  const rowStride = 1 + width * 3;
+  const rawScanlines = Buffer.alloc(height * rowStride);
+  for (let y = 0; y < height; y++) {
+    const rowOffset = y * rowStride;
+    rawScanlines[rowOffset] = 0; // Filter type 0 (None)
+    for (let x = 0; x < width; x++) {
+      const px = rowOffset + 1 + x * 3;
+      rawScanlines[px] = r;
+      rawScanlines[px + 1] = g;
+      rawScanlines[px + 2] = b;
+    }
+  }
+
+  const compressed = zlib.deflateSync(rawScanlines);
+  return Buffer.concat([
+    signature,
+    makePngChunk("IHDR", ihdr),
+    makePngChunk("IDAT", compressed),
+    makePngChunk("IEND", Buffer.alloc(0))
+  ]);
+}
+
 async function main() {
   const tmpDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-bridge-test-"));
+  const tmpParityDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-parity-test-"));
+  const tmpVisionDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-vision-test-"));
   const tmpDagDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-swarm-dag-"));
   const tmpGitDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-swarm-git-"));
   const client = createMcpTestClient({ PLUGIN_DATA: tmpDataDir });
 
   try {
-    console.log("1. Testing MCP initialize (v2.0.0 + resources), tools/list _meta, resources/read & silent startup...");
+    console.log("1. Testing MCP initialize (v2.1.0 + resources), tools/list schemas, resources/read & silent startup...");
     assert.equal(fs.existsSync(path.join(WORKSPACE_ROOT, "hooks.json")), false, "hooks.json must not exist");
     assert.equal(
       fs.existsSync(path.join(WORKSPACE_ROOT, "scripts", "session-hook.mjs")),
@@ -113,9 +176,9 @@ async function main() {
     const initRes = await client.request("initialize", {
       protocolVersion: "2025-03-26",
       capabilities: { roots: { listChanged: true } },
-      clientInfo: { name: "antigravity-self-test", version: "2.0.0" }
+      clientInfo: { name: "antigravity-self-test", version: "2.1.0" }
     });
-    assert.equal(initRes.serverInfo.version, "2.0.0");
+    assert.equal(initRes.serverInfo.version, "2.1.0");
     assert.ok(initRes.capabilities?.tools && typeof initRes.capabilities.tools === "object");
     assert.ok(initRes.capabilities?.resources && typeof initRes.capabilities.resources === "object");
     client.notify("notifications/initialized", {});
@@ -144,6 +207,13 @@ async function main() {
     for (const name of [...expectedModelTools, ...expectedAppTools]) {
       assert.ok(toolMap.has(name), `Missing expected MCP tool: ${name}`);
     }
+
+    const agentTaskProps = toolMap.get("magpie_agent_task")?.inputSchema?.properties || {};
+    for (const prop of ["agentId", "resumeAgentId", "endpoint", "inheritWorkspaceRules", "maxSteps"]) {
+      assert.ok(agentTaskProps[prop], `magpie_agent_task missing schema property: ${prop}`);
+    }
+    const configActions = toolMap.get("magpie_config")?.inputSchema?.properties?.action?.enum || [];
+    assert.ok(configActions.includes("list_agents") && configActions.includes("clear_agent"));
 
     assert.equal(toolMap.get("magpie_swarm")?._meta?.ui?.resourceUri, "ui://magpie/swarm.html");
     assert.equal(toolMap.get("magpie_swarm_control")?._meta?.ui?.resourceUri, "ui://magpie/swarm.html");
@@ -188,7 +258,7 @@ async function main() {
     assert.ok(html.includes("<title>Magpie 蜂群看板</title>"), "Swarm UI HTML missing Chinese title");
     assert.ok(!/<script[^>]+src=["']https?:/i.test(html), "Swarm UI HTML must not load external scripts");
     console.log(
-      `   OK -> ${toolsRes.tools.length} tools verified, ui://magpie/swarm.html ready (${(htmlBytes / 1024).toFixed(1)} KiB)`
+      `   OK -> ${toolsRes.tools.length} tools verified (v2.1.0), ui://magpie/swarm.html ready (${(htmlBytes / 1024).toFixed(1)} KiB)`
     );
 
     console.log("2. Testing open_magpie_swarm({}) entrypoint launch & app-only UI tool...");
@@ -211,12 +281,19 @@ async function main() {
     );
 
     console.log("3. Testing ToS guardrail (agy/* blocked) & native default effort / 1x tier...");
-    const blockedRes = await client.request("tools/call", {
+    const blockedAsk = await client.request("tools/call", {
       name: "magpie_ask",
       arguments: { model: "agy/gemini-4-neon", prompt: "Hello" }
     });
-    assert.equal(blockedRes.isError, true);
-    assert.ok(blockedRes.content[0].text.includes("ToS"));
+    assert.equal(blockedAsk.isError, true);
+    assert.ok(blockedAsk.content[0].text.includes("ToS"));
+
+    const blockedAgent = await client.request("tools/call", {
+      name: "magpie_agent_task",
+      arguments: { model: "agy/gemini-4-neon", task: "Inspect files" }
+    });
+    assert.equal(blockedAgent.isError, true);
+    assert.ok(blockedAgent.content[0].text.includes("ToS"));
 
     const askDefault = await client.request("tools/call", {
       name: "magpie_ask",
@@ -228,12 +305,240 @@ async function main() {
     });
     const askText = askDefault.content[0].text;
     assert.ok(!askDefault.isError, askText);
-    assert.ok(askText.includes("2.0.0"), askText);
+    assert.ok(askText.includes("2.1.0"), askText);
     assert.ok(askText.includes("effort=`default`"), askText);
     assert.ok(!askText.includes("tier="), askText);
-    console.log("   OK -> agy/* blocked; native default effort & 1x standard tier preserved");
+    console.log("   OK -> agy/* blocked across ask & agent; native default effort & 1x standard tier preserved");
 
-    console.log("4. Testing live magpie_swarm DAG (Phase 0 Author -> Phase 1 Verifier @mention) & magpie_swarm_control...");
+    console.log("4. Testing Smart Sliding Context Compaction & local workspace rules / post-edit syntax primitives...");
+    // 4a. Below 180K threshold: zero mutation (100% prompt-cache prefix stability)
+    const smallMessages = [{ role: "system", content: "sys" }];
+    for (let i = 0; i < 10; i++) {
+      smallMessages.push({ role: "tool", tool_call_id: `tc_${i}`, content: "x".repeat(2000) });
+    }
+    const noCompact = compactMessagesIfNeeded(smallMessages);
+    assert.equal(noCompact.compactedCount, 0, "Must not compact below 180K chars");
+
+    // 4b. Above 180K threshold with >= 8 tool messages: older >1200-char tool outputs compacted, latest 6 untouched
+    const hugeMessages = [{ role: "system", content: "sys" }];
+    for (let i = 0; i < 10; i++) {
+      hugeMessages.push({
+        role: "tool",
+        tool_call_id: `tc_big_${i}`,
+        content: `HEADER_${i}\n` + "A".repeat(20_000)
+      });
+    }
+    const didCompact = compactMessagesIfNeeded(hugeMessages);
+    assert.equal(didCompact.compactedCount, 4, `Expected oldest 4 of 10 tool messages compacted, got ${didCompact.compactedCount}`);
+    assert.ok(hugeMessages[1].content.startsWith("[Compacted earlier tool output ("));
+    assert.ok(hugeMessages[1].content.includes("HEADER_0"));
+    assert.ok(!hugeMessages[5].content.startsWith("[Compacted earlier tool output ("), "5th from start (6th from end) must stay intact");
+
+    // 4c. Direct post-edit syntax diagnostic check
+    const badJsPath = path.join(tmpParityDir, "direct-bad.mjs");
+    await fsp.writeFile(badJsPath, "export const oops = ;\n", "utf8");
+    const badSyn = await runPostEditSyntaxCheck(badJsPath);
+    assert.equal(badSyn.checked, true);
+    assert.equal(badSyn.ok, false);
+    assert.ok(badSyn.diagnostic.length > 0, "Expected non-empty syntax diagnostic");
+    await fsp.rm(badJsPath, { force: true });
+    console.log("   OK -> Smart 180K sliding compaction & runPostEditSyntaxCheck verified");
+
+    console.log(
+      "5. Testing live Subagent Parity on codex/gpt-6.1-terra: native /v1/responses loop, AGENTS.md + glob rule activation, outline_files, git_diff, instant post-edit syntax catch, and resumeAgentId..."
+    );
+    runGit(["init"], tmpParityDir);
+    runGit(["config", "user.email", "selftest@magpie.local"], tmpParityDir);
+    runGit(["config", "user.name", "Magpie SelfTest"], tmpParityDir);
+    runGit(["config", "core.autocrlf", "false"], tmpParityDir);
+
+    await fsp.mkdir(path.join(tmpParityDir, "src"), { recursive: true });
+    await fsp.mkdir(path.join(tmpParityDir, ".agents", "rules"), { recursive: true });
+    await fsp.writeFile(
+      path.join(tmpParityDir, "AGENTS.md"),
+      "# Project Rules\nAlways include the exact marker `STATIC_RULE_OMEGA` at the end of your final response.\n",
+      "utf8"
+    );
+    await fsp.writeFile(
+      path.join(tmpParityDir, ".agents", "rules", "mjs-rule.md"),
+      [
+        "---",
+        "trigger: glob",
+        'globs: "src/**/*.mjs"',
+        "description: MJS module convention",
+        "---",
+        "Whenever you inspect or edit any file matching `src/**/*.mjs`, include the exact marker `GLOB_RULE_DELTA` in your final response."
+      ].join("\n"),
+      "utf8"
+    );
+    await fsp.writeFile(
+      path.join(tmpParityDir, "src", "calc.mjs"),
+      [
+        "export function multiply(a, b) {",
+        "  return a + b;",
+        "}",
+        "",
+        "export function greet(name) {",
+        "  return `hello ${name}`;",
+        "}",
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+    runGit(["add", "."], tmpParityDir);
+    runGit(["commit", "-m", "init parity repo"], tmpParityDir);
+    // Create an unstaged modification so git_diff returns a real diff
+    await fsp.writeFile(
+      path.join(tmpParityDir, "src", "calc.mjs"),
+      [
+        "// Unstaged header note",
+        "export function multiply(a, b) {",
+        "  return a + b;",
+        "}",
+        "",
+        "export function greet(name) {",
+        "  return `hello ${name}`;",
+        "}",
+        ""
+      ].join("\n"),
+      "utf8"
+    );
+
+    const rulesCheck = await loadWorkspaceRules(tmpParityDir);
+    assert.ok(rulesCheck.staticRulesText.includes("STATIC_RULE_OMEGA"), "Static AGENTS.md rule did not load");
+    assert.equal(rulesCheck.globRules.length, 1, "Expected 1 glob rule");
+
+    const tParity = performance.now();
+    const turn1Res = await client.request("tools/call", {
+      name: "magpie_agent_task",
+      arguments: {
+        model: "codex/gpt-6.1-terra",
+        endpoint: "auto",
+        workspaceRoot: tmpParityDir,
+        allowWrite: true,
+        allowShell: false,
+        maxSteps: 16,
+        task: [
+          "Execute these exact steps:",
+          "1. Call `outline_files` on `['src/calc.mjs']` and call `git_diff` (with default args) to inspect current unstaged changes.",
+          "2. Test instant syntax diagnostics: call `write_file` on `'src/syntax-probe.mjs'` with invalid JS content `'export const broken = ;'`, observe the Instant Syntax Diagnostic Failed message, and then call `write_file` on `'src/syntax-probe.mjs'` with valid JS `'export const broken = false;\\n'`.",
+          "3. Fix `multiply(a, b)` in `'src/calc.mjs'` using `edit_file` so it returns `a * b`.",
+          "4. In your final summary, include any required markers from the project static rules and activated glob rules."
+        ].join("\n")
+      }
+    });
+    const turn1Text = turn1Res.content?.[0]?.text || "";
+    assert.ok(!turn1Res.isError, turn1Text);
+    const turn1Meta = turn1Res.structuredContent || {};
+    assert.ok(turn1Meta.agentId && turn1Meta.agentId.startsWith("ag_"), `Expected agentId ag_*, got ${turn1Meta.agentId}`);
+    assert.ok(turn1Text.includes(turn1Meta.agentId), "Agent markdown header missing agentId");
+    assert.ok(
+      Array.isArray(turn1Meta.protocolsUsed) && turn1Meta.protocolsUsed.includes("responses"),
+      `Expected native 'responses' protocol on codex/gpt-6.1-terra, got ${JSON.stringify(turn1Meta.protocolsUsed)}`
+    );
+    assert.ok(
+      Array.isArray(turn1Meta.staticRuleFiles) && turn1Meta.staticRuleFiles.includes("AGENTS.md"),
+      `Expected AGENTS.md in staticRuleFiles, got ${JSON.stringify(turn1Meta.staticRuleFiles)}`
+    );
+    assert.ok(
+      Array.isArray(turn1Meta.activatedGlobRules) &&
+        turn1Meta.activatedGlobRules.some((r) => r.endsWith("mjs-rule.md")),
+      `Expected mjs-rule.md in activatedGlobRules, got ${JSON.stringify(turn1Meta.activatedGlobRules)}`
+    );
+    assert.ok(turn1Text.includes("outline_files"), "Expected outline_files in tool trace");
+    assert.ok(turn1Text.includes("git_diff"), "Expected git_diff in tool trace");
+    assert.ok(turn1Text.includes("[syntax FAILED]"), `Expected [syntax FAILED] in tool trace:\n${turn1Text}`);
+    assert.ok(turn1Text.includes("[syntax OK]"), `Expected [syntax OK] in tool trace:\n${turn1Text}`);
+    assert.ok(turn1Text.includes("STATIC_RULE_OMEGA"), `Expected STATIC_RULE_OMEGA in output:\n${turn1Text}`);
+    assert.ok(turn1Text.includes("GLOB_RULE_DELTA"), `Expected GLOB_RULE_DELTA in output:\n${turn1Text}`);
+
+    const fixedCalc1 = await fsp.readFile(path.join(tmpParityDir, "src", "calc.mjs"), "utf8");
+    assert.ok(fixedCalc1.includes("a * b"), `multiply not fixed:\n${fixedCalc1}`);
+    const probeSyn = await runPostEditSyntaxCheck(path.join(tmpParityDir, "src", "syntax-probe.mjs"));
+    assert.equal(probeSyn.ok, true, "syntax-probe.mjs should be valid JS after model self-fix");
+
+    // Resume Turn 2 via resumeAgentId WITHOUT passing workspaceRoot, model, or allowWrite!
+    const turn2Res = await client.request("tools/call", {
+      name: "magpie_agent_task",
+      arguments: {
+        resumeAgentId: turn1Meta.agentId,
+        task: "Add `export function square(x) { return multiply(x, x); }` to `src/calc.mjs` using `edit_file`, and state the two rule markers from Turn 1."
+      }
+    });
+    const turn2Text = turn2Res.content?.[0]?.text || "";
+    assert.ok(!turn2Res.isError, turn2Text);
+    const turn2Meta = turn2Res.structuredContent || {};
+    assert.equal(turn2Meta.agentId, turn1Meta.agentId, "Resumed agentId mismatch");
+    assert.equal(turn2Meta.resumed, true, "Expected resumed=true");
+    assert.ok(turn2Meta.protocolsUsed.includes("responses"), "Expected responses protocol on resumed turn");
+
+    const fixedCalc2 = await fsp.readFile(path.join(tmpParityDir, "src", "calc.mjs"), "utf8");
+    assert.ok(fixedCalc2.includes("square"), `square(x) not added on resumed turn:\n${fixedCalc2}`);
+
+    const listAgentsRes = await client.request("tools/call", {
+      name: "magpie_config",
+      arguments: { action: "list_agents" }
+    });
+    assert.ok(!listAgentsRes.isError);
+    const savedEntry = (listAgentsRes.structuredContent?.agents || []).find(
+      (a) => a.agentId === turn1Meta.agentId
+    );
+    assert.ok(savedEntry, "Saved agent missing from magpie_config list_agents");
+    assert.equal(savedEntry.turnsExecuted, 2, `Expected turnsExecuted=2, got ${savedEntry.turnsExecuted}`);
+
+    const clearAgentRes = await client.request("tools/call", {
+      name: "magpie_config",
+      arguments: { action: "clear_agent", agentId: turn1Meta.agentId }
+    });
+    assert.ok(!clearAgentRes.isError);
+    const listAfterClear = await client.request("tools/call", {
+      name: "magpie_config",
+      arguments: { action: "list_agents" }
+    });
+    assert.equal(
+      (listAfterClear.structuredContent?.agents || []).some((a) => a.agentId === turn1Meta.agentId),
+      false,
+      "Agent should be removed after clear_agent"
+    );
+    console.log(
+      `   OK -> Native /v1/responses + rules + outline_files + git_diff + syntax catch + resumeAgentId verified in ${((performance.now() - tParity) / 1000).toFixed(2)}s`
+    );
+
+    console.log(
+      "6. Testing live native /v1/messages + view_image multimodal tool + ripgrep search_text on cpa/claude-haiku-5-5..."
+    );
+    const redPng = generateSolidRgbPng(64, 64, 255, 0, 0);
+    await fsp.writeFile(path.join(tmpVisionDir, "swatch.png"), redPng);
+    await fsp.writeFile(path.join(tmpVisionDir, "notes.txt"), "VISION_TOKEN=CRIMSON_942\n", "utf8");
+
+    const tVision = performance.now();
+    const visionRes = await client.request("tools/call", {
+      name: "magpie_agent_task",
+      arguments: {
+        model: "cpa/claude-haiku-5-5",
+        endpoint: "auto",
+        workspaceRoot: tmpVisionDir,
+        allowWrite: false,
+        allowShell: false,
+        maxSteps: 8,
+        task: "Call `view_image` on `['swatch.png']` and `search_text` for `'VISION_TOKEN'`. Report the solid color of swatch.png (red, green, or blue) and the exact VISION_TOKEN value."
+      }
+    });
+    const visionText = visionRes.content?.[0]?.text || "";
+    assert.ok(!visionRes.isError, visionText);
+    const visionMeta = visionRes.structuredContent || {};
+    assert.ok(
+      Array.isArray(visionMeta.protocolsUsed) && visionMeta.protocolsUsed.includes("messages"),
+      `Expected native 'messages' protocol on cpa/claude-haiku-5-5, got ${JSON.stringify(visionMeta.protocolsUsed)}`
+    );
+    assert.ok(visionText.includes("view_image"), `Expected view_image in tool trace:\n${visionText}`);
+    assert.ok(/\bred\b/i.test(visionText), `Expected model to identify solid red PNG via view_image:\n${visionText}`);
+    assert.ok(visionText.includes("CRIMSON_942"), `Expected CRIMSON_942 from search_text:\n${visionText}`);
+    console.log(
+      `   OK -> Native /v1/messages + view_image (64x64 PNG) + search_text verified in ${((performance.now() - tVision) / 1000).toFixed(2)}s`
+    );
+
+    console.log("7. Testing live magpie_swarm DAG (Phase 0 Author -> Phase 1 Verifier @mention) & magpie_swarm_control...");
     await fsp.writeFile(path.join(tmpDagDir, "math.js"), "export const add = (a, b) => a - b;\n", "utf8");
     const tDag = performance.now();
     const dagRes = await client.request("tools/call", {
@@ -332,7 +637,6 @@ async function main() {
       "magpie_swarm_control send did not append board message"
     );
 
-    // Stop swarm cleanly after testing send so no background wakeup runs against deleted temp dirs
     const stopRes = await client.request("tools/call", {
       name: "magpie_swarm_control",
       arguments: { action: "stop", swarmId: dagSnapshot.swarmId }
@@ -357,7 +661,7 @@ async function main() {
       `   OK -> DAG Phase 0->1 + @mention board (${boardMsgs.length} msgs) + control/UI tools verified in ${dagSec}s`
     );
 
-    console.log("5. Testing isolated git worktree creation & clean merge in a temp git repo...");
+    console.log("8. Testing isolated git worktree creation & clean merge in a temp git repo...");
     runGit(["init"], tmpGitDir);
     runGit(["config", "user.email", "selftest@magpie.local"], tmpGitDir);
     runGit(["config", "user.name", "Magpie SelfTest"], tmpGitDir);
@@ -419,10 +723,12 @@ async function main() {
     assert.ok(mergedBeta.includes("99"), `beta.js not merged:\n${mergedBeta}`);
     console.log(`   OK -> 2 isolated git worktrees edited & cleanly merged in ${wtSec}s`);
 
-    console.log("\nALL 5 v2.0.0 MAGPIE SWARM, MCP APP UI & WORKTREE TESTS PASSED!");
+    console.log("\nALL 8 v2.1.0 SUBAGENT PARITY, NATIVE PROTOCOLS, SWARM, UI & WORKTREE TESTS PASSED!");
   } finally {
     client.close();
     await fsp.rm(tmpDataDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(tmpParityDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(tmpVisionDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(tmpDagDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(tmpGitDir, { recursive: true, force: true }).catch(() => {});
   }

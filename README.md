@@ -1,5 +1,7 @@
 # Magpie Gateway Bridge (`magpie-bridge`)
 
+**Language**: English | [简体中文](./README.zh-CN.md)
+
 An official-spec [Google Antigravity](https://antigravity.google) plugin that connects Antigravity to external LLM providers hosted on a local **Magpie** gateway (default `http://127.0.0.1:3425`). It delivers a DAG multi-worker Swarm engine with a shared `@mention` message board, isolated Git worktrees with conflict-checked merging, an interactive Simplified Chinese **`Magpie 蜂群看板`** MCP App UI, and low-latency streaming—while keeping your native Antigravity subscription login untouched and ToS-compliant.
 
 > **中文简介**：本插件让 Google Antigravity（AGY）在保持官方账号原生登录、完整使用 AGY 原生订阅模型的前提下，无缝将单次问答、多文件并发批处理、多模型并行会审、单路自主编码，以及支持 DAG 阶段依赖编排、Worker 间 `@mention` 实时协作返工、Git Worktree 隔离合并与交互式中文 **`Magpie 蜂群看板`** 的多路外部模型蜂群任务，直接派发给本地 Magpie 网关接入的第三方供应商模型（如 `codex`、`cpa`、`ai-studio` 等）。
@@ -345,7 +347,8 @@ node ./scripts/build-ui.mjs --clean
 ├── plugin.json                # Antigravity plugin manifest
 ├── mcp_config.json            # Local stdio MCP server definition (magpie-bridge_gateway)
 ├── LICENSE                    # MIT License
-├── README.md                  # Product documentation
+├── README.md                  # English documentation
+├── README.zh-CN.md            # Simplified Chinese documentation (简体中文文档)
 ├── assets/
 │   ├── logo.svg               # Plugin icon
 │   └── swarm-ui.html          # Pre-built single-file MCP App UI (Magpie 蜂群看板)

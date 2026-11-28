@@ -160,7 +160,7 @@ const APP_CSS = `
   --bd-warning: var(--color-border-warning, var(--fb-border-warning));
   --bd-danger: var(--color-border-danger, var(--fb-border-danger));
   --ring: var(--color-ring-primary, var(--fb-ring-primary));
-  --sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif);
+  --sans: var(--font-sans, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", "Noto Sans SC", Roboto, Oxygen, Ubuntu, Cantarell, sans-serif);
   --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", monospace;
   --r-sm: 4px;
   --r-md: 6px;
@@ -539,10 +539,9 @@ html[data-surface="full"] .app-shell {
 }
 
 .pane-title {
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
-  text-transform: uppercase;
-  letter-spacing: 0.04em;
+  letter-spacing: 0.02em;
   color: var(--tx-2);
 }
 
@@ -578,7 +577,7 @@ html[data-surface="inline"] .pane-board .pane-scroll {
 }
 
 .phase-tag {
-  font-family: var(--mono);
+  font-family: var(--sans);
   font-size: 11px;
   font-weight: 600;
   color: var(--tx-1);
@@ -981,7 +980,7 @@ html[data-surface="inline"] .pane-board .pane-scroll {
 }
 
 .kind-badge {
-  font-family: var(--mono);
+  font-family: var(--sans);
   font-size: 10px;
   font-weight: 600;
   padding: 0 5px;
@@ -1075,6 +1074,10 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   background: var(--bg-1);
   color: var(--tx-1);
   font-size: 12px;
+  font-family: var(--sans);
+}
+
+#composer-target {
   font-family: var(--mono);
 }
 
@@ -1397,7 +1400,7 @@ const state = {
   canMessage: false,
   canCallTools: true,
   loading: true,
-  loadingNote: "Connecting to Magpie Swarm...",
+  loadingNote: "正在连接 Magpie 蜂群看板...",
   activeSwarm: null,
   swarms: [],
   gateway: null,
@@ -1521,15 +1524,15 @@ function formatDuration(ms) {
   const totalSec = Math.floor(safe / 1000);
   if (totalSec < 60) {
     const tenths = Math.floor((safe % 1000) / 100);
-    return totalSec + "." + tenths + "s";
+    return totalSec + "." + tenths + "秒";
   }
   const mins = Math.floor(totalSec / 60);
   const secs = totalSec % 60;
   if (mins < 60) {
-    return mins + "m " + String(secs).padStart(2, "0") + "s";
+    return mins + "分" + String(secs).padStart(2, "0") + "秒";
   }
   const hrs = Math.floor(mins / 60);
-  return hrs + "h " + String(mins % 60).padStart(2, "0") + "m";
+  return hrs + "时" + String(mins % 60).padStart(2, "0") + "分";
 }
 
 function formatTokens(n) {
@@ -1617,12 +1620,54 @@ function getSwarmElapsedMs(swarm) {
   return Number(swarm.wallTimeMs) || 0;
 }
 
+const STATUS_LABELS = {
+  running: "运行中",
+  completed: "已完成",
+  done: "已完成",
+  failed: "失败",
+  stopped: "已停止",
+  pending: "等待中",
+  working: "执行中",
+  waiting: "待命中",
+};
+
+function formatStatusLabel(status) {
+  const key = String(status || "").toLowerCase();
+  return STATUS_LABELS[key] || String(status || "未知");
+}
+
+const ROLE_LABELS = {
+  author: "开发",
+  verifier: "验收",
+  researcher: "调研",
+};
+
+function formatRoleLabel(role) {
+  const key = String(role || "author").toLowerCase();
+  return ROLE_LABELS[key] || String(role || "开发");
+}
+
+const KIND_LABELS = {
+  brief: "任务指派",
+  message: "消息",
+  handoff: "交接",
+  review: "审查",
+  fix_request: "返工要求",
+  done: "完成",
+  system: "系统",
+};
+
+function formatKindLabel(kind) {
+  const key = String(kind || "message").toLowerCase();
+  return KIND_LABELS[key] || String(kind || "消息");
+}
+
 function getVerifyBadgeInfo(verifyResult) {
   if (verifyResult == null) return null;
   if (typeof verifyResult === "boolean") {
     return {
       ok: verifyResult,
-      label: verifyResult ? "Verify PASS" : "Verify FAIL",
+      label: verifyResult ? "校验通过" : "校验失败",
       detail: "",
     };
   }
@@ -1631,7 +1676,7 @@ function getVerifyBadgeInfo(verifyResult) {
     const ok = lower.includes("pass") || lower === "ok" || lower === "true";
     return {
       ok,
-      label: ok ? "Verify PASS" : "Verify FAIL",
+      label: ok ? "校验通过" : "校验失败",
       detail: verifyResult,
     };
   }
@@ -1646,10 +1691,10 @@ function getVerifyBadgeInfo(verifyResult) {
       verifyResult.summary ||
       verifyResult.output ||
       verifyResult.command ||
-      (verifyResult.exitCode != null ? "exit " + verifyResult.exitCode : "");
+      (verifyResult.exitCode != null ? "退出码 " + verifyResult.exitCode : "");
     return {
       ok,
-      label: ok ? "Verify PASS" : "Verify FAIL",
+      label: ok ? "校验通过" : "校验失败",
       detail: String(detail || ""),
     };
   }
@@ -1745,7 +1790,7 @@ function applyHostContext(ctx) {
 function callServerToolSafe(name, args, opts) {
   const isPoll = Boolean(opts && opts.isPoll);
   if (!state.connected || !state.canCallTools) {
-    return Promise.reject(new Error("Server tools unavailable in current host."));
+    return Promise.reject(new Error("当前宿主环境不支持调用服务端工具。"));
   }
   if (isPoll && inFlightCalls >= 1) {
     return Promise.resolve(null);
@@ -1843,11 +1888,11 @@ app.ontoolinput = (params) => {
   state.loading = true;
   state.errorBanner = null;
   if (args.title) {
-    state.loadingNote = "Launching swarm: " + String(args.title) + "...";
+    state.loadingNote = "正在启动蜂群：" + String(args.title) + "...";
   } else if (args.swarmId) {
-    state.loadingNote = "Loading swarm " + String(args.swarmId) + "...";
+    state.loadingNote = "正在加载蜂群 " + String(args.swarmId) + "...";
   } else {
-    state.loadingNote = "Loading Magpie Swarm...";
+    state.loadingNote = "正在加载 Magpie 蜂群看板...";
   }
   renderAll();
 };
@@ -1856,7 +1901,7 @@ app.ontoolresult = (result) => {
   receivedInitialResult = true;
   if (result && result.isError) {
     state.loading = false;
-    state.errorBanner = extractTextFromResult(result) || "Tool call returned an error.";
+    state.errorBanner = extractTextFromResult(result) || "工具调用返回错误。";
     renderAll();
     return;
   }
@@ -1875,7 +1920,7 @@ app.ontoolresult = (result) => {
 app.ontoolcancelled = () => {
   state.loading = false;
   state.loadingNote = "";
-  showToast("Tool call was cancelled.", "info");
+  showToast("工具调用已取消。", "info");
   renderAll();
 };
 
@@ -1967,14 +2012,14 @@ async function refreshSwarmsList(opts) {
   try {
     const res = await callServerToolSafe("magpie_ui_list_swarms", {});
     if (res && res.isError) {
-      if (!silent) showToast(extractTextFromResult(res) || "Failed to list swarms", "danger");
+      if (!silent) showToast(extractTextFromResult(res) || "获取蜂群列表失败", "danger");
       return;
     }
     if (res && res.structuredContent) {
       applyStructuredData(res.structuredContent);
     }
   } catch (err) {
-    if (!silent) showToast("List swarms failed: " + err.message, "danger");
+    if (!silent) showToast("获取蜂群列表失败：" + err.message, "danger");
   }
 }
 
@@ -1991,14 +2036,14 @@ async function selectSwarm(swarmId) {
   try {
     const res = await callServerToolSafe("magpie_ui_get_swarm", { swarmId });
     if (res && res.isError) {
-      showToast(extractTextFromResult(res) || "Could not load swarm", "danger");
+      showToast(extractTextFromResult(res) || "无法加载该蜂群", "danger");
       return;
     }
     if (res && res.structuredContent) {
       applyStructuredData(res.structuredContent);
     }
   } catch (err) {
-    showToast("Failed to load swarm: " + err.message, "danger");
+    showToast("加载蜂群失败：" + err.message, "danger");
   } finally {
     state.busyAction = null;
     renderHeader();
@@ -2019,7 +2064,7 @@ async function handleRefreshClick() {
     }
     await refreshSwarmsList({ silent: true });
   } catch (err) {
-    showToast("Refresh failed: " + err.message, "danger");
+    showToast("刷新失败：" + err.message, "danger");
   } finally {
     state.busyAction = null;
     renderHeader();
@@ -2035,15 +2080,15 @@ async function handleStopSwarm() {
       swarmId: state.activeSwarm.swarmId,
     });
     if (res && res.isError) {
-      showToast(extractTextFromResult(res) || "Stop failed", "danger");
+      showToast(extractTextFromResult(res) || "停止蜂群失败", "danger");
       return;
     }
     if (res && res.structuredContent) {
       applyStructuredData(res.structuredContent);
-      showToast("Swarm stopped.", "info");
+      showToast("已停止蜂群。", "info");
     }
   } catch (err) {
-    showToast("Stop failed: " + err.message, "danger");
+    showToast("停止蜂群失败：" + err.message, "danger");
   } finally {
     state.busyAction = null;
     renderHeader();
@@ -2059,7 +2104,7 @@ async function handleMergeWorktrees() {
       swarmId: state.activeSwarm.swarmId,
     });
     if (res && res.isError) {
-      showToast(extractTextFromResult(res) || "Worktree merge failed", "danger");
+      showToast(extractTextFromResult(res) || "合并工作树失败", "danger");
       return;
     }
     if (res && res.structuredContent) {
@@ -2067,13 +2112,13 @@ async function handleMergeWorktrees() {
       const mr = res.structuredContent.mergeResult;
       if (mr && mr.ok) {
         const count = Array.isArray(mr.filesApplied) ? mr.filesApplied.length : 0;
-        showToast("Merged worktrees (" + count + " files applied).", "success");
+        showToast("工作树合并成功（已应用 " + count + " 个文件）。", "success");
       } else {
-        showToast("Merge finished with conflicts — see banner.", "danger");
+        showToast("合并存在冲突，请查看上方提示横幅。", "danger");
       }
     }
   } catch (err) {
-    showToast("Merge failed: " + err.message, "danger");
+    showToast("合并工作树失败：" + err.message, "danger");
   } finally {
     state.busyAction = null;
     renderHeader();
@@ -2102,16 +2147,16 @@ async function handleSendMessage(e) {
       text,
     });
     if (res && res.isError) {
-      showToast(extractTextFromResult(res) || "Failed to post message", "danger");
+      showToast(extractTextFromResult(res) || "发送消息失败", "danger");
       return;
     }
     if (input) input.value = "";
     if (res && res.structuredContent) {
       applyStructuredData(res.structuredContent);
-      showToast("Posted to " + target, "success");
+      showToast("已发送至 " + target, "success");
     }
   } catch (err) {
-    showToast("Send failed: " + err.message, "danger");
+    showToast("发送失败：" + err.message, "danger");
   } finally {
     state.busyAction = null;
     updateComposerDisabled();
@@ -2123,29 +2168,29 @@ async function handleSendSummaryToChat() {
   const sw = state.activeSwarm;
   const workers = Array.isArray(sw.workers) ? sw.workers : [];
   const lines = [
-    "### Magpie Swarm Summary: " + (sw.title || sw.swarmId),
-    "- **Swarm ID**: " + sw.swarmId,
-    "- **Status**: " + sw.status + " (" + formatDuration(getSwarmElapsedMs(sw)) + ")",
+    "### Magpie 蜂群摘要：" + (sw.title || sw.swarmId),
+    "- **蜂群 ID**：" + sw.swarmId,
+    "- **状态**：" + formatStatusLabel(sw.status) + "（耗时 " + formatDuration(getSwarmElapsedMs(sw)) + "）",
   ];
-  if (sw.workspaceRoot) lines.push("- **Workspace**: " + sw.workspaceRoot);
+  if (sw.workspaceRoot) lines.push("- **工作区**：" + sw.workspaceRoot);
   if (workers.length > 0) {
-    lines.push("", "**Workers:**");
+    lines.push("", "**Worker 状态：**");
     for (const w of workers) {
       const mods = Array.isArray(w.filesModified) && w.filesModified.length
-        ? " | modified: " + w.filesModified.join(", ")
+        ? " | 已改文件：" + w.filesModified.join(", ")
         : "";
       const summary = w.lastSummary ? " — " + w.lastSummary.slice(0, 220) : "";
       lines.push(
-        "- @" + w.name + " [" + (w.role || "author") + ", Phase " + (w.phase ?? 0) + ", " + w.status + "]" + mods + summary
+        "- @" + w.name + " [" + formatRoleLabel(w.role || "author") + "，阶段 " + (w.phase ?? 0) + "，" + formatStatusLabel(w.status) + "]" + mods + summary
       );
     }
   }
   const board = Array.isArray(sw.board) ? sw.board : [];
   const recentDone = board.filter((m) => m.kind === "done" || m.kind === "review").slice(-4);
   if (recentDone.length > 0) {
-    lines.push("", "**Latest Highlights:**");
+    lines.push("", "**近期关键动态：**");
     for (const m of recentDone) {
-      lines.push("- #" + m.seq + " (" + m.from + ", " + m.kind + "): " + String(m.text || "").slice(0, 260));
+      lines.push("- #" + m.seq + "（" + m.from + "，" + formatKindLabel(m.kind) + "）：" + String(m.text || "").slice(0, 260));
     }
   }
 
@@ -2156,9 +2201,9 @@ async function handleSendSummaryToChat() {
       role: "user",
       content: [{ type: "text", text: lines.join("\n") }],
     });
-    showToast("Summary sent to conversation.", "success");
+    showToast("摘要已发送至对话。", "success");
   } catch (err) {
-    showToast("Could not send to chat: " + err.message, "danger");
+    showToast("无法发送到对话：" + err.message, "danger");
   } finally {
     state.busyAction = null;
     updateComposerDisabled();
@@ -2177,10 +2222,10 @@ async function openFileInAuxPane(filePath, baseDir) {
       TOGGLE_AUX_PANE_RESULT_SCHEMA
     );
     if (res && res.isError) {
-      showToast("Side pane unavailable for " + getBasename(filePath), "info");
+      showToast("侧边栏无法打开文件 " + getBasename(filePath), "info");
     }
   } catch (_) {
-    showToast("Host does not support file side pane here.", "info");
+    showToast("当前视图不支持在侧边栏打开文件。", "info");
   }
 }
 
@@ -2195,19 +2240,19 @@ async function handleLaunchSwarm(formRoot) {
     const name = String(w.name || "").trim();
     const task = String(w.task || "").trim();
     if (!name) {
-      showToast("Worker #" + (i + 1) + " needs a name.", "danger");
+      showToast("第 " + (i + 1) + " 个 Worker 缺少名称。", "danger");
       return;
     }
     if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
-      showToast("Invalid worker name '" + name + "' (use letters, digits, -, _).", "danger");
+      showToast("Worker 名称 '" + name + "' 无效（仅支持字母、数字、-、_）。", "danger");
       return;
     }
     if (nameSet.has(name)) {
-      showToast("Duplicate worker name: " + name, "danger");
+      showToast("Worker 名称重复：" + name, "danger");
       return;
     }
     if (!task) {
-      showToast("Worker @" + name + " needs a task prompt.", "danger");
+      showToast("请为 @" + name + " 填写任务说明。", "danger");
       return;
     }
     nameSet.add(name);
@@ -2229,7 +2274,7 @@ async function handleLaunchSwarm(formRoot) {
   }
 
   if (cleanedWorkers.length === 0) {
-    showToast("Add at least one worker.", "danger");
+    showToast("请至少添加 1 个 Worker。", "danger");
     return;
   }
 
@@ -2238,18 +2283,18 @@ async function handleLaunchSwarm(formRoot) {
     if (!w.dependsOn) continue;
     for (const dep of w.dependsOn) {
       if (dep === w.name) {
-        showToast("Worker @" + w.name + " cannot depend on itself.", "danger");
+        showToast("Worker @" + w.name + " 不能依赖自身。", "danger");
         return;
       }
       if (!nameSet.has(dep)) {
-        showToast("Unknown dependency '@" + dep + "' on @" + w.name, "danger");
+        showToast("@" + w.name + " 引用了未知的依赖 @" + dep, "danger");
         return;
       }
     }
   }
 
   const payload = {
-    title: d.title.trim() || "Magpie Swarm (" + cleanedWorkers.length + " workers)",
+    title: d.title.trim() || "Magpie 蜂群（" + cleanedWorkers.length + " 个 Worker）",
     allowWrite: Boolean(d.allowWrite),
     allowShell: Boolean(d.allowShell),
     isolatedWorktree: Boolean(d.isolatedWorktree),
@@ -2265,16 +2310,16 @@ async function handleLaunchSwarm(formRoot) {
   try {
     const res = await callServerToolSafe("magpie_ui_start_swarm", payload);
     if (res && res.isError) {
-      showToast(extractTextFromResult(res) || "Failed to launch swarm", "danger");
+      showToast(extractTextFromResult(res) || "启动蜂群失败", "danger");
       return;
     }
     state.drawerOpen = false;
     if (res && res.structuredContent) {
       applyStructuredData(res.structuredContent);
-      showToast("Swarm launched!", "success");
+      showToast("蜂群已启动！", "success");
     }
   } catch (err) {
-    showToast("Launch failed: " + err.message, "danger");
+    showToast("启动失败：" + err.message, "danger");
   } finally {
     state.busyAction = null;
     renderLauncherPanels();
@@ -2290,13 +2335,13 @@ function renderHeader() {
   const select = document.getElementById("swarm-select");
   if (select) {
     const prevVal = sw ? sw.swarmId : "";
-    const opts = ['<option value="">Overview / Swarms (' + state.swarms.length + ")</option>"];
+    const opts = ['<option value="">概览 / 全部蜂群（' + state.swarms.length + "）</option>"];
     for (const item of state.swarms) {
       const id = String(item.swarmId || "");
       const label =
         (item.title || id) +
         " [" +
-        (item.status || "?") +
+        formatStatusLabel(item.status) +
         (item.workerCount != null ? " " + (item.doneCount || 0) + "/" + item.workerCount : "") +
         "]";
       opts.push(
@@ -2321,14 +2366,14 @@ function renderHeader() {
           '<span class="status-pill ' +
           (on ? "st-completed" : "st-failed") +
           '"><span class="status-dot"></span>' +
-          (on ? "Gateway Online" : "Gateway Offline") +
+          (on ? "网关在线" : "网关离线") +
           "</span>";
       } else {
         statusWrap.innerHTML = "";
       }
     } else {
       const st = String(sw.status || "running");
-      const label = st.charAt(0).toUpperCase() + st.slice(1);
+      const label = formatStatusLabel(st);
       const pulse = st === "running" ? " pulse" : "";
       statusWrap.innerHTML =
         '<span class="status-pill st-' +
@@ -2337,7 +2382,7 @@ function renderHeader() {
         pulse +
         '"></span>' +
         escapeHtml(label) +
-        '</span><span id="elapsed-display" class="elapsed-badge" title="Elapsed wall time">' +
+        '</span><span id="elapsed-display" class="elapsed-badge" title="已运行耗时">' +
         escapeHtml(formatDuration(getSwarmElapsedMs(sw))) +
         "</span>";
     }
@@ -2369,7 +2414,7 @@ function renderHeader() {
 
   const newBtn = document.getElementById("btn-new-swarm");
   if (newBtn) {
-    newBtn.textContent = state.drawerOpen ? "Close" : "+ New Swarm";
+    newBtn.textContent = state.drawerOpen ? "关闭" : "+ 新建蜂群";
     newBtn.classList.toggle("btn-primary", !state.drawerOpen);
   }
 }
@@ -2383,7 +2428,7 @@ function renderAlertsAndTelemetry() {
   if (state.loading && !sw) {
     parts.push(
       '<div class="banner banner-info"><span>' +
-        escapeHtml(state.loadingNote || "Loading...") +
+        escapeHtml(state.loadingNote || "加载中...") +
         "</span></div>"
     );
   }
@@ -2392,7 +2437,7 @@ function renderAlertsAndTelemetry() {
     parts.push(
       '<div class="banner banner-danger"><span>' +
         escapeHtml(state.errorBanner) +
-        '</span><button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-error">Dismiss</button></div>'
+        '</span><button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-error">关闭</button></div>'
     );
   }
 
@@ -2415,33 +2460,33 @@ function renderAlertsAndTelemetry() {
     parts.push(
       '<div class="telemetry-bar">' +
         (sw.workspaceRoot
-          ? '<span class="telemetry-item"><span>Workspace:</span><span class="telemetry-path" title="' +
+          ? '<span class="telemetry-item"><span>工作区：</span><span class="telemetry-path" title="' +
             escapeHtml(sw.workspaceRoot) +
             '">' +
             escapeHtml(sw.workspaceRoot) +
             "</span></span>"
           : "") +
-        '<span class="telemetry-item">Workers: <strong>' +
+        '<span class="telemetry-item">Worker：<strong>' +
         doneCount +
         "/" +
         workers.length +
         "</strong></span>" +
-        '<span class="telemetry-item">Steps: <strong>' +
+        '<span class="telemetry-item">步数：<strong>' +
         totalSteps +
         "</strong></span>" +
-        '<span class="telemetry-item">Tokens: <strong>' +
+        '<span class="telemetry-item">Tokens：<strong>' +
         escapeHtml(formatTokens(totalPrompt + totalComp)) +
-        "</strong> (" +
+        "</strong>（" +
         escapeHtml(formatTokens(totalPrompt)) +
-        " in / " +
+        " 输入 / " +
         escapeHtml(formatTokens(totalComp)) +
-        " out)</span>" +
-        '<span class="telemetry-item">Board: <strong>#' +
+        " 输出）</span>" +
+        '<span class="telemetry-item">留言板：<strong>' +
         boardLen +
-        "</strong></span>" +
+        " 条</strong></span>" +
         (hasIsolatedWorktrees(sw)
           ? '<span class="badge badge-worktree">' +
-            (isWorktreeMergedCleanly(sw) ? "Worktrees Merged" : "Isolated Worktrees") +
+            (isWorktreeMergedCleanly(sw) ? "工作树已合并" : "独立工作树隔离") +
             "</span>"
           : "") +
         "</div>"
@@ -2450,8 +2495,8 @@ function renderAlertsAndTelemetry() {
     const overlaps = normalizeOverlaps(sw.overlappingFiles);
     if (overlaps.length > 0) {
       parts.push(
-        '<div class="banner banner-warning"><span><strong>Overlapping edits detected:</strong> ' +
-          escapeHtml(overlaps.join(", ")) +
+        '<div class="banner banner-warning"><span><strong>检测到文件编辑冲突：</strong>' +
+          escapeHtml(overlaps.join("、")) +
           "</span></div>"
       );
     }
@@ -2460,7 +2505,7 @@ function renderAlertsAndTelemetry() {
     if (mergeObj) {
       if (typeof mergeObj === "string") {
         parts.push(
-          '<div class="banner banner-info"><span><strong>Worktree merge:</strong> ' +
+          '<div class="banner banner-info"><span><strong>工作树合并：</strong>' +
             escapeHtml(mergeObj) +
             "</span></div>"
         );
@@ -2472,24 +2517,22 @@ function renderAlertsAndTelemetry() {
           ? mergeObj.mergedWorkers
           : [];
         const detail = ok
-          ? "Merged " +
-            (mergedWorkers.length ? mergedWorkers.join(", ") : "worktrees") +
-            " (" +
+          ? "已合并 " +
+            (mergedWorkers.length ? mergedWorkers.join("、") : "工作树") +
+            "（已应用 " +
             applied.length +
-            " file" +
-            (applied.length === 1 ? "" : "s") +
-            " applied)"
-          : "Merge conflict" +
+            " 个文件）"
+          : "合并存在冲突" +
             (conflicts.length
-              ? ": " +
+              ? "：" +
                 conflicts
                   .map((c) => (typeof c === "string" ? c : c.file || c.reason || JSON.stringify(c)))
-                  .join("; ")
+                  .join("；")
               : "");
         parts.push(
           '<div class="banner ' +
             (ok ? "banner-success" : "banner-danger") +
-            '"><span><strong>Worktrees:</strong> ' +
+            '"><span><strong>工作树合并：</strong>' +
             escapeHtml(mergeObj.summary || mergeObj.message || detail) +
             "</span></div>"
         );
@@ -2509,11 +2552,11 @@ function renderDagLanes() {
   const workers = sw && Array.isArray(sw.workers) ? sw.workers : [];
   if (countEl) {
     const done = workers.filter((w) => w.status === "done").length;
-    countEl.textContent = done + "/" + workers.length + " done";
+    countEl.textContent = "已完成 " + done + "/" + workers.length;
   }
 
   if (workers.length === 0) {
-    container.innerHTML = '<div class="empty-note">No workers in this swarm.</div>';
+    container.innerHTML = '<div class="empty-note">当前蜂群暂无 Worker。</div>';
     return;
   }
 
@@ -2542,14 +2585,14 @@ function renderDagLanes() {
     html.push('<section class="phase-lane">');
     html.push(
       '<div class="phase-header">' +
-        '<span class="phase-tag">Phase ' +
+        '<span class="phase-tag">阶段 ' +
         phaseNum +
         "</span>" +
-        '<span class="phase-meta">' +
+        '<span class="phase-meta">已完成 ' +
         groupDone +
         "/" +
         group.length +
-        " done</span>" +
+        "</span>" +
         '<span class="phase-divider"></span>' +
         "</div>"
     );
@@ -2557,6 +2600,7 @@ function renderDagLanes() {
 
     for (const w of group) {
       const st = String(w.status || "pending");
+      const stLabel = formatStatusLabel(st);
       const role = String(w.role || "author");
       const roleCls =
         role === "verifier"
@@ -2582,21 +2626,21 @@ function renderDagLanes() {
           '<div class="worker-identity">' +
           '<span class="worker-dot st-' +
           escapeHtml(st) +
-          '" title="Status: ' +
-          escapeHtml(st) +
+          '" title="状态：' +
+          escapeHtml(stLabel) +
           '"></span>' +
           '<button type="button" class="worker-name-btn" data-action="focus-worker" data-worker="' +
           escapeHtml(w.name) +
-          '" title="Filter board &amp; target @' +
+          '" title="按 @' +
           escapeHtml(w.name) +
-          '">@' +
+          ' 筛选留言板并设为发送对象">@' +
           escapeHtml(w.name) +
           "</button>" +
           "</div>" +
           '<span class="badge ' +
           roleCls +
           '">' +
-          escapeHtml(role) +
+          escapeHtml(formatRoleLabel(role)) +
           "</span>" +
           "</div>"
       );
@@ -2612,7 +2656,7 @@ function renderDagLanes() {
             "</span>"
         );
       }
-      html.push('<span class="badge">' + escapeHtml(st) + "</span>");
+      html.push('<span class="badge">' + escapeHtml(stLabel) + "</span>");
       if (verify) {
         html.push(
           '<span class="badge ' +
@@ -2627,15 +2671,15 @@ function renderDagLanes() {
       if (w.isolatedWorktree) {
         html.push(
           '<span class="badge badge-worktree" title="' +
-            escapeHtml(w.worktreePath || "Isolated git worktree") +
-            '">worktree</span>'
+            escapeHtml(w.worktreePath || "独立 Git Worktree 隔离工作树") +
+            '">工作树</span>'
         );
       }
       html.push("</div>");
 
       // Dependencies
       if (deps.length > 0) {
-        html.push('<div class="dep-row"><span>after</span>');
+        html.push('<div class="dep-row"><span>依赖</span>');
         for (const dep of deps) {
           const depDone = statusByName.get(dep) === "done";
           html.push(
@@ -2652,23 +2696,23 @@ function renderDagLanes() {
       // Metrics
       html.push(
         '<div class="worker-metrics">' +
-          "<span>steps:" +
+          "<span>步数:" +
           (Number(w.stepsExecuted) || 0) +
           "</span>" +
-          "<span>wake:" +
+          "<span>唤醒:" +
           (Number(w.wakeups) || 0) +
           "</span>" +
-          '<span title="Prompt: ' +
+          '<span title="输入：' +
           tokIn +
-          " / Completion: " +
+          " / 输出：" +
           tokOut +
-          '">tok:' +
+          '">Token:' +
           escapeHtml(formatTokens(tokIn + tokOut)) +
           "</span>" +
           (reads.length > 0
-            ? '<span class="files-read-hint" title="' +
+            ? '<span class="files-read-hint" title="已读文件：\n' +
               escapeHtml(reads.join("\n")) +
-              '">read:' +
+              '">已读:' +
               reads.length +
               "</span>"
             : "") +
@@ -2685,7 +2729,7 @@ function renderDagLanes() {
             (expanded ? "" : " clamped") +
             '" data-action="toggle-summary" data-worker="' +
             escapeHtml(w.name) +
-            '" title="Click to expand/collapse">' +
+            '" title="点击展开/收起完整摘要">' +
             escapeHtml(w.lastSummary) +
             "</div>"
         );
@@ -2693,16 +2737,20 @@ function renderDagLanes() {
 
       // Modified file chips (clickable -> com.google.antigravity/toggle-aux-pane)
       if (mods.length > 0) {
-        html.push('<div class="files-row">');
+        html.push(
+          '<div class="files-row"><span class="files-read-hint">已改文件（' +
+            mods.length +
+            "）：</span>"
+        );
         for (const fp of mods) {
           html.push(
             '<button type="button" class="file-chip" data-action="open-file" data-file-path="' +
               escapeHtml(fp) +
               '" data-base-dir="' +
               escapeHtml(baseDir) +
-              '" title="Open ' +
+              '" title="点击在侧边栏打开 ' +
               escapeHtml(fp) +
-              ' in side pane">' +
+              '">' +
               '<span aria-hidden="true">&#128196;</span>' +
               '<span class="file-chip-name">' +
               escapeHtml(getBasename(fp)) +
@@ -2734,7 +2782,7 @@ function renderBoardFilters() {
     for (const w of workers) {
       if (w && w.name && !names.includes(w.name)) names.push(w.name);
     }
-    const opts = ['<option value="all">All agents</option>'];
+    const opts = ['<option value="all">全部成员</option>'];
     for (const n of names) {
       opts.push(
         '<option value="' +
@@ -2751,13 +2799,14 @@ function renderBoardFilters() {
 
   if (kindWrap) {
     const kinds = [
-      { id: "all", label: "All" },
-      { id: "brief", label: "brief" },
-      { id: "message", label: "message" },
-      { id: "handoff", label: "handoff" },
-      { id: "review", label: "review" },
-      { id: "fix_request", label: "fix_request" },
-      { id: "done", label: "done" },
+      { id: "all", label: "全部类型" },
+      { id: "brief", label: "任务指派" },
+      { id: "message", label: "消息" },
+      { id: "handoff", label: "交接" },
+      { id: "review", label: "审查" },
+      { id: "fix_request", label: "返工要求" },
+      { id: "done", label: "完成" },
+      { id: "system", label: "系统" },
     ];
     kindWrap.innerHTML = kinds
       .map(
@@ -2800,8 +2849,8 @@ function renderBoardFeed() {
   if (countEl) {
     countEl.textContent =
       filtered.length === board.length
-        ? board.length + " msgs"
-        : filtered.length + "/" + board.length + " msgs";
+        ? board.length + " 条消息"
+        : filtered.length + "/" + board.length + " 条消息";
   }
 
   const lastSeq = filtered.length ? filtered[filtered.length - 1].seq : 0;
@@ -2825,8 +2874,8 @@ function renderBoardFeed() {
     feed.innerHTML =
       '<div class="empty-note">' +
       (board.length === 0
-        ? "No board messages yet."
-        : "No messages match the current filter.") +
+        ? "暂无留言板消息。"
+        : "没有符合当前筛选条件的消息。") +
       "</div>";
     return;
   }
@@ -2846,13 +2895,13 @@ function renderBoardFeed() {
         escapeHtml(m.seq) +
         "</span>" +
         '<span class="msg-from">' +
-        escapeHtml(m.from || "system") +
+        escapeHtml(m.from || "系统") +
         "</span>" +
         (toChips ? '<span class="msg-arrow">&#8594;</span>' + toChips : "") +
         '<span class="kind-badge k-' +
         escapeHtml(kind) +
         '">' +
-        escapeHtml(kind) +
+        escapeHtml(formatKindLabel(kind)) +
         "</span>" +
         '<span class="msg-time" title="' +
         escapeHtml(m.timestamp || "") +
@@ -2887,7 +2936,7 @@ function renderComposer() {
   const targetEl = document.getElementById("composer-target");
   if (targetEl && sig !== state.lastWorkerSignature) {
     const prev = targetEl.value || "@all";
-    const opts = ['<option value="@all">@all</option>'];
+    const opts = ['<option value="@all">@all（全体）</option>'];
     for (const w of workers) {
       const val = "@" + w.name;
       opts.push(
@@ -2919,7 +2968,7 @@ function updateComposerDisabled() {
   if (sendBtn) {
     sendBtn.disabled =
       state.busyAction === "send" || !state.canCallTools || isStopped;
-    sendBtn.title = isStopped ? "Swarm is stopped" : "Post message to board";
+    sendBtn.title = isStopped ? "蜂群已停止" : "发送消息到留言板";
   }
   if (chatBtn) {
     chatBtn.disabled = state.busyAction === "chat" || !state.canMessage;
@@ -2954,7 +3003,7 @@ function buildLaunchFormHtml(scope) {
   const defaultPlaceholder =
     (state.gateway && state.gateway.defaultModel) ||
     (models[0] && models[0].id) ||
-    "gateway default";
+    "网关默认模型";
   const listId = "magpie-models-" + scope;
   const datalist =
     '<datalist id="' +
@@ -2970,40 +3019,40 @@ function buildLaunchFormHtml(scope) {
         idx +
         '">' +
         '<div class="worker-draft-top">' +
-        '<input class="input mono" data-field="name" placeholder="name (e.g. author)" value="' +
+        '<input class="input mono" data-field="name" placeholder="名称（如 author）" value="' +
         escapeHtml(w.name) +
         '" />' +
         '<select class="select" data-field="role">' +
         '<option value="author"' +
         (w.role === "author" ? " selected" : "") +
-        ">author</option>" +
+        ">开发</option>" +
         '<option value="verifier"' +
         (w.role === "verifier" ? " selected" : "") +
-        ">verifier</option>" +
+        ">验收</option>" +
         '<option value="researcher"' +
         (w.role === "researcher" ? " selected" : "") +
-        ">researcher</option>" +
+        ">调研</option>" +
         "</select>" +
         '<input class="input mono" data-field="model" list="' +
         listId +
-        '" placeholder="model (inherit)" value="' +
+        '" placeholder="模型（留空继承默认）" value="' +
         escapeHtml(w.model) +
         '" />' +
-        '<input class="input mono" data-field="dependsOn" placeholder="dependsOn (csv)" value="' +
+        '<input class="input mono" data-field="dependsOn" placeholder="依赖（逗号分隔，如 author）" value="' +
         escapeHtml(w.dependsOn) +
         '" />' +
         '<button type="button" class="btn btn-sm btn-ghost" data-action="remove-worker" data-idx="' +
         idx +
         '"' +
         (d.workers.length <= 1 ? " disabled" : "") +
-        ' title="Remove worker">&#10005;</button>' +
+        ' title="移除 Worker">移除</button>' +
         "</div>" +
-        '<textarea class="textarea" data-field="task" placeholder="Task instructions for @' +
+        '<textarea class="textarea" data-field="task" placeholder="给 @' +
         escapeHtml(w.name || "worker") +
-        ' (owns specific files, clear done criteria)">' +
+        ' 的任务说明（明确负责的文件与完成标准）">' +
         escapeHtml(w.task) +
         "</textarea>" +
-        '<input class="input mono" data-field="verifyCommand" placeholder="Optional verifyCommand (e.g. npm test or node --check ...)" value="' +
+        '<input class="input mono" data-field="verifyCommand" placeholder="校验命令（可选，如 npm test 或 node --check ...）" value="' +
         escapeHtml(w.verifyCommand) +
         '" />' +
         "</div>"
@@ -3018,17 +3067,17 @@ function buildLaunchFormHtml(scope) {
     '">' +
     datalist +
     '<div class="preset-row">' +
-    '<span style="font-size:11px;color:var(--tx-2);font-weight:600;">Presets:</span>' +
-    '<button type="button" class="btn btn-sm" data-action="preset-dag">Author &#8594; Verifier DAG</button>' +
-    '<button type="button" class="btn btn-sm" data-action="preset-parallel">Parallel Researchers</button>' +
-    '<button type="button" class="btn btn-sm" data-action="preset-single">Single Worker</button>' +
+    '<span style="font-size:11px;color:var(--tx-2);font-weight:600;">快速模板：</span>' +
+    '<button type="button" class="btn btn-sm" data-action="preset-dag">开发 &#8594; 验收 DAG</button>' +
+    '<button type="button" class="btn btn-sm" data-action="preset-parallel">并行调研</button>' +
+    '<button type="button" class="btn btn-sm" data-action="preset-single">单 Worker</button>' +
     "</div>" +
     '<div class="form-grid">' +
-    '<div class="field"><label>Swarm Title</label>' +
-    '<input class="input" data-top-field="title" placeholder="e.g. Refactor parser &amp; verify tests" value="' +
+    '<div class="field"><label>任务标题</label>' +
+    '<input class="input" data-top-field="title" placeholder="例如：重构解析器并运行测试验证" value="' +
     escapeHtml(d.title) +
     '" /></div>' +
-    '<div class="field"><label>Default Magpie Model</label>' +
+    '<div class="field"><label>默认模型</label>' +
     '<input class="input mono" data-top-field="model" list="' +
     listId +
     '" placeholder="' +
@@ -3036,31 +3085,31 @@ function buildLaunchFormHtml(scope) {
     '" value="' +
     escapeHtml(d.model) +
     '" /></div>' +
-    '<div class="field"><label>Workspace Root</label>' +
-    '<input class="input mono" data-top-field="workspaceRoot" placeholder="Optional absolute path" value="' +
+    '<div class="field"><label>工作区路径</label>' +
+    '<input class="input mono" data-top-field="workspaceRoot" placeholder="可选：绝对路径（默认当前工作区）" value="' +
     escapeHtml(d.workspaceRoot) +
     '" /></div>' +
     "</div>" +
     '<div class="checks-row">' +
     '<label class="check-label"><input type="checkbox" data-top-check="allowWrite"' +
     (d.allowWrite ? " checked" : "") +
-    " /> Allow Write</label>" +
+    " /> 允许写文件</label>" +
     '<label class="check-label"><input type="checkbox" data-top-check="allowShell"' +
     (d.allowShell ? " checked" : "") +
-    " /> Allow Shell</label>" +
+    " /> 允许执行命令</label>" +
     '<label class="check-label"><input type="checkbox" data-top-check="isolatedWorktree"' +
     (d.isolatedWorktree ? " checked" : "") +
-    " /> Isolated Git Worktrees</label>" +
+    " /> 独立 Git Worktree 隔离</label>" +
     "</div>" +
     '<div class="worker-draft-list">' +
     workerRows +
     "</div>" +
     '<div class="form-actions">' +
-    '<button type="button" class="btn btn-sm" data-action="add-worker">+ Add Worker</button>' +
+    '<button type="button" class="btn btn-sm" data-action="add-worker">+ 添加 Worker</button>' +
     '<button type="button" class="btn btn-primary" data-action="submit-launch"' +
     (launching || !state.canCallTools ? " disabled" : "") +
     ">" +
-    (launching ? "Launching..." : "Launch Magpie Swarm") +
+    (launching ? "启动中..." : "启动蜂群") +
     "</button>" +
     "</div>" +
     "</div>"
@@ -3108,8 +3157,8 @@ function renderLauncherPanels() {
     if (showDrawer) {
       drawer.innerHTML =
         '<div class="panel-card">' +
-        '<div class="panel-card-head"><span>Launch New Magpie Swarm</span>' +
-        '<button type="button" class="btn btn-sm btn-ghost" data-action="close-drawer">Close</button></div>' +
+        '<div class="panel-card-head"><span>新建 Magpie 蜂群</span>' +
+        '<button type="button" class="btn btn-sm btn-ghost" data-action="close-drawer">关闭</button></div>' +
         '<div class="panel-card-body">' +
         buildLaunchFormHtml("drawer") +
         "</div></div>";
@@ -3135,7 +3184,7 @@ function renderIdleView() {
     const gw = state.gateway;
     if (!gw) {
       gwBody.innerHTML =
-        '<div class="empty-note">Waiting for Magpie gateway status...</div>';
+        '<div class="empty-note">正在获取 Magpie 网关状态...</div>';
     } else {
       const models = normalizeModels(gw.models);
       const shown = models.slice(0, 12);
@@ -3146,16 +3195,16 @@ function renderIdleView() {
         '<span class="status-pill ' +
         (gw.online ? "st-completed" : "st-failed") +
         '"><span class="status-dot"></span>' +
-        (gw.online ? "Online" : "Offline") +
+        (gw.online ? "在线" : "离线") +
         "</span>" +
         '<span class="badge">' +
         escapeHtml(count) +
-        " models</span>" +
+        " 个可用模型</span>" +
         "</div>" +
         '<div class="gateway-url">' +
-        escapeHtml(gw.baseUrl || "Local Magpie Gateway") +
+        escapeHtml(gw.baseUrl || "本地 Magpie 网关") +
         (gw.defaultModel
-          ? ' &middot; default: <strong>' + escapeHtml(gw.defaultModel) + "</strong>"
+          ? ' &middot; 默认模型：<strong>' + escapeHtml(gw.defaultModel) + "</strong>"
           : "") +
         "</div>" +
         (shown.length > 0
@@ -3165,8 +3214,8 @@ function renderIdleView() {
                 const tip =
                   m.displayName +
                   (m.provider ? " [" + m.provider + "]" : "") +
-                  (m.reasoning ? " · reasoning" : "") +
-                  (m.toolCall ? " · tools" : "");
+                  (m.reasoning ? " · 支持推理" : "") +
+                  (m.toolCall ? " · 支持工具调用" : "");
                 return (
                   '<span class="badge badge-model" title="' +
                   escapeHtml(tip) +
@@ -3177,7 +3226,7 @@ function renderIdleView() {
               })
               .join("") +
             (models.length > shown.length
-              ? '<span class="badge">+' + (models.length - shown.length) + " more</span>"
+              ? '<span class="badge">还有 ' + (models.length - shown.length) + " 个</span>"
               : "") +
             "</div>"
           : "") +
@@ -3189,7 +3238,7 @@ function renderIdleView() {
   if (recBody) {
     if (state.swarms.length === 0) {
       recBody.innerHTML =
-        '<div class="empty-note">No swarms yet. Use Quick Launch to start one.</div>';
+        '<div class="empty-note">暂无蜂群记录，可在右侧「快速启动蜂群」创建新任务。</div>';
     } else {
       recBody.innerHTML =
         '<div class="recent-list">' +
@@ -3209,9 +3258,9 @@ function renderIdleView() {
               escapeHtml(s.doneCount || 0) +
               "/" +
               escapeHtml(s.workerCount || 0) +
-              " workers &middot; #" +
+              " 个 Worker &middot; " +
               escapeHtml(s.boardCount || 0) +
-              " msgs" +
+              " 条消息" +
               (s.updatedAt ? " &middot; " + escapeHtml(formatClockTime(s.updatedAt)) : "") +
               "</div>" +
               "</div>" +
@@ -3220,7 +3269,7 @@ function renderIdleView() {
               '"><span class="status-dot' +
               (st === "running" ? " pulse" : "") +
               '"></span>' +
-              escapeHtml(st) +
+              escapeHtml(formatStatusLabel(st)) +
               "</span>" +
               "</button>"
             );
@@ -3252,7 +3301,7 @@ function syncLaunchFormDynamicHints(root, scope) {
     const ph =
       (state.gateway && state.gateway.defaultModel) ||
       (models[0] && models[0].id) ||
-      "gateway default";
+      "网关默认模型";
     modelInput.placeholder = ph;
   }
   const wsInput = root.querySelector('[data-top-field="workspaceRoot"]');
@@ -3452,7 +3501,7 @@ function wireEvents() {
             model: "",
             dependsOn: "",
             verifyCommand: "",
-            task: "Implement the requested changes cleanly and post a concise handoff to @verifier.",
+            task: "按需求完成代码修改，完成后在留言板向 @verifier 发送简明交接说明。",
           },
           {
             name: "verifier",
@@ -3460,7 +3509,7 @@ function wireEvents() {
             model: "",
             dependsOn: "author",
             verifyCommand: "",
-            task: "Review @author's diff and verify correctness; post fix_request to @author if issues exist, or finish_task when clean.",
+            task: "审查 @author 的改动并验证正确性；如发现问题请向 @author 发送返工要求（fix_request），确认无误后调用 finish_task。",
           },
         ];
         renderLauncherPanels();
@@ -3475,7 +3524,7 @@ function wireEvents() {
             model: "",
             dependsOn: "",
             verifyCommand: "",
-            task: "Inspect architecture, contracts, and edge cases in the workspace and post key findings.",
+            task: "检查工作区内的架构设计、接口契约与边界条件，并将关键结论发布到留言板。",
           },
           {
             name: "analyst-b",
@@ -3483,7 +3532,7 @@ function wireEvents() {
             model: "",
             dependsOn: "",
             verifyCommand: "",
-            task: "Audit error handling, performance, and test coverage in the workspace and cross-check @analyst-a.",
+            task: "审计工作区内的错误处理、性能瓶颈与测试覆盖率，并与 @analyst-a 交叉核对。",
           },
         ];
         renderLauncherPanels();
@@ -3543,9 +3592,9 @@ async function main() {
     state.connected = false;
     state.canCallTools = false;
     state.errorBanner =
-      "MCP App host handshake did not complete (" +
-      (err && err.message ? err.message : "standalone preview") +
-      "). Open inside Antigravity via Magpie Swarm.";
+      "MCP App 宿主握手未完成（" +
+      (err && err.message ? err.message : "独立预览模式") +
+      "）。请在 Antigravity 中通过「Magpie 蜂群看板」打开。";
     renderAll();
   }
 }
@@ -3570,11 +3619,11 @@ function buildHtmlDocument(cssText, bundledJs) {
   const safeCss = minifyCss(cssText).replace(/<\/style/gi, "<\\/style");
   const safeJs = bundledJs.replace(/<\/script/gi, "<\\/script");
   return `<!DOCTYPE html>
-<html lang="en" data-surface="full">
+<html lang="zh-CN" data-surface="full">
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-<title>Magpie Swarm</title>
+<title>Magpie 蜂群看板</title>
 <style>${safeCss}</style>
 </head>
 <body>
@@ -3589,16 +3638,16 @@ function buildHtmlDocument(cssText, bundledJs) {
           <circle cx="72" cy="94" r="12" fill="#38BDF8"/>
           <circle cx="72" cy="134" r="12" fill="#818CF8"/>
         </svg>
-        <span>Magpie Swarm</span>
+        <span>Magpie 蜂群看板</span>
       </span>
-      <select id="swarm-select" class="swarm-select" aria-label="Select swarm"></select>
+      <select id="swarm-select" class="swarm-select" aria-label="选择蜂群"></select>
       <div id="header-status" style="display:inline-flex;align-items:center;gap:6px;"></div>
     </div>
     <div class="topbar-right">
-      <button id="btn-refresh" type="button" class="btn btn-icon" title="Refresh swarm state" aria-label="Refresh">&#8635;</button>
-      <button id="btn-stop" type="button" class="btn btn-danger hidden">Stop</button>
-      <button id="btn-merge" type="button" class="btn btn-success hidden">Merge Worktrees</button>
-      <button id="btn-new-swarm" type="button" class="btn btn-primary">+ New Swarm</button>
+      <button id="btn-refresh" type="button" class="btn" title="刷新蜂群状态" aria-label="刷新">&#8635; 刷新</button>
+      <button id="btn-stop" type="button" class="btn btn-danger hidden">停止</button>
+      <button id="btn-merge" type="button" class="btn btn-success hidden">合并工作树</button>
+      <button id="btn-new-swarm" type="button" class="btn btn-primary">+ 新建蜂群</button>
     </div>
   </header>
 
@@ -3609,16 +3658,16 @@ function buildHtmlDocument(cssText, bundledJs) {
     <div class="idle-grid">
       <div style="display:flex;flex-direction:column;gap:14px;">
         <section class="panel-card">
-          <div class="panel-card-head"><span>Magpie Gateway</span></div>
+          <div class="panel-card-head"><span>Magpie 网关状态</span></div>
           <div id="idle-gateway-body" class="panel-card-body"></div>
         </section>
         <section class="panel-card">
-          <div class="panel-card-head"><span>Recent Swarms</span></div>
+          <div class="panel-card-head"><span>最近蜂群</span></div>
           <div id="idle-recent-body" class="panel-card-body"></div>
         </section>
       </div>
       <section id="idle-launch-card" class="panel-card">
-        <div class="panel-card-head"><span>Quick Launch Swarm</span></div>
+        <div class="panel-card-head"><span>快速启动蜂群</span></div>
         <div id="idle-launch-body" class="panel-card-body"></div>
       </section>
     </div>
@@ -3627,7 +3676,7 @@ function buildHtmlDocument(cssText, bundledJs) {
   <main id="active-view" class="workspace hidden">
     <section class="pane pane-workflow">
       <div class="pane-header">
-        <span class="pane-title">DAG Workflow Lanes</span>
+        <span class="pane-title">DAG 工作流泳道</span>
         <span id="workflow-count" class="phase-meta"></span>
       </div>
       <div id="dag-lanes" class="pane-scroll"></div>
@@ -3635,15 +3684,15 @@ function buildHtmlDocument(cssText, bundledJs) {
 
     <section class="pane pane-board">
       <div class="pane-header">
-        <span class="pane-title">Shared Message Board</span>
+        <span class="pane-title">共享留言板</span>
         <span id="board-count" class="phase-meta"></span>
       </div>
       <div class="filter-bar">
-        <select id="filter-worker" class="filter-select" aria-label="Filter by worker"></select>
+        <select id="filter-worker" class="filter-select" aria-label="按成员筛选"></select>
         <div id="filter-kinds" class="filter-pills"></div>
         <label class="autoscroll-label">
           <input id="chk-autoscroll" type="checkbox" checked />
-          Auto-scroll
+          自动滚动
         </label>
       </div>
       <div id="board-scroll" class="pane-scroll">
@@ -3651,14 +3700,14 @@ function buildHtmlDocument(cssText, bundledJs) {
       </div>
       <div id="composer-bar" class="composer">
         <form id="composer-form" class="composer-row">
-          <select id="composer-target" class="composer-select" aria-label="Recipient"></select>
-          <select id="composer-kind" class="composer-select" aria-label="Message kind">
-            <option value="message">message</option>
-            <option value="fix_request">fix_request</option>
+          <select id="composer-target" class="composer-select" aria-label="发送对象"></select>
+          <select id="composer-kind" class="composer-select" aria-label="消息类型">
+            <option value="message">消息</option>
+            <option value="fix_request">返工要求</option>
           </select>
-          <input id="composer-input" class="composer-input" type="text" placeholder="Post to swarm board to wake targeted workers..." autocomplete="off" />
-          <button id="btn-composer-send" type="submit" class="btn btn-primary">Send</button>
-          <button id="btn-send-summary" type="button" class="btn hidden" title="Post a markdown summary into the conversation">Send Summary to Chat</button>
+          <input id="composer-input" class="composer-input" type="text" placeholder="输入消息并 @唤醒 Worker..." autocomplete="off" />
+          <button id="btn-composer-send" type="submit" class="btn btn-primary">发送</button>
+          <button id="btn-send-summary" type="button" class="btn hidden" title="将当前蜂群 Markdown 摘要发送至对话">发送摘要到对话</button>
         </form>
       </div>
     </section>
@@ -3757,6 +3806,20 @@ function verifyBuiltHtml(html) {
   }
 
   const requiredTokens = [
+    '<html lang="zh-CN"',
+    "<title>Magpie 蜂群看板</title>",
+    "DAG 工作流泳道",
+    "共享留言板",
+    "启动蜂群",
+    "合并工作树",
+    "发送摘要到对话",
+    "运行中",
+    "校验通过",
+    "校验失败",
+    "任务指派",
+    "返工要求",
+    "已改文件",
+    "独立 Git Worktree 隔离",
     "ontoolinput",
     "ontoolresult",
     "ontoolcancelled",
@@ -3800,6 +3863,7 @@ async function main() {
     entryPoints: [entryPath],
     bundle: true,
     minify: true,
+    charset: "utf8",
     format: "iife",
     target: ["es2022"],
     write: false,

@@ -151,11 +151,11 @@ async function main() {
     assert.equal(openTool?._meta?.ui?.resourceUri, "ui://magpie/swarm.html");
     const entrypoints = openTool?._meta?.["com.google.antigravity/ui"]?.entrypoints || [];
     assert.ok(
-      entrypoints.some((e) => e.type === "aux_pane" && e.title === "Magpie Swarm"),
+      entrypoints.some((e) => e.type === "aux_pane" && e.title === "Magpie 蜂群看板"),
       "open_magpie_swarm missing aux_pane entrypoint"
     );
     assert.ok(
-      entrypoints.some((e) => e.type === "global" && e.title === "Magpie Swarm"),
+      entrypoints.some((e) => e.type === "global" && e.title === "Magpie 蜂群看板"),
       "open_magpie_swarm missing global entrypoint"
     );
     assert.ok(!openTool.inputSchema?.required?.length, "open_magpie_swarm must have all arguments optional");
@@ -184,6 +184,8 @@ async function main() {
     const htmlBytes = Buffer.byteLength(html, "utf8");
     assert.ok(htmlBytes > 1024 && htmlBytes < 1024 * 1024, `Unexpected Swarm UI HTML size: ${htmlBytes} bytes`);
     assert.ok(/<!doctype html>/i.test(html) && /<script[\s>]/i.test(html), "Swarm UI HTML missing doctype or inline script");
+    assert.ok(/<html[^>]+lang=["']zh-CN["']/i.test(html), "Swarm UI HTML missing lang='zh-CN'");
+    assert.ok(html.includes("<title>Magpie 蜂群看板</title>"), "Swarm UI HTML missing Chinese title");
     assert.ok(!/<script[^>]+src=["']https?:/i.test(html), "Swarm UI HTML must not load external scripts");
     console.log(
       `   OK -> ${toolsRes.tools.length} tools verified, ui://magpie/swarm.html ready (${(htmlBytes / 1024).toFixed(1)} KiB)`

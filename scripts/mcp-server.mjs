@@ -641,8 +641,8 @@ const OPEN_SWARM_META = {
   },
   "com.google.antigravity/ui": {
     entrypoints: [
-      { type: "aux_pane", title: "Magpie Swarm" },
-      { type: "global", title: "Magpie Swarm" }
+      { type: "aux_pane", title: "Magpie 蜂群看板" },
+      { type: "global", title: "Magpie 蜂群看板" }
     ]
   }
 };
@@ -738,7 +738,7 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "open_magpie_swarm",
-    title: "Magpie Swarm",
+    title: "Magpie 蜂群看板",
     description:
       "Open the interactive Magpie Swarm Board UI (DAG phases, worker status, live @mention message board, worktree merge, and quick launcher). All arguments are optional.",
     _meta: OPEN_SWARM_META,
@@ -1504,7 +1504,7 @@ class MagpieMcpServer {
           resources: [
             {
               uri: UI_RESOURCE_URI,
-              name: "Magpie Swarm Board",
+              name: "Magpie 蜂群看板",
               description:
                 "Interactive DAG phase board, worker telemetry, worktree merge controls, and live inter-agent @mention message feed for Magpie Swarm.",
               mimeType: UI_RESOURCE_MIME,

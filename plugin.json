@@ -1,0 +1,29 @@
+{
+  "$schema": "https://antigravity.google/schemas/v1/plugin.json",
+  "name": "magpie-bridge",
+  "displayName": "Magpie Gateway Bridge",
+  "version": "1.1.1",
+  "description": "Connect Antigravity to external LLM providers on your local Magpie gateway via low-latency MCP tools, parallel model council, and subagents while keeping native AGY login ToS-safe.",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "列出本地 Magpie 网关当前可用的所有外部供应商模型与推理档位",
+    "让 Magpie 上的 GPT-6.2 Sol 和 Claude Opus 5.5 并行审查当前工作区代码",
+    "使用 Magpie 中的 Codex 模型分析架构方案并与当前原生模型对比"
+  ],
+  "author": {
+    "name": "creep-crow",
+    "url": "https://github.com/creep-crow"
+  },
+  "homepage": "https://github.com/creep-crow/magpie-agy",
+  "repository": "https://github.com/creep-crow/magpie-agy",
+  "license": "MIT",
+  "keywords": [
+    "magpie",
+    "gateway",
+    "multi-model",
+    "codex",
+    "claude",
+    "council",
+    "mcp"
+  ]
+}

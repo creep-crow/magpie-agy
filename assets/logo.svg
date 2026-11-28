@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" fill="none">
+  <!-- 12% margin around 28..228 square card, high contrast on light & dark themes -->
+  <defs>
+    <linearGradient id="bgGrad" x1="28" y1="28" x2="228" y2="228" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#0F172A"/>
+      <stop offset="55%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0EA5E9"/>
+    </linearGradient>
+    <linearGradient id="wingGrad" x1="68" y1="72" x2="196" y2="188" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="100%" stop-color="#818CF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="28" y="28" width="200" height="200" rx="44" fill="url(#bgGrad)" stroke="#38BDF8" stroke-width="6"/>
+  <!-- Stylized Magpie silhouette + routing nodes -->
+  <path d="M74 166C92 140 112 110 152 88C168 80 184 82 194 92C180 96 170 104 164 116C180 114 192 120 198 130C174 134 152 146 128 172L74 166Z" fill="#F8FAFC"/>
+  <path d="M98 156C116 136 136 120 164 114C154 132 138 150 114 168L98 156Z" fill="url(#wingGrad)"/>
+  <circle cx="166" cy="96" r="5" fill="#0F172A"/>
+  <!-- Gateway bridge nodes -->
+  <circle cx="72" cy="92" r="9" fill="#38BDF8"/>
+  <circle cx="72" cy="128" r="9" fill="#A78BFA"/>
+  <path d="M81 92H112L126 106" stroke="#38BDF8" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M81 128H108" stroke="#A78BFA" stroke-width="5" stroke-linecap="round"/>
+  <path d="M66 188H190" stroke="#38BDF8" stroke-width="5" stroke-linecap="round" stroke-dasharray="10 10"/>
+</svg>

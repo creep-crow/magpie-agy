@@ -1,81 +1,52 @@
-# Magpie Gateway Bridge (`magpie-bridge`)
+# Magpie Gateway Bridge (`magpie-bridge` v1.2)
 
-让 **Google Antigravity (AGY)** 在保持官方账号原生登录、完整使用 AGY 原生订阅模型且 **100% 遵守服务条款（ToS）** 的前提下，以极低延迟直接调用本地 **Magpie** 网关（默认 `http://127.0.0.1:3425`）接入的其他第三方供应商模型（如 `codex`、`cpa`、`ai-studio`、OpenRouter 等）。
+让 **Google Antigravity (AGY)** 在保持官方账号原生登录、完整使用 AGY 原生订阅模型且 **100% 遵守服务条款（ToS）** 的前提下，以**零前置探测轮次、无中间壳套娃**的方式直接把编码、重构、测试和并发 Swarm 任务指派给本地 **Magpie** 网关（默认 `http://127.0.0.1:3425`）上的第三方供应商模型。
 
 ---
 
-## 核心设计原则
+## v1.2 核心突破：解决“无法直接指派”与“读 Skill 耗时”
 
-1. **严格合规（ToS Safe）**：Antigravity 保持官方原生登录，无需在 Magpie 中登录 AGY；代码层内置 `tosBlockedProviders` 护栏（自动拦截 `agy` / `antigravity` 上游路由）。
-2. **尊重模型原生默认参数与标准 1x 用量**：
-   - **不篡改默认推理强度**：未显式指定 `reasoningEffort` 时不注入覆盖参数，100% 沿用模型在 Magpie 上的原生默认推理档位。
-   - **绝不默认开启 Fast 加速层**：`priority` / `ultrafast` 会消耗 1.5x~2x 用量配额，仅在用户明确指定 `serviceTier` 时按需启用。
-3. **纯架构层全链路提速**：
-   - **免读 Schema 首轮直调**：`rules/AGENTS.md` 内联精简签名，省去首次调用前读取磁盘 Schema 的整轮往返。
-   - **`TCP_NODELAY` 长连接池 + 增量 SSE 流式传输**：复用 `127.0.0.1` 持久连接、禁用 Nagle 算法，实时统计 `TTFT` 与总耗时，首包前遇 `429`/`5xx` 自动平滑切换同模型其他合规路由。
-   - **启动预热 + 三级模型缓存（L1 内存 + SWR 静默刷新 + L2 磁盘缓存）**：消除每次请求前的 `/v1/models` 阻塞往返。
-   - **并发读盘 + `mtime` LRU 切片缓存 + Council 零拷贝共享**：直接传文件路径切片（`src/app.ts:10-120`），多模型会审仅读盘一次。
-   - **`magpie_batch` 并发批处理 & 外部智能体首轮文件树预注入**：单次调用并发处理最多 12 个独立子任务；`magpie_agent_task` 第 0 轮预置目录树与 `seedFiles` 并支持 `Promise.all` 多工具并发。
+1. **彻底消除前置读 Skill / 读 Schema / 查模型耗时（首轮直接执行，立省 10~25 秒）**
+   - `skills/magpie/SKILL.md` 开启 `disable-model-invocation: true`：仅在你手动输入 `/magpie` 时触发，平时提到 Magpie 或 `gpt-6.2-astra` 时 **AGY 绝不再浪费一整轮去读 `SKILL.md`**。
+   - 新增 **`SessionStart` 毫秒级启动快照 Hook**（`hooks.json` -> `scripts/session-hook.mjs`）：会话初始化时自动在 `<15ms` 内注入当前在线的 Magpie 模型清单与 CLI 路径，省掉首次 `magpie_list_models` 轮次。
+   - `rules/AGENTS.md` 内联全部 7 个工具的精简 Schema，零轮次直调 `call_mcp_tool`。
+
+2. **新增原生并行蜂群 `magpie_swarm`（直接由 Magpie 模型并行改代码 + 跑测试，告别 AGY Swarm 双层套娃）**
+   - 过去在原生 `/swarm` 里让 Gemini Worker 通过 CLI 调 Magpie，每一步都要经过“AGY Gemini 思考 -> CLI 启动 -> Magpie 思考 -> Gemini 解析并改文件”的双重延迟。
+   - 现在 AGY 只需调用一次 **`magpie_swarm`**，即可直接并行拉起 **1~8 路原生 Magpie 编码 Worker**（如 3 路 `auto/gpt-6.2-astra` 并发开发不同模块），每路直接具备：
+     - `read_files_batch` / `search_text` / 首轮自动目录树 + `seedFiles`
+     - `apply_edits`（单文件多块原子编辑）/ `edit_file` / `write_file`
+     - `run_command`（`allowShell: true`，工作区受限构建与单测）
+     - `verifyCommand`（修改完自动执行回归命令，失败自动把报错喂回模型自愈！）
+   - 后台非阻塞派发子智能体 `magpie-worker` 已切换为 **`flash_lite`**（`<1s` 极速路由，彻底告别 `Neon XHigh` 思考外壳开销）。
+
+3. **保持原生默认推理强度 & 标准 `1x` 用量 + 全链路低延迟传输**
+   - **绝不默认开启 Fast 加速层**：`priority`/`ultrafast` 仅在显式指定 `serviceTier` 时启用，避免隐性 `1.5x`~`2x` 额度消耗。
+   - **不改模型原生默认推理强度**：未传 `reasoningEffort` 时保持留空。
+   - 底层保留 `TCP_NODELAY` Keep-Alive 长连接池、增量 SSE 流式解析、L1/SWR/L2 三级模型缓存、并发读盘 + `mtime` LRU 切片缓存与 `agy/*` ToS 上游阻断护栏。
 
 ---
 
 ## 一键安装
 
-### 方式一：直接从 GitHub 仓库安装（推荐）
-
 ```bash
+# 从 GitHub 仓库直接安装（或升级）
 agy plugin install https://github.com/creep-crow/magpie-agy
-```
 
-### 方式二：从 GitHub Releases 下载打包好的 `.zip` 安装
-
-```bash
+# 或从 GitHub Releases 下载 zip 包安装
 agy plugin install https://github.com/creep-crow/magpie-agy/releases/latest/download/magpie-bridge.zip
 ```
 
-### 方式三：克隆到本地校验并安装
-
-```bash
-git clone https://github.com/creep-crow/magpie-agy.git
-cd magpie-agy
-agy plugin validate --strict .
-agy plugin install .
-```
-
 ---
 
-## MCP 工具集（`magpie-bridge_gateway`）
+## 7 大 MCP 工具集（`magpie-bridge_gateway`）
 
-| 工具名 | 功能说明 |
+| 工具名 | 适用场景 |
 | :--- | :--- |
-| `magpie_ask` | 单模型流式直调，支持 `files` 行号切片与图片/音频附件、`sessionId` 多轮会话记忆、`saveToFile` 落盘，以及可选显式 `reasoningEffort` / `serviceTier`。 |
-| `magpie_batch` | 单次工具调用内并发执行 2~12 个独立提问或文件分析任务。 |
-| `magpie_council` | 共享单次预读上下文，并发请求 2~6 个外部模型进行交叉代码审查或方案对比。 |
-| `magpie_agent_task` | 首轮预置工作区文件树与 `seedFiles`、支持 `read_files_batch` 与多工具并发的外部模型自主循环。 |
-| `magpie_list_models` | 0ms SWR 缓存查看网关模型、推理档位、可选加速层与内置别名（`sol`, `astra`, `terra`, `opus`, `sonnet`, `haiku`, `fable`, `flash`）。 |
-| `magpie_config` | 网关健康自检（`doctor`）、持久化配置更新（`baseUrl`, `apiKey`, `defaultModel`, `aliases`）与会话管理。 |
-
----
-
-## 命令行直调模式（支持终端与 `/swarm` Worker）
-
-```bash
-# 网关连通性与合规状态自检
-node ./scripts/mcp-server.mjs --cli doctor
-
-# 列出可用模型
-node ./scripts/mcp-server.mjs --cli models
-
-# 携带本地代码切片直接向外部模型提问（保持模型原生默认推理强度与 1x 标准用量）
-node ./scripts/mcp-server.mjs --cli ask --model sol --file plugin.json "检查这个插件清单"
-
-# 如需显式指定推理强度或加速层
-node ./scripts/mcp-server.mjs --cli ask --model sol --effort xhigh --tier priority "深度分析并发边界"
-```
-
----
-
-## 自定义配置优先级
-
-1. **环境变量**：`MAGPIE_BASE_URL`（默认 `http://127.0.0.1:3425`）、`MAGPIE_API_KEY`（默认 `magpie`）、`MAGPIE_DEFAULT_MODEL`（默认 `auto/gpt-6.2-sol`）、`MAGPIE_DEFAULT_EFFORT`（默认留空，沿用模型原生默认值）、`MAGPIE_TIMEOUT_MS`（默认 `180000`）。
-2. **持久化配置**（`${PLUGIN_DATA}/config.json`）：可在对话中通过 `magpie_config` 动态更新，插件升级不会覆盖。
+| `magpie_swarm` | **原生多路并行蜂群**：1 次调用并行拉起 1~8 路 Magpie 外部编码/审查 Worker（支持读写文件、Shell 构建测试与自动自愈回归）。 |
+| `magpie_agent_task` | **单路自主编码代理**：直接把单模块开发、重构、排查任务交给外部模型（支持 `apply_edits`、`allowShell`、`verifyCommand`）。 |
+| `magpie_ask` | 单模型流式问答/审查，支持 `files` 行切片与多模态附件、`sessionId` 多轮记忆、`saveToFile` 落盘。 |
+| `magpie_batch` | 单次调用并发执行 2~12 个独立子提示词或文件分析任务。 |
+| `magpie_council` | 单次读盘零拷贝共享，并发请求 2~6 个外部模型交叉审查。 |
+| `magpie_list_models` | 0ms SWR 缓存查询可用外部模型与快捷别名（`sol`, `astra`, `terra`, `opus`, `sonnet`, `haiku`, `fable`, `flash`）。 |
+| `magpie_config` | 网关健康自检（`doctor`）、持久化配置管理与多轮会话清理。 |

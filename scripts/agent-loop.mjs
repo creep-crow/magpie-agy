@@ -1,3 +1,4 @@
+import { spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
@@ -22,8 +23,9 @@ const IGNORED_DIRS = new Set([
 ]);
 
 const SENSITIVE_BASENAME_RE = /^\.env(?:\..+)?$/i;
+const MAX_SHELL_OUTPUT_CHARS = 16_000;
 
-function canonicalizeExistingPath(targetPath) {
+export function canonicalizeExistingPath(targetPath) {
   const abs = path.resolve(targetPath);
   try {
     return typeof fs.realpathSync.native === "function"
@@ -73,7 +75,7 @@ function resolveConfinedPath(rawRelOrAbs, workspaceRoot, forWrite = false) {
   return effectivePath;
 }
 
-async function walkWorkspaceFiles(rootDir, currentDir, out, maxEntries = 200) {
+export async function walkWorkspaceFiles(rootDir, currentDir, out, maxEntries = 200) {
   if (out.length >= maxEntries) return;
   let entries;
   try {
@@ -96,21 +98,90 @@ async function walkWorkspaceFiles(rootDir, currentDir, out, maxEntries = 200) {
   }
 }
 
-function buildAgentToolSpecs(allowWrite) {
+export function runBoundedShellCommand(command, cwd, timeoutSec = 60) {
+  const effectiveTimeoutMs = Math.max(2, Math.min(180, Number(timeoutSec) || 60)) * 1000;
+  return new Promise((resolve) => {
+    const startedAt = Date.now();
+    const isWin = process.platform === "win32";
+    const child = isWin
+      ? spawn("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command], {
+          cwd,
+          stdio: ["ignore", "pipe", "pipe"],
+          windowsHide: true
+        })
+      : spawn("sh", ["-lc", command], {
+          cwd,
+          stdio: ["ignore", "pipe", "pipe"]
+        });
+
+    let stdout = "";
+    let stderr = "";
+    let timedOut = false;
+
+    const appendBounded = (prev, chunk) => {
+      if (prev.length >= MAX_SHELL_OUTPUT_CHARS) return prev;
+      const next = prev + chunk.toString("utf8");
+      return next.length > MAX_SHELL_OUTPUT_CHARS
+        ? next.slice(0, MAX_SHELL_OUTPUT_CHARS) + "\n... [output truncated]"
+        : next;
+    };
+
+    child.stdout.on("data", (c) => {
+      stdout = appendBounded(stdout, c);
+    });
+    child.stderr.on("data", (c) => {
+      stderr = appendBounded(stderr, c);
+    });
+
+    const timer = setTimeout(() => {
+      timedOut = true;
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+    }, effectiveTimeoutMs);
+    timer.unref?.();
+
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      resolve({
+        exitCode: -1,
+        timedOut: false,
+        durationMs: Date.now() - startedAt,
+        stdout,
+        stderr: `${stderr}\nSpawn error: ${err.message}`.trim()
+      });
+    });
+
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      resolve({
+        exitCode: timedOut ? 124 : (code ?? -1),
+        timedOut,
+        durationMs: Date.now() - startedAt,
+        stdout: stdout.trim(),
+        stderr: stderr.trim()
+      });
+    });
+  });
+}
+
+function buildAgentToolSpecs(allowWrite, allowShell) {
   const specs = [
     {
       type: "function",
       function: {
         name: "read_files_batch",
         description:
-          "Read up to 6 workspace files or line slices concurrently in one call (e.g. ['src/a.ts:1-150', 'src/b.ts:20-90']). Prefer this over repeated single read_file calls.",
+          "Read up to 8 workspace files or line slices concurrently in one call (e.g. ['src/a.ts:1-180', 'src/b.ts:20-120']). Prefer this over repeated single read_file calls.",
         parameters: {
           type: "object",
           properties: {
             specs: {
               type: "array",
               items: { type: "string" },
-              description: "1-6 relative file paths with optional ':start-end' line ranges."
+              description: "1-8 relative file paths with optional ':start-end' line ranges."
             }
           },
           required: ["specs"]
@@ -121,13 +192,13 @@ function buildAgentToolSpecs(allowWrite) {
       type: "function",
       function: {
         name: "read_file",
-        description: "Read a single UTF-8 workspace file with 1-based line numbers (max 250 lines per call).",
+        description: "Read a single UTF-8 workspace file with 1-based line numbers (max 300 lines per call).",
         parameters: {
           type: "object",
           properties: {
-            path: { type: "string", description: "File path relative to workspace root." },
-            startLine: { type: "integer", description: "1-based start line (default 1)." },
-            endLine: { type: "integer", description: "1-based inclusive end line (default startLine + 199)." }
+            path: { type: "string" },
+            startLine: { type: "integer" },
+            endLine: { type: "integer" }
           },
           required: ["path"]
         }
@@ -137,15 +208,15 @@ function buildAgentToolSpecs(allowWrite) {
       type: "function",
       function: {
         name: "search_text",
-        description: "Search UTF-8 workspace files concurrently for a text substring or regular expression.",
+        description: "Search UTF-8 workspace files concurrently for a text substring or regex.",
         parameters: {
           type: "object",
           properties: {
-            query: { type: "string", description: "Substring or regex pattern to search for." },
-            subDir: { type: "string", description: "Optional relative subdirectory to narrow search." },
-            isRegex: { type: "boolean", description: "Treat query as regular expression (default false)." },
-            caseSensitive: { type: "boolean", description: "Case-sensitive match (default false)." },
-            maxMatches: { type: "integer", description: "Max matching lines to return (default 50, max 120)." }
+            query: { type: "string" },
+            subDir: { type: "string" },
+            isRegex: { type: "boolean" },
+            caseSensitive: { type: "boolean" },
+            maxMatches: { type: "integer" }
           },
           required: ["query"]
         }
@@ -155,13 +226,13 @@ function buildAgentToolSpecs(allowWrite) {
       type: "function",
       function: {
         name: "list_files",
-        description: "List workspace files under a subdirectory (note: top-level files are already pre-listed in your prompt).",
+        description: "List workspace files under a subdirectory (top-level files are pre-listed in Turn 0).",
         parameters: {
           type: "object",
           properties: {
-            subDir: { type: "string", description: "Relative subdirectory inside workspace (default '.')." },
-            filter: { type: "string", description: "Optional case-insensitive filename/path substring filter." },
-            maxEntries: { type: "integer", description: "Max files to list (1-300, default 120)." }
+            subDir: { type: "string" },
+            filter: { type: "string" },
+            maxEntries: { type: "integer" }
           }
         }
       }
@@ -173,15 +244,27 @@ function buildAgentToolSpecs(allowWrite) {
       {
         type: "function",
         function: {
-          name: "write_file",
-          description: "Create or overwrite a UTF-8 file inside the workspace.",
+          name: "apply_edits",
+          description:
+            "Apply multiple exact target->replacement hunks to one file atomically in a single call. Prefer this over multiple edit_file calls.",
           parameters: {
             type: "object",
             properties: {
-              path: { type: "string", description: "Relative path inside workspace." },
-              content: { type: "string", description: "Full UTF-8 file content." }
+              path: { type: "string", description: "Relative file path inside workspace." },
+              hunks: {
+                type: "array",
+                items: {
+                  type: "object",
+                  properties: {
+                    target: { type: "string" },
+                    replacement: { type: "string" },
+                    replaceAll: { type: "boolean" }
+                  },
+                  required: ["target", "replacement"]
+                }
+              }
             },
-            required: ["path", "content"]
+            required: ["path", "hunks"]
           }
         }
       },
@@ -193,16 +276,51 @@ function buildAgentToolSpecs(allowWrite) {
           parameters: {
             type: "object",
             properties: {
-              path: { type: "string", description: "Relative path inside workspace." },
-              target: { type: "string", description: "Exact existing text to replace." },
-              replacement: { type: "string", description: "Replacement text." },
-              replaceAll: { type: "boolean", description: "Replace all occurrences instead of requiring unique match." }
+              path: { type: "string" },
+              target: { type: "string" },
+              replacement: { type: "string" },
+              replaceAll: { type: "boolean" }
             },
             required: ["path", "target", "replacement"]
           }
         }
+      },
+      {
+        type: "function",
+        function: {
+          name: "write_file",
+          description: "Create or overwrite a UTF-8 file inside the workspace.",
+          parameters: {
+            type: "object",
+            properties: {
+              path: { type: "string" },
+              content: { type: "string" }
+            },
+            required: ["path", "content"]
+          }
+        }
       }
     );
+  }
+
+  if (allowShell) {
+    specs.push({
+      type: "function",
+      function: {
+        name: "run_command",
+        description:
+          "Run a non-interactive build, lint, or test command inside the workspace root (e.g. 'npm test', 'node --check file.js', 'python -m pytest').",
+        parameters: {
+          type: "object",
+          properties: {
+            command: { type: "string", description: "Shell command to execute inside workspaceRoot." },
+            subDir: { type: "string", description: "Optional relative subdirectory inside workspaceRoot." },
+            timeoutSec: { type: "integer", description: "Command timeout in seconds (default 60, max 180)." }
+          },
+          required: ["command"]
+        }
+      }
+    });
   }
 
   return specs;
@@ -214,7 +332,7 @@ async function readSingleConfinedSlice(rawPath, startLineArg, endLineArg, worksp
   const raw = await fsp.readFile(filePath, "utf8");
   const lines = raw.split(/\r?\n/);
   const start = Math.max(1, Number(startLineArg) || 1);
-  const end = Math.min(lines.length, Math.min(start + 249, Number(endLineArg) || start + 199));
+  const end = Math.min(lines.length, Math.min(start + 299, Number(endLineArg) || start + 249));
   tracker.filesRead.add(rel);
   if (start > lines.length) {
     return `File ${rel} has only ${lines.length} line(s).`;
@@ -226,9 +344,9 @@ async function readSingleConfinedSlice(rawPath, startLineArg, endLineArg, worksp
   return `File: ${rel} (showing lines ${start}-${end} of ${lines.length})\n${body}`;
 }
 
-async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, tracker) {
+async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, allowShell, tracker) {
   if (name === "read_files_batch") {
-    const specs = Array.isArray(args.specs) ? args.specs.slice(0, 6) : [];
+    const specs = Array.isArray(args.specs) ? args.specs.slice(0, 8) : [];
     if (specs.length === 0) return "Error: specs must be a non-empty array.";
     const parts = await Promise.all(
       specs.map(async (rawSpec) => {
@@ -237,7 +355,7 @@ async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, track
           return await readSingleConfinedSlice(
             parsed.filePath,
             parsed.startLine || 1,
-            parsed.endLine || (parsed.startLine ? parsed.startLine + 199 : 200),
+            parsed.endLine || (parsed.startLine ? parsed.startLine + 249 : 250),
             workspaceRoot,
             tracker
           );
@@ -283,7 +401,6 @@ async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, track
       };
     }
 
-    // Read candidate files in parallel batches of 24 for faster search
     const hits = [];
     for (let offset = 0; offset < files.length && hits.length < maxMatches; offset += 24) {
       const slice = files.slice(offset, offset + 24);
@@ -320,6 +437,34 @@ async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, track
     return hits.length > 0 ? hits.join("\n") : `No matches for "${query}".`;
   }
 
+  if (name === "apply_edits") {
+    if (!allowWrite) return "Error: apply_edits is disabled because allowWrite=false.";
+    const filePath = resolveConfinedPath(args.path, workspaceRoot, true);
+    const rel = path.relative(workspaceRoot, filePath).replace(/\\/g, "/");
+    const hunks = Array.isArray(args.hunks) ? args.hunks : [];
+    if (hunks.length === 0) return "Error: hunks must be a non-empty array.";
+    let content = await fsp.readFile(filePath, "utf8");
+    for (let i = 0; i < hunks.length; i++) {
+      const target = String(hunks[i]?.target ?? "");
+      const replacement = String(hunks[i]?.replacement ?? "");
+      if (!target) return `Error: hunk[${i}] target is empty.`;
+      const firstIdx = content.indexOf(target);
+      if (firstIdx === -1) {
+        return `Error: hunk[${i}] target not found in ${rel}. No changes written.`;
+      }
+      if (!hunks[i]?.replaceAll && content.indexOf(target, firstIdx + target.length) !== -1) {
+        return `Error: hunk[${i}] target matched multiple locations in ${rel}. Add context or set replaceAll=true.`;
+      }
+      content = hunks[i]?.replaceAll
+        ? content.split(target).join(replacement)
+        : content.slice(0, firstIdx) + replacement + content.slice(firstIdx + target.length);
+    }
+    await fsp.writeFile(filePath, content, "utf8");
+    tracker.filesModified.add(rel);
+    tracker.dirtySinceVerify = true;
+    return `Applied ${hunks.length} edit hunk(s) to ${rel} atomically.`;
+  }
+
   if (name === "write_file") {
     if (!allowWrite) return "Error: write_file is disabled because allowWrite=false.";
     const filePath = resolveConfinedPath(args.path, workspaceRoot, true);
@@ -327,6 +472,7 @@ async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, track
     await fsp.mkdir(path.dirname(filePath), { recursive: true });
     await fsp.writeFile(filePath, String(args.content ?? ""), "utf8");
     tracker.filesModified.add(rel);
+    tracker.dirtySinceVerify = true;
     return `Wrote ${Buffer.byteLength(String(args.content ?? ""), "utf8")} bytes to ${rel}.`;
   }
 
@@ -350,7 +496,27 @@ async function executeAgentToolCall(name, args, workspaceRoot, allowWrite, track
       : existing.slice(0, firstIdx) + replacement + existing.slice(firstIdx + target.length);
     await fsp.writeFile(filePath, updated, "utf8");
     tracker.filesModified.add(rel);
+    tracker.dirtySinceVerify = true;
     return `Updated ${rel} successfully.`;
+  }
+
+  if (name === "run_command") {
+    if (!allowShell) return "Error: run_command is disabled because allowShell=false.";
+    const cmd = String(args.command || "").trim();
+    if (!cmd) return "Error: command must not be empty.";
+    const execCwd = args.subDir
+      ? resolveConfinedPath(args.subDir, workspaceRoot, false)
+      : workspaceRoot;
+    const res = await runBoundedShellCommand(cmd, execCwd, args.timeoutSec || 60);
+    tracker.commandsRun.push({ command: cmd, exitCode: res.exitCode, durationMs: res.durationMs });
+    return [
+      `Command: ${cmd}`,
+      `Exit code: ${res.exitCode}${res.timedOut ? " (TIMED OUT)" : ""} (${(res.durationMs / 1000).toFixed(2)}s)`,
+      res.stdout ? `STDOUT:\n${res.stdout}` : null,
+      res.stderr ? `STDERR:\n${res.stderr}` : null
+    ]
+      .filter(Boolean)
+      .join("\n");
   }
 
   return `Error: unknown tool "${name}".`;
@@ -360,10 +526,13 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
   const workspaceRoot = canonicalizeExistingPath(params.workspaceRoot || process.cwd());
   const allowWrite = Boolean(params.allowWrite);
-  const maxSteps = Math.max(1, Math.min(20, Number(params.maxSteps) || 8));
+  const allowShell = Boolean(params.allowShell);
+  const verifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
+  const maxSteps = Math.max(1, Math.min(30, Number(params.maxSteps) || 12));
 
-  // Preload model list, initial workspace file map (eliminates Turn-1 list_files!), and optional seedFiles concurrently
-  const prelistedFiles = [];
+  const prelistedFiles = Array.isArray(params.prelistedFiles) ? params.prelistedFiles : [];
+  const shouldWalk = prelistedFiles.length === 0;
+
   const confinedSeedSpecs = Array.isArray(params.seedFiles)
     ? params.seedFiles.filter((spec) => {
         try {
@@ -377,8 +546,10 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
     : [];
 
   const [{ allowedModels }, , seededContext] = await Promise.all([
-    fetchMagpieModels({ config: cfg }),
-    walkWorkspaceFiles(workspaceRoot, workspaceRoot, prelistedFiles, 90),
+    params.preloadedModels
+      ? Promise.resolve({ allowedModels: params.preloadedModels })
+      : fetchMagpieModels({ config: cfg }),
+    shouldWalk ? walkWorkspaceFiles(workspaceRoot, workspaceRoot, prelistedFiles, 100) : Promise.resolve(),
     confinedSeedSpecs.length > 0
       ? loadContextFiles(confinedSeedSpecs, { cwd: workspaceRoot, supportsImage: false, supportsAudio: false })
       : Promise.resolve({ textBlocks: [] })
@@ -389,14 +560,15 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
     throw new Error(`Model "${resolved.modelId}" does not advertise tool_call support.`);
   }
 
-  const tools = buildAgentToolSpecs(allowWrite);
+  const tools = buildAgentToolSpecs(allowWrite, allowShell);
   const systemPrompt = [
-    `You are a fast, autonomous coding & research sub-worker running on ${resolved.modelId} via Magpie Gateway.`,
+    `You are an autonomous coding & engineering agent running directly on ${resolved.modelId} via Magpie Gateway.`,
     `Workspace root: ${workspaceRoot}`,
-    "Latency rule: Batch multiple file reads in a single turn using read_files_batch (or emit multiple tool calls in one turn) instead of reading files one-by-one.",
+    "Efficiency rules: Batch multiple reads via read_files_batch (or emit parallel tool calls in one turn); use apply_edits for multi-hunk changes in one file.",
     allowWrite
-      ? "Mode: READ-WRITE. Read target lines first, apply minimal clean edits, and summarize modified files."
+      ? "Mode: READ-WRITE. Read exact target lines before editing, make clean minimal edits, and verify your changes."
       : "Mode: READ-ONLY. Return a concise report with exact file paths and line numbers.",
+    allowShell ? "Shell verification enabled via run_command (confined to workspaceRoot)." : "",
     params.system ? String(params.system).trim() : ""
   ]
     .filter(Boolean)
@@ -405,7 +577,7 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
   const initialSections = [];
   if (prelistedFiles.length > 0) {
     initialSections.push(
-      `## Pre-Indexed Workspace Files (${prelistedFiles.length}${prelistedFiles.length >= 90 ? "+" : ""})\n` +
+      `## Pre-Indexed Workspace Files (${prelistedFiles.length}${prelistedFiles.length >= 100 ? "+" : ""})\n` +
         prelistedFiles.join("\n")
     );
   }
@@ -422,7 +594,10 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
   const tracker = {
     filesRead: new Set(),
     filesModified: new Set(),
+    commandsRun: [],
     stepLogs: [],
+    dirtySinceVerify: false,
+    verifyResult: null,
     totalPromptTokens: 0,
     totalCompletionTokens: 0
   };
@@ -430,6 +605,7 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
   const startedAt = Date.now();
   let finalAnswer = "";
   let exhaustedSteps = true;
+  let verifyAttempts = 0;
 
   for (let step = 1; step <= maxSteps; step++) {
     const turn = await invokeMagpieRaw({
@@ -449,6 +625,30 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
     tracker.totalCompletionTokens += Number(turn.usage?.completion_tokens || 0);
 
     if (!turn.toolCalls || turn.toolCalls.length === 0) {
+      // Auto-run verifyCommand once edits were made and give the model a self-heal turn on failure
+      if (verifyCommand && (tracker.dirtySinceVerify || verifyAttempts === 0) && verifyAttempts < 2 && step < maxSteps) {
+        verifyAttempts++;
+        const vRes = await runBoundedShellCommand(verifyCommand, workspaceRoot, 90);
+        tracker.verifyResult = { command: verifyCommand, ...vRes };
+        tracker.commandsRun.push({ command: verifyCommand, exitCode: vRes.exitCode, durationMs: vRes.durationMs });
+        tracker.dirtySinceVerify = false;
+
+        if (vRes.exitCode !== 0) {
+          messages.push({ role: "assistant", content: turn.content || "" });
+          messages.push({
+            role: "user",
+            content: [
+              `Automated verification failed (exit code ${vRes.exitCode}) for \`${verifyCommand}\`. Fix the issue and re-verify:`,
+              vRes.stdout ? `STDOUT:\n${vRes.stdout}` : null,
+              vRes.stderr ? `STDERR:\n${vRes.stderr}` : null
+            ]
+              .filter(Boolean)
+              .join("\n\n")
+          });
+          continue;
+        }
+      }
+
       finalAnswer = turn.content || "(No text output returned by model.)";
       exhaustedSteps = false;
       break;
@@ -460,7 +660,6 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
       tool_calls: turn.toolCalls
     });
 
-    // Execute ALL tool_calls emitted in this turn CONCURRENTLY!
     const toolResults = await Promise.all(
       turn.toolCalls.map(async (tc) => {
         const fnName = tc.function?.name || "unknown";
@@ -476,7 +675,14 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
           toolOutput = `Error parsing JSON tool arguments: ${parsedArgs.__parseError}`;
         } else {
           try {
-            toolOutput = await executeAgentToolCall(fnName, parsedArgs, workspaceRoot, allowWrite, tracker);
+            toolOutput = await executeAgentToolCall(
+              fnName,
+              parsedArgs,
+              workspaceRoot,
+              allowWrite,
+              allowShell,
+              tracker
+            );
           } catch (err) {
             toolOutput = `Tool error: ${err instanceof Error ? err.message : String(err)}`;
           }
@@ -523,10 +729,13 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
     resolvedModel: resolved.modelId,
     provider: resolved.meta?.owned_by || resolved.modelId.split("/")[0] || "unknown",
     allowWrite,
+    allowShell,
     stepsExecuted: tracker.stepLogs.length,
     exhaustedSteps,
     filesRead: Array.from(tracker.filesRead),
     filesModified: Array.from(tracker.filesModified),
+    commandsRun: tracker.commandsRun,
+    verifyResult: tracker.verifyResult,
     stepLogs: tracker.stepLogs,
     totalPromptTokens: tracker.totalPromptTokens,
     totalCompletionTokens: tracker.totalCompletionTokens,

@@ -1,0 +1,12 @@
+{
+  "magpie-startup": {
+    "enabled": true,
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "node ./scripts/session-hook.mjs",
+        "timeout": 3
+      }
+    ]
+  }
+}

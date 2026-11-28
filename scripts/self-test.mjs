@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import os from "node:os";
 import path from "node:path";
 import fsp from "node:fs/promises";
@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.join(__dirname, "mcp-server.mjs");
+const HOOK_PATH = path.join(__dirname, "session-hook.mjs");
 const WORKSPACE_ROOT = path.resolve(__dirname, "..");
 
 function createMcpTestClient(envOverrides = {}) {
@@ -71,42 +72,45 @@ function createMcpTestClient(envOverrides = {}) {
 
 async function main() {
   const tmpDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-bridge-test-"));
+  const tmpWorkDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-swarm-work-"));
   const client = createMcpTestClient({ PLUGIN_DATA: tmpDataDir });
 
   try {
-    console.log("1. Testing MCP initialize & 6-tool registry...");
+    console.log("1. Testing MCP initialize & 7-tool registry...");
     const initRes = await client.request("initialize", {
       protocolVersion: "2025-03-26",
       capabilities: { roots: { listChanged: true } },
       clientInfo: { name: "antigravity-self-test", version: "2.0.0" }
     });
-    assert.equal(initRes.serverInfo.version, "1.1.1");
+    assert.equal(initRes.serverInfo.version, "1.2.0");
     client.notify("notifications/initialized", {});
 
     const toolsRes = await client.request("tools/list", {});
     const toolNames = toolsRes.tools.map((t) => t.name);
     assert.deepEqual(toolNames, [
+      "magpie_swarm",
+      "magpie_agent_task",
       "magpie_list_models",
       "magpie_ask",
       "magpie_batch",
       "magpie_council",
-      "magpie_agent_task",
       "magpie_config"
     ]);
     console.log("   OK -> tools:", toolNames.join(", "));
 
-    console.log("2. Testing startup-prewarmed /v1/models cache latency...");
-    await new Promise((r) => setTimeout(r, 120));
-    const t0 = performance.now();
-    const listRes = await client.request("tools/call", {
-      name: "magpie_list_models",
-      arguments: { provider: "codex" }
+    console.log("2. Testing SessionStart hook snapshot injection...");
+    const tHook = performance.now();
+    const hookRun = spawnSync(process.execPath, [HOOK_PATH], {
+      cwd: WORKSPACE_ROOT,
+      env: { ...process.env, PLUGIN_DATA: tmpDataDir },
+      input: "{}",
+      encoding: "utf8"
     });
-    const listMs = performance.now() - t0;
-    assert.ok(!listRes.isError);
-    assert.ok(listRes.content[0].text.includes("cached:"), listRes.content[0].text);
-    assert.ok(listRes.content[0].text.includes("effort=`model-default`, tier=`standard 1x`"), listRes.content[0].text);
-    console.log(`   OK -> L1 cached magpie_list_models round-trip: ${listMs.toFixed(2)}ms`);
+    const hookMs = performance.now() - tHook;
+    assert.equal(hookRun.status, 0, hookRun.stderr);
+    const hookJson = JSON.parse(hookRun.stdout.trim());
+    assert.ok(hookJson.injectSteps?.[0]?.userMessage?.includes("magpie-bridge snapshot"));
+    console.log(`   OK -> SessionStart hook injected live model snapshot in ${hookMs.toFixed(1)}ms`);
 
     console.log("3. Testing ToS guardrail (blocking agy/* upstream models)...");
     const blockedRes = await client.request("tools/call", {
@@ -117,42 +121,64 @@ async function main() {
     assert.ok(blockedRes.content[0].text.includes("ToS"));
     console.log("   OK -> Blocked agy/* model");
 
-    console.log("4. Verifying default magpie_ask keeps native effort='default' & does NOT enable fast tier...");
+    console.log("4. Verifying default magpie_ask preserves native effort & 1x tier...");
     const askDefault = await client.request("tools/call", {
       name: "magpie_ask",
       arguments: {
         model: "terra",
         files: ["plugin.json:1-6"],
-        prompt: "What is the exact 'version' value in plugin.json? Reply with ONLY the version string."
+        prompt: "What is the exact 'version' value in plugin.json? Reply with ONLY that version string."
       }
     });
     const askText = askDefault.content[0].text;
     assert.ok(!askDefault.isError, askText);
-    assert.ok(askText.includes("1.1.1"), askText);
-    assert.ok(askText.includes("effort=`default`"), `Expected native default effort, got: ${askText}`);
-    assert.ok(!askText.includes("tier="), `Expected NO fast serviceTier by default, got: ${askText}`);
-    console.log("   OK -> Preserved native default effort and standard 1x usage tier");
+    assert.ok(askText.includes("1.2.0"), askText);
+    assert.ok(askText.includes("effort=`default`"), askText);
+    assert.ok(!askText.includes("tier="), askText);
+    console.log("   OK -> Native default effort and 1x standard tier preserved");
 
-    console.log("5. Testing magpie_batch (concurrent execution with untouched defaults)...");
-    const batchRes = await client.request("tools/call", {
-      name: "magpie_batch",
+    console.log("5. Testing magpie_swarm (2 parallel Magpie coding workers with write + verifyCommand)...");
+    await fsp.writeFile(path.join(tmpWorkDir, "a.js"), "export const add = (a, b) => a - b;\n", "utf8");
+    await fsp.writeFile(path.join(tmpWorkDir, "b.js"), "export const mul = (a, b) => a + b;\n", "utf8");
+    const tSwarm = performance.now();
+    const swarmRes = await client.request("tools/call", {
+      name: "magpie_swarm",
       arguments: {
-        defaultModel: "flash",
-        tasks: [
-          { name: "calc_1", prompt: "Reply ONLY with 42" },
-          { name: "ver_check", model: "codex-terra", files: ["plugin.json:1-5"], prompt: "Reply ONLY with plugin name" }
+        model: "codex-terra",
+        workspaceRoot: tmpWorkDir,
+        allowWrite: true,
+        allowShell: true,
+        workers: [
+          {
+            name: "fix-add",
+            seedFiles: ["a.js"],
+            task: "Fix the bug in a.js so add(a, b) returns a + b.",
+            verifyCommand: "node -e \"import('./a.js').then(m => { if (m.add(2,3)!==5) process.exit(1); console.log('ADD_OK'); })\""
+          },
+          {
+            name: "fix-mul",
+            seedFiles: ["b.js"],
+            task: "Fix the bug in b.js so mul(a, b) returns a * b.",
+            verifyCommand: "node -e \"import('./b.js').then(m => { if (m.mul(3,4)!==12) process.exit(1); console.log('MUL_OK'); })\""
+          }
         ]
       }
     });
-    assert.ok(!batchRes.isError, batchRes.content[0].text);
-    assert.ok(batchRes.content[0].text.includes("2/2 succeeded"), batchRes.content[0].text);
-    assert.ok(!batchRes.content[0].text.includes("tier="), "Batch must not auto-enable fast tier");
-    console.log("   OK -> Concurrent batch succeeded without forcing fast tier or effort");
+    const swarmWallMs = performance.now() - tSwarm;
+    const swarmText = swarmRes.content[0].text;
+    assert.ok(!swarmRes.isError, swarmText);
+    assert.ok(swarmText.includes("2/2 workers succeeded"), swarmText);
+    assert.ok(swarmText.includes("verify: ✅ PASS"), swarmText);
+    const fixedA = await fsp.readFile(path.join(tmpWorkDir, "a.js"), "utf8");
+    const fixedB = await fsp.readFile(path.join(tmpWorkDir, "b.js"), "utf8");
+    assert.ok(fixedA.includes("+") && fixedB.includes("*"), `Unexpected outputs:\n${fixedA}\n${fixedB}`);
+    console.log(`   OK -> 2 parallel native Magpie coding workers edited & verified in ${(swarmWallMs / 1000).toFixed(2)}s`);
 
-    console.log("\nALL E2E COMPLIANCE & DEFAULT-PRESERVATION TESTS PASSED!");
+    console.log("\nALL 5 v1.2.0 DIRECT-SWARM & ZERO-OVERHEAD TESTS PASSED!");
   } finally {
     client.close();
     await fsp.rm(tmpDataDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(tmpWorkDir, { recursive: true, force: true }).catch(() => {});
   }
 }
 

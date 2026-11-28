@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import fsp from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import {
@@ -16,9 +17,10 @@ import {
   warmupMagpieGateway
 } from "./magpie-client.mjs";
 import { runMagpieAgentTask } from "./agent-loop.mjs";
+import { runMagpieSwarm } from "./swarm-runner.mjs";
 
 const SERVER_NAME = "magpie-bridge";
-const SERVER_VERSION = "1.1.1";
+const SERVER_VERSION = "1.2.0";
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 function normalizeStringArrayArg(val) {
@@ -47,13 +49,13 @@ function normalizeStringArrayArg(val) {
   return [];
 }
 
-function normalizeObjectArrayArg(val) {
+function normalizeObjectArrayArg(val, fieldName) {
   if (Array.isArray(val)) return val;
   if (typeof val === "string" && val.trim().startsWith("[")) {
     const parsed = JSON.parse(val.trim());
     if (Array.isArray(parsed)) return parsed;
   }
-  throw new Error("'tasks' must be an array of task objects (or JSON array string).");
+  throw new Error(`'${fieldName}' must be an array of objects (or JSON array string).`);
 }
 
 function formatModelsMarkdown({ allowedModels, blockedModels, baseUrl, cached, cacheMode }, filters = {}, cfg) {
@@ -236,11 +238,16 @@ function formatBatchMarkdown(batch) {
 }
 
 function formatAgentTaskMarkdown(res) {
+  const modeBits = [res.allowWrite ? "READ-WRITE" : "READ-ONLY"];
+  if (res.allowShell) modeBits.push("SHELL");
   const lines = [
-    `# Magpie Autonomous Sub-Worker Report (\`${res.resolvedModel}\`)`,
-    `- **Mode**: ${res.allowWrite ? "READ-WRITE" : "READ-ONLY"} | **Tool Calls**: ${res.stepsExecuted} | **Latency**: ${(res.latencyMs / 1000).toFixed(2)}s | **Tokens**: ${res.totalPromptTokens}in / ${res.totalCompletionTokens}out`,
+    `# Magpie Autonomous Agent Report (\`${res.resolvedModel}\`)`,
+    `- **Mode**: ${modeBits.join("+")} | **Tool Calls**: ${res.stepsExecuted} | **Latency**: ${(res.latencyMs / 1000).toFixed(2)}s | **Tokens**: ${res.totalPromptTokens}in / ${res.totalCompletionTokens}out`,
     res.filesRead.length > 0 ? `- **Files Read (${res.filesRead.length})**: ${res.filesRead.map((f) => `\`${f}\``).join(", ")}` : null,
     res.filesModified.length > 0 ? `- **Files Modified (${res.filesModified.length})**: ${res.filesModified.map((f) => `\`${f}\``).join(", ")}` : null,
+    res.verifyResult
+      ? `- **Verify (\`${res.verifyResult.command}\`)**: ${res.verifyResult.exitCode === 0 ? "✅ PASS" : `❌ EXIT ${res.verifyResult.exitCode}`} (${(res.verifyResult.durationMs / 1000).toFixed(2)}s)`
+      : null,
     ""
   ].filter((x) => x !== null);
 
@@ -254,6 +261,44 @@ function formatAgentTaskMarkdown(res) {
 
   lines.push("### Final Output");
   lines.push(res.finalAnswer);
+  return lines.join("\n");
+}
+
+function formatSwarmMarkdown(swarm) {
+  const lines = [
+    `# Magpie Native Parallel Swarm (${swarm.succeeded}/${swarm.totalWorkers} workers succeeded in ${(swarm.wallTimeMs / 1000).toFixed(2)}s)`,
+    ""
+  ];
+  if (swarm.overlappingFiles?.length > 0) {
+    lines.push(
+      `> ⚠️ **Overlapping file edits detected**: ${swarm.overlappingFiles
+        .map((o) => `\`${o.file}\` (${o.workers.join(", ")})`)
+        .join("; ")}`
+    );
+    lines.push("");
+  }
+
+  for (const w of swarm.results) {
+    if (!w.ok) {
+      lines.push(`## ❌ Worker \`${w.name}\` (Failed)`);
+      lines.push(`Error: ${w.error}`);
+      lines.push("");
+      continue;
+    }
+    const verifyBadge = w.verifyResult
+      ? ` | verify: ${w.verifyResult.exitCode === 0 ? "✅ PASS" : `❌ EXIT ${w.verifyResult.exitCode}`}`
+      : "";
+    lines.push(
+      `## ✅ Worker \`${w.name}\` — \`${w.resolvedModel}\` (${(w.latencyMs / 1000).toFixed(2)}s | ${w.stepsExecuted} tool calls | ${w.totalPromptTokens}in/${w.totalCompletionTokens}out${verifyBadge})`
+    );
+    if (w.filesModified?.length > 0) {
+      lines.push(`- **Modified**: ${w.filesModified.map((f) => `\`${f}\``).join(", ")}`);
+    }
+    lines.push("");
+    lines.push(w.finalAnswer);
+    lines.push("");
+  }
+
   return lines.join("\n");
 }
 
@@ -297,100 +342,105 @@ async function runDoctorCheck(cfg) {
 
 const TOOL_DEFINITIONS = [
   {
-    name: "magpie_list_models",
+    name: "magpie_swarm",
     description:
-      "List external LLM provider models on the local Magpie gateway (0ms SWR cache), including context window, reasoning levels, optional service tiers, modalities, and aliases. Automatically excludes AGY upstream logins.",
+      "Spawn 1 to 8 parallel autonomous coding/review/research workers running DIRECTLY on Magpie external model(s) (e.g. 'auto/gpt-6.2-astra', 'auto/gpt-6.2-sol', 'cpa/claude-opus-5-5') with read_files_batch, apply_edits, write_file, optional run_command (allowShell), and automatic verifyCommand self-healing. Eliminates slow AGY Swarm Gemini middleman workers completely.",
     inputSchema: {
       type: "object",
       properties: {
-        provider: {
-          type: "string",
-          description: "Optional provider/group filter, e.g. 'codex', 'cpa', 'ai-studio', or 'auto'."
+        workers: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              name: { type: "string", description: "Worker name, e.g. 'p0-agent-store'." },
+              task: { type: "string", description: "Clear task instructions and done criteria for this worker." },
+              model: { type: "string", description: "Optional per-worker Magpie model ID or alias." },
+              workspaceRoot: { type: "string", description: "Optional per-worker workspace directory override." },
+              seedFiles: { type: "array", items: { type: "string" }, description: "Known files/slices pre-loaded into Turn 0." },
+              allowWrite: { type: "boolean" },
+              allowShell: { type: "boolean" },
+              verifyCommand: { type: "string", description: "Command run after edits to auto-verify & self-heal." },
+              maxSteps: { type: "integer" },
+              reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
+              serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
+              system: { type: "string" }
+            },
+            required: ["name", "task"]
+          },
+          description: "1-8 named workers executed concurrently directly on Magpie models."
         },
-        search: {
-          type: "string",
-          description: "Optional case-insensitive keyword filter on model ID or display name."
-        },
-        onlyReasoning: {
-          type: "boolean",
-          description: "If true, only list reasoning-capable models."
-        },
-        refresh: {
-          type: "boolean",
-          description: "Force a live /v1/models network fetch bypassing the SWR cache."
-        }
+        model: { type: "string", description: "Default Magpie model ID/alias for all workers." },
+        workspaceRoot: { type: "string", description: "Shared workspace directory root." },
+        allowWrite: { type: "boolean", description: "Enable apply_edits/edit_file/write_file for workers (default false)." },
+        allowShell: { type: "boolean", description: "Enable workspace-confined run_command for workers (default false)." },
+        verifyCommand: { type: "string", description: "Optional shared verification command." },
+        maxSteps: { type: "integer", description: "Per-worker max tool rounds (1-30, default 12)." },
+        concurrency: { type: "integer", description: "Max parallel workers (1-8, default workers.length)." },
+        reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
+        serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
+        system: { type: "string" }
+      },
+      required: ["workers"]
+    }
+  },
+  {
+    name: "magpie_agent_task",
+    description:
+      "Run a single autonomous multi-step coding/research agent DIRECTLY on a Magpie external model with Turn-0 file map + seedFiles, read_files_batch, apply_edits, optional run_command (allowShell), and automatic verifyCommand self-healing.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        task: { type: "string", description: "Clear task instructions and completion criteria." },
+        model: { type: "string", description: "Tool-capable Magpie model ID or alias." },
+        workspaceRoot: { type: "string", description: "Workspace root confining all file/shell operations." },
+        seedFiles: { type: "array", items: { type: "string" }, description: "Known files/slices pre-loaded into Turn 0." },
+        allowWrite: { type: "boolean", description: "Allow apply_edits/edit_file/write_file inside workspaceRoot." },
+        allowShell: { type: "boolean", description: "Allow workspace-confined run_command for tests/builds." },
+        verifyCommand: { type: "string", description: "Optional command run automatically after edits to verify & self-heal." },
+        maxSteps: { type: "integer", description: "Max tool-calling rounds (1-30, default 12)." },
+        reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
+        serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
+        system: { type: "string" }
+      },
+      required: ["task"]
+    }
+  },
+  {
+    name: "magpie_list_models",
+    description:
+      "List external LLM provider models on the local Magpie gateway (0ms SWR cache). Automatically excludes AGY upstream logins.",
+    inputSchema: {
+      type: "object",
+      properties: {
+        provider: { type: "string" },
+        search: { type: "string" },
+        onlyReasoning: { type: "boolean" },
+        refresh: { type: "boolean" }
       }
     }
   },
   {
     name: "magpie_ask",
     description:
-      "Call any external provider model on Magpie over pooled keep-alive SSE ('sol', 'astra', 'terra', 'opus', 'sonnet', 'haiku', 'fable', 'flash', or full ID). Leaves native model reasoning effort and 1x standard tier untouched unless explicitly overridden. Pass file paths in 'files' ('path:start-end') instead of pasting files inline.",
+      "Call any external provider model on Magpie over pooled keep-alive SSE. Preserves native model default effort and 1x standard tier unless explicitly overridden.",
     inputSchema: {
       type: "object",
       properties: {
-        prompt: {
-          type: "string",
-          description: "Question, coding prompt, or review instruction to send to the Magpie model."
-        },
-        model: {
-          type: "string",
-          description: "Magpie model ID or alias ('sol', 'astra', 'opus', 'flash', etc.)."
-        },
-        system: {
-          type: "string",
-          description: "Optional system/developer prompt."
-        },
-        files: {
-          type: "array",
-          items: { type: "string" },
-          description:
-            "Workspace files read concurrently from disk with LRU caching. Supports 'src/foo.ts:10-120' slices and images/audio."
-        },
-        cwd: {
-          type: "string",
-          description: "Workspace directory used to resolve relative paths in 'files' and 'saveToFile'."
-        },
-        reasoningEffort: {
-          type: "string",
-          enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"],
-          description: "Optional explicit reasoning effort override. Omit to preserve the model's native default effort."
-        },
-        serviceTier: {
-          type: "string",
-          enum: ["default", "priority", "ultrafast"],
-          description: "Optional speed tier. Omit to use standard 1x usage; only set 'priority'/'ultrafast' when explicitly requested by user (consumes 1.5x-2x quota)."
-        },
-        endpoint: {
-          type: "string",
-          enum: ["chat", "responses"],
-          description: "Magpie API endpoint (default 'chat' uses SSE streaming)."
-        },
-        sessionId: {
-          type: "string",
-          description: "Optional conversation ID to preserve multi-turn context across consecutive calls."
-        },
-        saveToFile: {
-          type: "string",
-          description: "Optional file path where the raw model response will be written directly."
-        },
-        includeReasoning: {
-          type: "boolean",
-          description: "Include returned reasoning/thinking summary block if provided."
-        },
-        maxTokens: {
-          type: "integer",
-          description: "Optional max output tokens."
-        },
-        temperature: {
-          type: "number",
-          description: "Optional sampling temperature."
-        },
-        responseFormat: {
-          type: "string",
-          enum: ["text", "json"],
-          description: "Set to 'json' to request a JSON object response."
-        }
+        prompt: { type: "string" },
+        model: { type: "string" },
+        system: { type: "string" },
+        files: { type: "array", items: { type: "string" } },
+        cwd: { type: "string" },
+        reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"] },
+        serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
+        endpoint: { type: "string", enum: ["chat", "responses"] },
+        sessionId: { type: "string" },
+        saveToFile: { type: "string" },
+        includeReasoning: { type: "boolean" },
+        maxTokens: { type: "integer" },
+        temperature: { type: "number" },
+        responseFormat: { type: "string", enum: ["text", "json"] }
       },
       required: ["prompt"]
     }
@@ -398,7 +448,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "magpie_batch",
     description:
-      "Execute 2 to 12 independent Magpie prompts/file-reviews concurrently in ONE tool call (eliminating serial tool turns) while preserving each model's native default effort and standard 1x tier unless overridden.",
+      "Execute 2 to 12 independent Magpie prompts/file-reviews concurrently in ONE tool call while preserving native model defaults.",
     inputSchema: {
       type: "object",
       properties: {
@@ -407,24 +457,23 @@ const TOOL_DEFINITIONS = [
           items: {
             type: "object",
             properties: {
-              name: { type: "string", description: "Short task label." },
-              prompt: { type: "string", description: "Prompt for this item." },
-              model: { type: "string", description: "Optional per-item model ID or alias." },
-              files: { type: "array", items: { type: "string" }, description: "Optional per-item file slices." },
+              name: { type: "string" },
+              prompt: { type: "string" },
+              model: { type: "string" },
+              files: { type: "array", items: { type: "string" } },
               reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"] },
               serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
               saveToFile: { type: "string" }
             },
             required: ["prompt"]
-          },
-          description: "1-12 independent Magpie tasks executed concurrently."
+          }
         },
-        defaultModel: { type: "string", description: "Fallback model for tasks omitting 'model'." },
-        system: { type: "string", description: "Optional shared system prompt." },
-        cwd: { type: "string", description: "Workspace root for relative file paths." },
+        defaultModel: { type: "string" },
+        system: { type: "string" },
+        cwd: { type: "string" },
         reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"] },
         serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
-        concurrency: { type: "integer", description: "Max parallel requests (1-8, default 4)." },
+        concurrency: { type: "integer" },
         maxTokens: { type: "integer" }
       },
       required: ["tasks"]
@@ -433,111 +482,34 @@ const TOOL_DEFINITIONS = [
   {
     name: "magpie_council",
     description:
-      "Query 2 to 6 external Magpie models concurrently with shared zero-copy disk context preloading to cross-audit code or compare architectures.",
+      "Query 2 to 6 external Magpie models concurrently with shared zero-copy disk context preloading.",
     inputSchema: {
       type: "object",
       properties: {
-        prompt: {
-          type: "string",
-          description: "Shared prompt sent to every model in the council."
-        },
-        models: {
-          type: "array",
-          items: { type: "string" },
-          description: "2-6 Magpie model IDs or aliases (default: ['codex/gpt-6.2-sol', 'cpa/claude-opus-5-5'])."
-        },
-        system: {
-          type: "string"
-        },
-        files: {
-          type: "array",
-          items: { type: "string" },
-          description: "Workspace file paths preloaded ONCE concurrently and shared across all council models."
-        },
-        cwd: {
-          type: "string"
-        },
-        reasoningEffort: {
-          type: "string",
-          enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"]
-        },
-        serviceTier: {
-          type: "string",
-          enum: ["default", "priority", "ultrafast"]
-        },
-        maxTokens: {
-          type: "integer"
-        }
+        prompt: { type: "string" },
+        models: { type: "array", items: { type: "string" } },
+        system: { type: "string" },
+        files: { type: "array", items: { type: "string" } },
+        cwd: { type: "string" },
+        reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"] },
+        serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
+        maxTokens: { type: "integer" }
       },
       required: ["prompt"]
     }
   },
   {
-    name: "magpie_agent_task",
-    description:
-      "Run a fast autonomous multi-step tool-calling loop powered by a Magpie model with pre-indexed workspace map, optional seedFiles, parallel tool execution, and read_files_batch.",
-    inputSchema: {
-      type: "object",
-      properties: {
-        task: {
-          type: "string",
-          description: "Clear task instructions and completion criteria for the external Magpie agent."
-        },
-        model: {
-          type: "string",
-          description: "Tool-capable Magpie model ID or alias."
-        },
-        workspaceRoot: {
-          type: "string",
-          description: "Workspace root directory that strictly confines all file operations."
-        },
-        seedFiles: {
-          type: "array",
-          items: { type: "string" },
-          description: "Optional known relevant file slices pre-injected into Turn 0 to save a tool round-trip."
-        },
-        allowWrite: {
-          type: "boolean",
-          description: "Allow write_file and edit_file inside workspaceRoot (default false = read-only)."
-        },
-        maxSteps: {
-          type: "integer",
-          description: "Max tool-calling rounds (1-20, default 8)."
-        },
-        reasoningEffort: {
-          type: "string",
-          enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"]
-        },
-        serviceTier: {
-          type: "string",
-          enum: ["default", "priority", "ultrafast"]
-        },
-        system: {
-          type: "string"
-        }
-      },
-      required: ["task"]
-    }
-  },
-  {
     name: "magpie_config",
     description:
-      "Check Magpie gateway health ('doctor'), inspect or update persistent gateway settings (baseUrl, apiKey, defaultModel, defaultReasoningEffort, aliases), or manage sessions.",
+      "Check Magpie gateway health ('doctor'), inspect or update persistent gateway settings, or manage sessions.",
     inputSchema: {
       type: "object",
       properties: {
-        action: {
-          type: "string",
-          enum: ["doctor", "status", "update", "list_sessions", "clear_session"]
-        },
+        action: { type: "string", enum: ["doctor", "status", "update", "list_sessions", "clear_session"] },
         baseUrl: { type: "string" },
         apiKey: { type: "string" },
         defaultModel: { type: "string" },
-        defaultReasoningEffort: {
-          type: "string",
-          enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"],
-          description: "Pass 'default' to clear any override and use each model's native default reasoning effort."
-        },
+        defaultReasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
         timeoutMs: { type: "integer" },
         aliases: { type: "object", additionalProperties: { type: "string" } },
         sessionId: { type: "string" }
@@ -613,6 +585,24 @@ class MagpieMcpServer {
   async handleToolCall(name, rawArgs = {}) {
     const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
 
+    if (name === "magpie_swarm") {
+      const workers = normalizeObjectArrayArg(args.workers, "workers");
+      const swarm = await runMagpieSwarm({
+        workers,
+        model: args.model,
+        workspaceRoot: this.resolveEffectiveCwd(args.workspaceRoot),
+        allowWrite: Boolean(args.allowWrite),
+        allowShell: Boolean(args.allowShell),
+        verifyCommand: args.verifyCommand,
+        maxSteps: args.maxSteps,
+        concurrency: args.concurrency,
+        reasoningEffort: args.reasoningEffort,
+        serviceTier: args.serviceTier,
+        system: args.system
+      });
+      return formatSwarmMarkdown(swarm);
+    }
+
     if (name === "magpie_list_models") {
       const cfg = resolveRuntimeConfig();
       const data = await fetchMagpieModels({
@@ -645,7 +635,7 @@ class MagpieMcpServer {
     }
 
     if (name === "magpie_batch") {
-      const tasks = normalizeObjectArrayArg(args.tasks);
+      const tasks = normalizeObjectArrayArg(args.tasks, "tasks");
       const batch = await runMagpieBatch({
         tasks,
         defaultModel: args.defaultModel,
@@ -687,6 +677,8 @@ class MagpieMcpServer {
         workspaceRoot: this.resolveEffectiveCwd(args.workspaceRoot),
         seedFiles: normalizeStringArrayArg(args.seedFiles),
         allowWrite: Boolean(args.allowWrite),
+        allowShell: Boolean(args.allowShell),
+        verifyCommand: args.verifyCommand,
         maxSteps: args.maxSteps,
         reasoningEffort: args.reasoningEffort,
         serviceTier: args.serviceTier,
@@ -793,7 +785,7 @@ class MagpieMcpServer {
           capabilities: { tools: {} },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
           instructions:
-            "Invoke magpie_ask, magpie_batch, magpie_council, or magpie_agent_task directly without reading schema files first. Pass file paths in 'files' and leave reasoningEffort/serviceTier unset unless explicitly requested by the user."
+            "Use magpie_swarm (parallel external coding workers) or magpie_agent_task (single coding agent with allowWrite+allowShell+verifyCommand) directly on Turn 1 without reading SKILL.md or schema files. Omit reasoningEffort and serviceTier unless explicitly requested."
         });
         return;
       }
@@ -917,14 +909,15 @@ async function runCli(argv) {
   if (sub === "help" || sub === "--help" || sub === "-h") {
     process.stdout.write(
       [
-        "magpie-bridge CLI v1.1.1 (low-latency keep-alive SSE + SWR cache)",
+        "magpie-bridge CLI v1.2.0 (native Magpie swarm + coding agent + keep-alive SSE)",
         "",
         "Commands:",
         "  node scripts/mcp-server.mjs --cli doctor",
         "  node scripts/mcp-server.mjs --cli models [--provider <name>] [--search <kw>] [--refresh]",
-        "  node scripts/mcp-server.mjs --cli ask [--model <id>] [--effort <lvl>] [--tier <priority|ultrafast>] [--file <path>]... [--cwd <dir>] <prompt>",
+        "  node scripts/mcp-server.mjs --cli ask [--model <id>] [--effort <lvl>] [--tier <priority|ultrafast>] [--file <path>]... [--cwd <dir>] [--prompt-file <path>] <prompt>",
         "  node scripts/mcp-server.mjs --cli council [--models <m1,m2,...>] [--effort <lvl>] [--tier <priority|ultrafast>] [--file <path>]... <prompt>",
-        "  node scripts/mcp-server.mjs --cli agent [--model <id>] [--cwd <dir>] [--seed <path>]... [--write] [--max-steps <n>] [--effort <lvl>] <task>",
+        "  node scripts/mcp-server.mjs --cli agent [--model <id>] [--cwd <dir>] [--seed <path>]... [--write] [--shell] [--verify <cmd>] [--max-steps <n>] [--effort <lvl>] [--prompt-file <path>] <task>",
+        "  node scripts/mcp-server.mjs --cli swarm --spec <swarm-spec.json>",
         "  node scripts/mcp-server.mjs --cli config [--url <url>] [--key <key>] [--default-model <id>] [--default-effort <lvl|default>]",
         ""
       ].join("\n")
@@ -954,6 +947,18 @@ async function runCli(argv) {
     return 0;
   }
 
+  if (sub === "swarm") {
+    let specPath;
+    for (let i = 1; i < argv.length; i++) {
+      if (argv[i] === "--spec" || argv[i] === "-s") specPath = argv[++i];
+    }
+    if (!specPath) throw new Error("--spec <json-file> is required for --cli swarm.");
+    const parsed = JSON.parse(await fsp.readFile(path.resolve(specPath), "utf8"));
+    const out = await server.handleToolCall("magpie_swarm", parsed);
+    process.stdout.write(out + "\n");
+    return 0;
+  }
+
   if (sub === "ask") {
     let model;
     let reasoningEffort;
@@ -961,6 +966,7 @@ async function runCli(argv) {
     let cwd;
     let sessionId;
     let saveToFile;
+    let promptFile;
     const files = [];
     const promptParts = [];
     for (let i = 1; i < argv.length; i++) {
@@ -972,8 +978,12 @@ async function runCli(argv) {
       else if (a === "--cwd") cwd = argv[++i];
       else if (a === "--session") sessionId = argv[++i];
       else if (a === "--out") saveToFile = argv[++i];
+      else if (a === "--prompt-file") promptFile = argv[++i];
       else promptParts.push(a);
     }
+    const promptText = promptFile
+      ? await fsp.readFile(path.resolve(promptFile), "utf8")
+      : promptParts.join(" ");
     const out = await server.handleToolCall("magpie_ask", {
       model,
       reasoningEffort,
@@ -982,7 +992,7 @@ async function runCli(argv) {
       cwd,
       sessionId,
       saveToFile,
-      prompt: promptParts.join(" ")
+      prompt: promptText
     });
     process.stdout.write(out + "\n");
     return 0;
@@ -1020,9 +1030,12 @@ async function runCli(argv) {
     let model;
     let workspaceRoot;
     let allowWrite = false;
+    let allowShell = false;
+    let verifyCommand;
     let maxSteps;
     let reasoningEffort;
     let serviceTier;
+    let promptFile;
     const seedFiles = [];
     const taskParts = [];
     for (let i = 1; i < argv.length; i++) {
@@ -1031,20 +1044,28 @@ async function runCli(argv) {
       else if (a === "--cwd") workspaceRoot = argv[++i];
       else if (a === "--seed") seedFiles.push(argv[++i]);
       else if (a === "--write") allowWrite = true;
+      else if (a === "--shell") allowShell = true;
+      else if (a === "--verify") verifyCommand = argv[++i];
       else if (a === "--max-steps") maxSteps = Number(argv[++i]);
       else if (a === "--effort" || a === "-e") reasoningEffort = argv[++i];
       else if (a === "--tier") serviceTier = argv[++i];
+      else if (a === "--prompt-file") promptFile = argv[++i];
       else taskParts.push(a);
     }
+    const taskText = promptFile
+      ? await fsp.readFile(path.resolve(promptFile), "utf8")
+      : taskParts.join(" ");
     const out = await server.handleToolCall("magpie_agent_task", {
       model,
       workspaceRoot,
       seedFiles,
       allowWrite,
+      allowShell,
+      verifyCommand,
       maxSteps,
       reasoningEffort,
       serviceTier,
-      task: taskParts.join(" ")
+      task: taskText
     });
     process.stdout.write(out + "\n");
     return 0;

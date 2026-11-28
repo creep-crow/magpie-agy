@@ -2,7 +2,7 @@
   "$schema": "https://antigravity.google/schemas/v1/plugin.json",
   "name": "magpie-bridge",
   "displayName": "Magpie Gateway Bridge",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "description": "Connect Antigravity to external LLM providers on your local Magpie gateway via low-latency MCP tools, parallel model council, and subagents while keeping native AGY login ToS-safe.",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [

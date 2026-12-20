@@ -4,6 +4,25 @@ import fsp from "node:fs/promises";
 import path from "node:path";
 
 const GIT_MAX_BUFFER = 10 * 1024 * 1024;
+const DEFAULT_WORKTREE_CONCURRENCY = 6;
+
+async function mapWithConcurrency(items, concurrency, fn) {
+  const list = Array.isArray(items) ? items : [];
+  if (list.length === 0) return [];
+  const limit = Math.max(1, Math.min(list.length, Number(concurrency) || DEFAULT_WORKTREE_CONCURRENCY));
+  const results = new Array(list.length);
+  let nextIndex = 0;
+
+  async function worker() {
+    while (nextIndex < list.length) {
+      const idx = nextIndex++;
+      results[idx] = await fn(list[idx], idx);
+    }
+  }
+
+  await Promise.all(Array.from({ length: limit }, () => worker()));
+  return results;
+}
 
 function canonicalizePath(targetPath) {
   const abs = path.resolve(targetPath);
@@ -211,20 +230,27 @@ async function collectWorktreeChanges(worktreePath, baseCommit = null) {
   }
 
   // Verify existence consistency against worktree disk state
-  const normalized = new Map();
-  for (const [rel, action] of effectiveChanges.entries()) {
+  const entries = Array.from(effectiveChanges.entries());
+  const checked = await mapWithConcurrency(entries, DEFAULT_WORKTREE_CONCURRENCY, async ([rel, action]) => {
     const absFile = path.join(absWorktree, ...rel.split("/"));
-    if (!isSameOrInside(absFile, absWorktree)) continue;
+    if (!isSameOrInside(absFile, absWorktree)) return null;
     if (action === "deleted") {
-      normalized.set(rel, "deleted");
-    } else if (fs.existsSync(absFile)) {
-      const st = fs.lstatSync(absFile);
-      if (st.isFile() || st.isSymbolicLink()) {
-        normalized.set(rel, action);
-      }
-    } else {
-      normalized.set(rel, "deleted");
+      return [rel, "deleted"];
     }
+    try {
+      const st = await fsp.lstat(absFile);
+      if (st.isFile() || st.isSymbolicLink()) {
+        return [rel, action];
+      }
+      return null;
+    } catch {
+      return [rel, "deleted"];
+    }
+  });
+
+  const normalized = new Map();
+  for (const item of checked) {
+    if (item) normalized.set(item[0], item[1]);
   }
   return normalized;
 }
@@ -357,25 +383,35 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
   );
   const mainDirtyFiles = new Set(parsePorcelainZ(mainStatusRes.stdout).keys());
 
-  // 2. Collect changes per worker worktree
-  const workerEntries = [];
-  const fileToWorkers = new Map();
-
-  for (const w of Array.isArray(workers) ? workers : []) {
-    if (!w || !w.worktreePath) continue;
+  // 2. Collect changes per worker worktree (bounded concurrency, deterministic input order)
+  const rawWorkers = Array.isArray(workers) ? workers : [];
+  const collected = await mapWithConcurrency(rawWorkers, DEFAULT_WORKTREE_CONCURRENCY, async (w) => {
+    if (!w || !w.worktreePath) return null;
     const absWt = canonicalizePath(w.worktreePath);
-    if (!fs.existsSync(absWt)) continue;
+    try {
+      await fsp.access(absWt);
+    } catch {
+      return null;
+    }
     const workerName = String(w.name || path.basename(absWt));
     const changes = await collectWorktreeChanges(absWt, w.baseCommit || null);
-    workerEntries.push({
+    return {
       name: workerName,
       worktreePath: absWt,
       branch: w.branch || null,
       changes
-    });
-    for (const rel of changes.keys()) {
+    };
+  });
+
+  const workerEntries = [];
+  const fileToWorkers = new Map();
+
+  for (const entry of collected) {
+    if (!entry) continue;
+    workerEntries.push(entry);
+    for (const rel of entry.changes.keys()) {
       if (!fileToWorkers.has(rel)) fileToWorkers.set(rel, []);
-      fileToWorkers.get(rel).push(workerName);
+      fileToWorkers.get(rel).push(entry.name);
     }
   }
 
@@ -465,45 +501,84 @@ export async function cleanupSwarmWorktrees({ workspaceRoot, worktrees = [] }) {
   const removed = [];
   const errors = [];
   const parentDirs = new Set();
+  const rawWorktrees = Array.isArray(worktrees) ? worktrees : [];
 
-  for (const raw of Array.isArray(worktrees) ? worktrees : []) {
-    const wtPath = typeof raw === "string" ? raw : raw?.worktreePath;
-    let branch = typeof raw === "string" ? null : raw?.branch;
+  const perWorktreeResults = await mapWithConcurrency(
+    rawWorktrees,
+    DEFAULT_WORKTREE_CONCURRENCY,
+    async (raw) => {
+      const wtPath = typeof raw === "string" ? raw : raw?.worktreePath;
+      let branch = typeof raw === "string" ? null : raw?.branch;
+      let removedPath = null;
+      let errorMsg = null;
+      let parentDir = null;
 
-    if (wtPath) {
-      const absWt = path.resolve(wtPath);
-      parentDirs.add(path.dirname(absWt));
-      if (!branch && gitInfo.isGitRepo && fs.existsSync(absWt)) {
+      if (wtPath) {
+        const absWt = path.resolve(wtPath);
+        parentDir = path.dirname(absWt);
+        let wtExists = false;
         try {
-          const { stdout } = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], absWt);
-          const detected = stdout.trim();
-          if (detected && detected.startsWith("magpie-swarm/")) {
-            branch = detected;
-          }
+          await fsp.access(absWt);
+          wtExists = true;
         } catch {
-          // ignore
+          wtExists = false;
         }
-      }
-      try {
-        if (gitInfo.isGitRepo) {
-          await runGit(["worktree", "remove", "--force", absWt], repoRoot).catch(() => {});
-        }
-        if (fs.existsSync(absWt)) {
-          await fsp.rm(absWt, { recursive: true, force: true });
-        }
-        removed.push(absWt);
-      } catch (err) {
-        errors.push(`Failed to remove worktree ${absWt}: ${err.message}`);
-      }
-    }
 
-    if (branch && gitInfo.isGitRepo && String(branch).startsWith("magpie-swarm/")) {
-      await runGit(["branch", "-D", String(branch)], repoRoot).catch(() => {});
+        if (!branch && gitInfo.isGitRepo && wtExists) {
+          try {
+            const { stdout } = await runGit(["rev-parse", "--abbrev-ref", "HEAD"], absWt);
+            const detected = stdout.trim();
+            if (detected && detected.startsWith("magpie-swarm/")) {
+              branch = detected;
+            }
+          } catch {
+            // ignore
+          }
+        }
+        try {
+          if (gitInfo.isGitRepo) {
+            await runGit(["worktree", "remove", "--force", absWt], repoRoot).catch(() => {});
+          }
+          await fsp.rm(absWt, { recursive: true, force: true });
+          removedPath = absWt;
+        } catch (err) {
+          errorMsg = `Failed to remove worktree ${absWt}: ${err.message}`;
+        }
+      }
+
+      const validBranch =
+        branch && gitInfo.isGitRepo && String(branch).startsWith("magpie-swarm/")
+          ? String(branch)
+          : null;
+
+      return { removedPath, errorMsg, parentDir, validBranch };
+    }
+  );
+
+  const branchesToDelete = [];
+  const seenBranches = new Set();
+  for (const res of perWorktreeResults) {
+    if (res.parentDir) parentDirs.add(res.parentDir);
+    if (res.removedPath) removed.push(res.removedPath);
+    if (res.errorMsg) errors.push(res.errorMsg);
+    if (res.validBranch && !seenBranches.has(res.validBranch)) {
+      seenBranches.add(res.validBranch);
+      branchesToDelete.push(res.validBranch);
     }
   }
 
   if (gitInfo.isGitRepo) {
     await runGit(["worktree", "prune"], repoRoot).catch(() => {});
+  }
+
+  if (gitInfo.isGitRepo && branchesToDelete.length > 0) {
+    try {
+      await runGit(["branch", "-D", ...branchesToDelete], repoRoot);
+    } catch {
+      for (const b of branchesToDelete) {
+        await runGit(["branch", "-D", b], repoRoot).catch(() => {});
+      }
+    }
   }
 
   // Remove now-empty swarm parent worktree directory if empty

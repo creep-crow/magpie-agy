@@ -1088,7 +1088,7 @@ class MagpieMcpServer {
     if (typeof explicitId === "string" && explicitId.trim()) {
       return explicitId.trim();
     }
-    const swarms = await listMagpieSwarms(process.env);
+    const swarms = await listMagpieSwarms(process.env, { limit: 1 });
     if (swarms.length > 0 && swarms[0]?.swarmId) {
       return swarms[0].swarmId;
     }
@@ -1147,7 +1147,7 @@ class MagpieMcpServer {
     if (name === "magpie_swarm_control") {
       const action = String(args.action || "status").trim().toLowerCase();
       if (action === "list") {
-        const swarms = await listMagpieSwarms(process.env);
+        const swarms = await listMagpieSwarms(process.env, { limit: MAX_SWARM_LIST_ITEMS });
         return {
           text: formatSwarmListMarkdown(swarms),
           structuredContent: { swarms: swarms.slice(0, MAX_SWARM_LIST_ITEMS) }
@@ -1216,7 +1216,7 @@ class MagpieMcpServer {
 
     if (name === "open_magpie_swarm") {
       const [swarms, gateway] = await Promise.all([
-        listMagpieSwarms(process.env),
+        listMagpieSwarms(process.env, { limit: MAX_SWARM_LIST_ITEMS }),
         buildGatewaySummary()
       ]);
       const requestedId = typeof args.swarmId === "string" && args.swarmId.trim()
@@ -1254,7 +1254,7 @@ class MagpieMcpServer {
     // App-only UI tools
     if (name === "magpie_ui_list_swarms") {
       const [swarms, gateway] = await Promise.all([
-        listMagpieSwarms(process.env),
+        listMagpieSwarms(process.env, { limit: MAX_SWARM_LIST_ITEMS }),
         buildGatewaySummary()
       ]);
       const trimmedSwarms = swarms.slice(0, MAX_SWARM_LIST_ITEMS);

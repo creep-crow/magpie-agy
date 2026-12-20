@@ -294,13 +294,14 @@ async function writeJsonAtomic(filePath, data) {
   }
 }
 
-function buildSnapshot(runtime) {
-  const isRunning = runtime.status === "running";
-  const wallTimeMs = isRunning
-    ? Date.now() - runtime.startedAtMs
-    : runtime.finalWallTimeMs ?? Date.now() - runtime.startedAtMs;
+function bumpRevision(runtime) {
+  if (!runtime || typeof runtime !== "object") return 0;
+  runtime.revision = (Number.isInteger(runtime.revision) ? runtime.revision : 0) + 1;
+  return runtime.revision;
+}
 
-  const workers = runtime.workers.map((w) => ({
+function buildWorkerSnapshots(runtime) {
+  return runtime.workers.map((w) => ({
     name: w.name,
     role: w.role,
     model: w.model,
@@ -322,37 +323,56 @@ function buildSnapshot(runtime) {
     lastSummary: w.lastSummary || "",
     error: w.error || null
   }));
+}
+
+function buildMergeSummarySnapshot(summary) {
+  return summary
+    ? {
+        ...summary,
+        mergedWorkers: [...(summary.mergedWorkers || [])],
+        conflicts: [...(summary.conflicts || [])],
+        filesApplied: [...(summary.filesApplied || [])]
+      }
+    : null;
+}
+
+function cloneBoardEntries(entries) {
+  return entries.map((m) => ({
+    seq: m.seq,
+    timestamp: m.timestamp,
+    from: m.from,
+    to: [...m.to],
+    kind: m.kind,
+    text: m.text
+  }));
+}
+
+function buildSnapshot(runtime) {
+  const isRunning = runtime.status === "running";
+  const wallTimeMs = isRunning
+    ? Date.now() - runtime.startedAtMs
+    : runtime.finalWallTimeMs ?? Date.now() - runtime.startedAtMs;
+
+  const workers = buildWorkerSnapshots(runtime);
 
   return {
     swarmId: runtime.swarmId,
     title: runtime.title,
     status: runtime.status,
+    revision: Number.isInteger(runtime.revision) ? runtime.revision : 1,
     workspaceRoot: runtime.workspaceRoot,
     createdAt: runtime.createdAt,
     updatedAt: runtime.updatedAt,
     wallTimeMs,
-    board: runtime.board.map((m) => ({
-      seq: m.seq,
-      timestamp: m.timestamp,
-      from: m.from,
-      to: [...m.to],
-      kind: m.kind,
-      text: m.text
-    })),
+    board: cloneBoardEntries(runtime.board),
     workers,
     overlappingFiles: computeOverlappingFiles(workers),
-    worktreeMergeSummary: runtime.worktreeMergeSummary
-      ? {
-          ...runtime.worktreeMergeSummary,
-          mergedWorkers: [...(runtime.worktreeMergeSummary.mergedWorkers || [])],
-          conflicts: [...(runtime.worktreeMergeSummary.conflicts || [])],
-          filesApplied: [...(runtime.worktreeMergeSummary.filesApplied || [])]
-        }
-      : null
+    worktreeMergeSummary: buildMergeSummarySnapshot(runtime.worktreeMergeSummary)
   };
 }
 
 function schedulePersist(runtime) {
+  bumpRevision(runtime);
   runtime.updatedAt = new Date().toISOString();
   runtime._persistDirty = true;
   if (runtime._persistInFlight) return runtime._persistInFlight;
@@ -665,6 +685,7 @@ async function finalizeSwarmIfIdle(runtime) {
         w.lastSummary = "Completed waiting state after peers finished.";
       }
     }
+    bumpRevision(runtime);
     // Check if settling unlocked any remaining pending DAG workers
     scheduleReadyDagWorkers(runtime);
     if (runtime.runningCount > 0 || runtime.queue.length > 0) {
@@ -1136,6 +1157,8 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env) {
     await schedulePersist(runtimeOrSnapshot);
   } else {
     runtimeOrSnapshot.worktreeMergeSummary = summaryObj;
+    runtimeOrSnapshot.revision =
+      (Number.isInteger(runtimeOrSnapshot.revision) ? runtimeOrSnapshot.revision : 0) + 1;
     runtimeOrSnapshot.updatedAt = new Date().toISOString();
     runtimeOrSnapshot.board = Array.isArray(runtimeOrSnapshot.board) ? runtimeOrSnapshot.board : [];
     runtimeOrSnapshot.board.push({
@@ -1313,6 +1336,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     swarmId,
     title,
     status: "running",
+    revision: 1,
     workspaceRoot,
     dataDir: cfg.dataDir,
     filePath: getSwarmFilePath(swarmId, env),
@@ -1394,6 +1418,92 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     swarmId,
     snapshot: buildSnapshot(runtime),
     timedOutWaiting
+  };
+}
+
+/**
+ * Returns lightweight live metadata (revision, updatedAt, status, board bounds) for an active
+ * in-memory swarm without cloning workers or board entries, or null if not live in memory.
+ */
+export function getMagpieSwarmLiveMeta(swarmId, env = process.env) {
+  if (!swarmId) return null;
+  let safeId;
+  try {
+    safeId = sanitizeSwarmId(swarmId);
+  } catch {
+    return null;
+  }
+  const live = activeSwarms.get(safeId);
+  if (!live || live.dataDir !== resolveDataDir(env)) {
+    return null;
+  }
+  const boardLen = live.board.length;
+  return {
+    swarmId: live.swarmId,
+    revision: Number.isInteger(live.revision) ? live.revision : 1,
+    updatedAt: live.updatedAt,
+    status: live.status,
+    boardLength: boardLen,
+    firstBoardSeq: boardLen > 0 ? live.board[0].seq : 0,
+    lastBoardSeq: boardLen > 0 ? live.board[boardLen - 1].seq : 0
+  };
+}
+
+/**
+ * Builds an incremental delta payload for a live swarm containing updated swarm fields,
+ * worker records, and only board entries with `seq > sinceSeq`.
+ * Returns null if the swarm is not live in memory or if `sinceSeq` cannot be merged cleanly.
+ */
+export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env) {
+  if (!swarmId) return null;
+  if (!Number.isInteger(sinceSeq) || sinceSeq < 0) return null;
+  let safeId;
+  try {
+    safeId = sanitizeSwarmId(swarmId);
+  } catch {
+    return null;
+  }
+  const live = activeSwarms.get(safeId);
+  if (!live || live.dataDir !== resolveDataDir(env)) {
+    return null;
+  }
+
+  const boardLen = live.board.length;
+  const firstBoardSeq = boardLen > 0 ? live.board[0].seq : 0;
+  const lastBoardSeq = boardLen > 0 ? live.board[boardLen - 1].seq : 0;
+
+  // Reject invalid/out-of-range cursors or sequence gaps caused by trimming
+  if (sinceSeq > lastBoardSeq) return null;
+  if (boardLen > 0 && sinceSeq > 0 && firstBoardSeq > sinceSeq + 1) return null;
+
+  const isRunning = live.status === "running";
+  const wallTimeMs = isRunning
+    ? Date.now() - live.startedAtMs
+    : live.finalWallTimeMs ?? Date.now() - live.startedAtMs;
+
+  const newEntries = live.board.filter((m) => m.seq > sinceSeq);
+  const workers = buildWorkerSnapshots(live);
+
+  return {
+    revision: Number.isInteger(live.revision) ? live.revision : 1,
+    firstBoardSeq,
+    lastBoardSeq,
+    boardTotalCount: boardLen,
+    delta: {
+      swarmId: live.swarmId,
+      title: live.title,
+      status: live.status,
+      revision: Number.isInteger(live.revision) ? live.revision : 1,
+      workspaceRoot: live.workspaceRoot,
+      createdAt: live.createdAt,
+      updatedAt: live.updatedAt,
+      wallTimeMs,
+      boardDelta: cloneBoardEntries(newEntries),
+      boardTotalCount: boardLen,
+      workers,
+      overlappingFiles: computeOverlappingFiles(workers),
+      worktreeMergeSummary: buildMergeSummarySnapshot(live.worktreeMergeSummary)
+    }
   };
 }
 
@@ -1522,6 +1632,7 @@ export async function postToMagpieSwarm(
     kind: normalizeKind(kind, "message"),
     text: cleanText
   });
+  diskSnap.revision = (Number.isInteger(diskSnap.revision) ? diskSnap.revision : 0) + 1;
   diskSnap.updatedAt = new Date().toISOString();
   await writeJsonAtomic(getSwarmFilePath(safeId, env), diskSnap);
   return diskSnap;
@@ -1578,6 +1689,7 @@ export async function stopMagpieSwarm(swarmId, env = process.env) {
     throw new Error(`Swarm "${safeId}" not found.`);
   }
   diskSnap.status = "stopped";
+  diskSnap.revision = (Number.isInteger(diskSnap.revision) ? diskSnap.revision : 0) + 1;
   diskSnap.updatedAt = new Date().toISOString();
   for (const w of diskSnap.workers || []) {
     if (w.status === "pending" || w.status === "working" || w.status === "waiting") {

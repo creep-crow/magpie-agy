@@ -521,8 +521,8 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
       return null;
     }
     const workerName = String(w.name || path.basename(absWt));
-
-    let effectiveBaseCommit = w.baseCommit || null;
+    let effectiveBaseCommit =
+      typeof w.baseCommit === "string" && w.baseCommit.trim() ? w.baseCommit.trim() : null;
     if (!effectiveBaseCommit) {
       try {
         const { stdout: workerHeadOut } = await runGit(["rev-parse", "HEAD"], absWt);
@@ -556,7 +556,6 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
         };
       }
     }
-
     return {
       name: workerName,
       worktreePath: absWt,

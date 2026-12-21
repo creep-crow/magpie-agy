@@ -14,6 +14,9 @@ import {
   preloadRawContextSpecs
 } from "./context-loader.mjs";
 import {
+  enforcePersistedHistoryBudget
+} from "./history-budget.mjs";
+import {
   parseChatCompletionResponse,
   requestJson,
   streamChatCompletion
@@ -560,12 +563,37 @@ function extractSessionSummary(raw, fileName) {
 
 const sessionIndex = createMetadataIndex({ extractSummary: extractSessionSummary });
 
-function buildSessionPayload(safeId, modelId, messages, usageSummary = null) {
-  const compactMessages = messages.slice(-40).map((m) => ({
-    role: m.role,
-    content: stripHeavyMediaForStorage(m.content)
-  }));
-  return {
+function buildSessionPayload(safeId, modelId, messages, env = process.env, options = {}) {
+  const opts = options && typeof options === "object" ? options : {};
+  const cfg = resolveRuntimeConfig(opts.configOverrides || {}, env);
+  const maxBytes =
+    Number.isFinite(Number(opts.maxBytes)) && Number(opts.maxBytes) > 0
+      ? Math.max(1024, Math.round(Number(opts.maxBytes)))
+      : cfg.maxSessionHistoryBytes;
+  const maxMessages =
+    Number.isFinite(Number(opts.maxMessages)) && Number(opts.maxMessages) > 0
+      ? Math.max(1, Math.round(Number(opts.maxMessages)))
+      : 40;
+  const usageSummary =
+    opts.usageSummary ?? (typeof opts.promptTokens === "number" ? opts : null);
+
+  const normalizedMessages = (Array.isArray(messages) ? messages : [])
+    .filter((m) => m && typeof m === "object")
+    .map((m) => {
+      const clean = {
+        role: m.role,
+        content: stripHeavyMediaForStorage(m.content)
+      };
+      if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        clean.tool_calls = m.tool_calls;
+      }
+      if (m.role === "tool" && m.tool_call_id) {
+        clean.tool_call_id = m.tool_call_id;
+      }
+      return clean;
+    });
+
+  const payload = {
     sessionId: safeId,
     lastModel: modelId,
     updatedAt: new Date().toISOString(),
@@ -575,22 +603,18 @@ function buildSessionPayload(safeId, modelId, messages, usageSummary = null) {
           estimatedCostUsd: usageSummary.estimatedCostUsd ?? null
         }
       : {}),
-    messages: compactMessages
+    messages: normalizedMessages
   };
+  enforcePersistedHistoryBudget(payload, maxBytes, { maxMessageCount: maxMessages });
+  return payload;
 }
 
-export async function saveSessionHistory(
-  sessionId,
-  modelId,
-  messages,
-  env = process.env,
-  usageSummary = null
-) {
+export async function saveSessionHistory(sessionId, modelId, messages, env = process.env, options = {}) {
   const safeId = sanitizeSessionId(sessionId);
   const dir = getSessionsDir(env);
   const fileName = `${safeId}.json`;
   const filePath = path.join(dir, fileName);
-  const payload = buildSessionPayload(safeId, modelId, messages, usageSummary);
+  const payload = buildSessionPayload(safeId, modelId, messages, env, options);
   await updateJsonFileLocked(
     filePath,
     () => payload,
@@ -608,12 +632,16 @@ export async function appendSessionTurn(
   userContent,
   assistantContent,
   env = process.env,
-  turnResult = null
+  options = {}
 ) {
   const safeId = sanitizeSessionId(sessionId);
   const dir = getSessionsDir(env);
   const fileName = `${safeId}.json`;
   const filePath = path.join(dir, fileName);
+  const opts = options && typeof options === "object" ? options : {};
+  const turnResult =
+    opts.turnResult ??
+    ("usage" in opts || "failedAttemptUsage" in opts || "failedAttempts" in opts ? opts : null);
   const updated = await updateJsonFileLocked(
     filePath,
     (current) => {
@@ -632,7 +660,11 @@ export async function appendSessionTurn(
           { role: "user", content: userContent },
           { role: "assistant", content: assistantContent }
         ],
-        nextUsage
+        env,
+        {
+          ...opts,
+          usageSummary: nextUsage
+        }
       );
     },
     {
@@ -1046,14 +1078,11 @@ export async function askMagpieModel(params = {}, env = process.env) {
   let sessionAppendResult = null;
   if (params.sessionId) {
     postWrites.push(
-      appendSessionTurn(
-        params.sessionId,
-        resolved.modelId,
-        userContent,
-        result.content,
-        env,
-        result
-      ).then((saved) => {
+      appendSessionTurn(params.sessionId, resolved.modelId, userContent, result.content, env, {
+        configOverrides: params.configOverrides,
+        maxBytes: params.maxSessionHistoryBytes,
+        turnResult: result
+      }).then((saved) => {
         sessionAppendResult = saved;
       })
     );

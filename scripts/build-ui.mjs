@@ -9,6 +9,7 @@
  * Usage:
  *   node scripts/build-ui.mjs           # build (reuses temp cache if present)
  *   node scripts/build-ui.mjs --clean   # wipe temp cache and reinstall before building
+ *   node scripts/build-ui.mjs --check   # build in memory and fail if assets/swarm-ui.html differs
  */
 
 import fs from "node:fs";
@@ -26,8 +27,8 @@ const BUILD_DIR = path.join(os.tmpdir(), "magpie-agy-ui-build");
 const MAX_HTML_BYTES = 1024 * 1024; // 1 MiB strict budget (host resource limit is 10 MiB)
 
 const REQUIRED_PACKAGES = [
-  "@modelcontextprotocol/ext-apps",
-  "esbuild",
+  "@modelcontextprotocol/ext-apps@2.2.0",
+  "esbuild@0.28.2",
 ];
 
 // =============================================================================
@@ -47,22 +48,23 @@ const APP_CSS = `
   --fb-bg-danger: #fef2f2;
   --fb-text-primary: #111827;
   --fb-text-secondary: #4b5563;
-  --fb-text-tertiary: #6b7280;
+  --fb-text-tertiary: #59636e;
   --fb-text-inverse: #f9fafb;
   --fb-text-info: #1d4ed8;
   --fb-text-success: #047857;
   --fb-text-warning: #b45309;
   --fb-text-danger: #b91c1c;
-  --fb-border-primary: #d8dee4;
+  --fb-border-primary: #78828f;
   --fb-border-secondary: #e5e7eb;
   --fb-border-info: #bfdbfe;
   --fb-border-success: #a7f3d0;
   --fb-border-warning: #fde68a;
   --fb-border-danger: #fecaca;
-  --fb-ring-primary: rgba(29, 78, 216, 0.25);
-  --fb-accent: #0284c7;
-  --fb-accent-hover: #0369a1;
-  --fb-accent-soft: rgba(2, 132, 199, 0.1);
+  --fb-ring-primary: #1d4ed8;
+  --fb-accent: #0369a1;
+  --fb-accent-hover: #075985;
+  --fb-accent-text: #ffffff;
+  --fb-accent-soft: rgba(3, 105, 161, 0.1);
   --fb-purple-text: #6d28d9;
   --fb-purple-bg: rgba(109, 40, 217, 0.08);
   --fb-purple-border: rgba(109, 40, 217, 0.22);
@@ -80,21 +82,22 @@ const APP_CSS = `
   --fb-bg-danger: rgba(239, 68, 68, 0.14);
   --fb-text-primary: #eceff4;
   --fb-text-secondary: #a7b0be;
-  --fb-text-tertiary: #7c8594;
+  --fb-text-tertiary: #8f99a8;
   --fb-text-inverse: #111827;
   --fb-text-info: #60a5fa;
   --fb-text-success: #34d399;
   --fb-text-warning: #fbbf24;
   --fb-text-danger: #f87171;
-  --fb-border-primary: #2e3440;
+  --fb-border-primary: #6c7687;
   --fb-border-secondary: #252a34;
   --fb-border-info: rgba(96, 165, 250, 0.3);
   --fb-border-success: rgba(52, 211, 153, 0.3);
   --fb-border-warning: rgba(251, 191, 36, 0.3);
   --fb-border-danger: rgba(248, 113, 113, 0.32);
-  --fb-ring-primary: rgba(56, 189, 248, 0.3);
+  --fb-ring-primary: #38bdf8;
   --fb-accent: #38bdf8;
-  --fb-accent-hover: #0ea5e9;
+  --fb-accent-hover: #7dd3fc;
+  --fb-accent-text: #0f172a;
   --fb-accent-soft: rgba(56, 189, 248, 0.13);
   --fb-purple-text: #c4b5fd;
   --fb-purple-bg: rgba(167, 139, 250, 0.12);
@@ -114,21 +117,22 @@ const APP_CSS = `
     --fb-bg-danger: rgba(239, 68, 68, 0.14);
     --fb-text-primary: #eceff4;
     --fb-text-secondary: #a7b0be;
-    --fb-text-tertiary: #7c8594;
+    --fb-text-tertiary: #8f99a8;
     --fb-text-inverse: #111827;
     --fb-text-info: #60a5fa;
     --fb-text-success: #34d399;
     --fb-text-warning: #fbbf24;
     --fb-text-danger: #f87171;
-    --fb-border-primary: #2e3440;
+    --fb-border-primary: #6c7687;
     --fb-border-secondary: #252a34;
     --fb-border-info: rgba(96, 165, 250, 0.3);
     --fb-border-success: rgba(52, 211, 153, 0.3);
     --fb-border-warning: rgba(251, 191, 36, 0.3);
     --fb-border-danger: rgba(248, 113, 113, 0.32);
-    --fb-ring-primary: rgba(56, 189, 248, 0.3);
+    --fb-ring-primary: #38bdf8;
     --fb-accent: #38bdf8;
-    --fb-accent-hover: #0ea5e9;
+    --fb-accent-hover: #7dd3fc;
+    --fb-accent-text: #0f172a;
     --fb-accent-soft: rgba(56, 189, 248, 0.13);
     --fb-purple-text: #c4b5fd;
     --fb-purple-bg: rgba(167, 139, 250, 0.12);
@@ -234,7 +238,7 @@ html[data-surface="full"] .app-shell {
   padding: 6px 12px;
   border-radius: var(--r-md);
   background: var(--fb-accent);
-  color: #ffffff;
+  color: var(--fb-accent-text);
   font-size: 12px;
   font-weight: 600;
   text-decoration: none;
@@ -305,13 +309,53 @@ html[data-surface="full"] .app-shell {
   font-family: var(--sans);
   font-size: 12px;
   font-weight: 500;
-  outline: none;
   cursor: pointer;
 }
 
 .swarm-select:focus {
   border-color: var(--fb-accent);
-  box-shadow: 0 0 0 2px var(--ring);
+}
+
+/* Shared Forced-Colors-Safe Keyboard Focus Indicator */
+.btn:focus-visible,
+.swarm-select:focus-visible,
+.composer-input:focus-visible,
+.composer-select:focus-visible,
+.filter-select:focus-visible,
+.input:focus-visible,
+.textarea:focus-visible,
+.select:focus-visible,
+.file-chip:focus-visible,
+.chip-toggle:focus-visible,
+.recent-item:focus-visible,
+.worker-name-btn:focus-visible,
+.form-error-summary a:focus-visible,
+input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--bg-1);
+}
+
+@media (forced-colors: active) {
+  .skip-link:focus-visible,
+  .btn:focus-visible,
+  .swarm-select:focus-visible,
+  .composer-input:focus-visible,
+  .composer-select:focus-visible,
+  .filter-select:focus-visible,
+  .input:focus-visible,
+  .textarea:focus-visible,
+  .select:focus-visible,
+  .file-chip:focus-visible,
+  .chip-toggle:focus-visible,
+  .recent-item:focus-visible,
+  .worker-name-btn:focus-visible,
+  .form-error-summary a:focus-visible,
+  input[type="checkbox"]:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
 }
 
 /* Buttons */
@@ -338,11 +382,6 @@ html[data-surface="full"] .app-shell {
   background: var(--bg-3);
 }
 
-.btn:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--ring);
-}
-
 .btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
@@ -351,7 +390,7 @@ html[data-surface="full"] .app-shell {
 .btn-primary {
   background: var(--fb-accent);
   border-color: var(--fb-accent);
-  color: #ffffff;
+  color: var(--fb-accent-text);
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -1147,12 +1186,10 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   color: var(--tx-1);
   font-family: var(--sans);
   font-size: 12px;
-  outline: none;
 }
 
 .composer-input:focus {
   border-color: var(--fb-accent);
-  box-shadow: 0 0 0 2px var(--ring);
 }
 
 /* Idle / Empty View & Quick Launch Form */
@@ -1244,7 +1281,7 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   text-align: left;
   padding: 8px 10px;
   border-radius: var(--r-md);
-  border: 1px solid var(--bd-2);
+  border: 1px solid var(--bd-1);
   background: var(--bg-1);
   color: var(--tx-1);
   cursor: pointer;
@@ -1308,7 +1345,6 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   color: var(--tx-1);
   font-family: var(--sans);
   font-size: 12px;
-  outline: none;
 }
 
 .input.mono,
@@ -1320,7 +1356,6 @@ html[data-surface="inline"] .pane-board .pane-scroll {
 .textarea:focus,
 .select:focus {
   border-color: var(--fb-accent);
-  box-shadow: 0 0 0 2px var(--ring);
 }
 
 .textarea {
@@ -4255,33 +4290,47 @@ function ensureBuildDirOutsideRepo() {
   }
 }
 
+function parsePinnedPackage(spec) {
+  const at = spec.lastIndexOf("@");
+  if (at <= 0 || at === spec.length - 1) {
+    throw new Error(`Expected pinned package spec "name@version", got: ${spec}`);
+  }
+  return { name: spec.slice(0, at), version: spec.slice(at + 1) };
+}
+
 function hasInstalledDeps(dir) {
-  return (
-    fs.existsSync(path.join(dir, "node_modules", "@modelcontextprotocol", "ext-apps", "package.json")) &&
-    fs.existsSync(path.join(dir, "node_modules", "esbuild", "lib", "main.js"))
-  );
+  for (const spec of REQUIRED_PACKAGES) {
+    const { name, version } = parsePinnedPackage(spec);
+    const pkgJsonPath = path.join(dir, "node_modules", ...name.split("/"), "package.json");
+    if (!fs.existsSync(pkgJsonPath)) return false;
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+      if (pkg.version !== version) return false;
+    } catch {
+      return false;
+    }
+  }
+  return fs.existsSync(path.join(dir, "node_modules", "esbuild", "lib", "main.js"));
 }
 
 async function ensureDependencies(clean) {
   ensureBuildDirOutsideRepo();
-  if (clean && fs.existsSync(BUILD_DIR)) {
+  if (!clean && hasInstalledDeps(BUILD_DIR)) {
+    console.log(`[build-ui] Reusing cached build deps in ${BUILD_DIR}`);
+    return;
+  }
+
+  if (fs.existsSync(BUILD_DIR)) {
     await fsp.rm(BUILD_DIR, { recursive: true, force: true });
   }
   await fsp.mkdir(BUILD_DIR, { recursive: true });
 
   const pkgPath = path.join(BUILD_DIR, "package.json");
-  if (!fs.existsSync(pkgPath)) {
-    await fsp.writeFile(
-      pkgPath,
-      JSON.stringify({ name: "magpie-swarm-ui-builder", private: true, type: "module" }, null, 2),
-      "utf8"
-    );
-  }
-
-  if (!clean && hasInstalledDeps(BUILD_DIR)) {
-    console.log(`[build-ui] Reusing cached build deps in ${BUILD_DIR}`);
-    return;
-  }
+  await fsp.writeFile(
+    pkgPath,
+    JSON.stringify({ name: "magpie-swarm-ui-builder", private: true, type: "module" }, null, 2),
+    "utf8"
+  );
 
   console.log(`[build-ui] Installing ${REQUIRED_PACKAGES.join(", ")} in ${BUILD_DIR}...`);
   const isWin = process.platform === "win32";
@@ -4289,12 +4338,12 @@ async function ensureDependencies(clean) {
   const result = isWin
     ? spawnSync(
         "cmd.exe",
-        ["/d", "/s", "/c", `npm.cmd install --no-audit --no-fund ${REQUIRED_PACKAGES.join(" ")}`],
+        ["/d", "/s", "/c", `npm.cmd install --no-audit --no-fund --save-exact ${REQUIRED_PACKAGES.join(" ")}`],
         { cwd: BUILD_DIR, stdio: "inherit" }
       )
     : spawnSync(
         "npm",
-        ["install", "--no-audit", "--no-fund", ...REQUIRED_PACKAGES],
+        ["install", "--no-audit", "--no-fund", "--save-exact", ...REQUIRED_PACKAGES],
         { cwd: BUILD_DIR, stdio: "inherit" }
       );
 
@@ -4374,6 +4423,7 @@ function verifyBuiltHtml(html) {
 
 async function main() {
   const clean = process.argv.includes("--clean");
+  const check = process.argv.includes("--check");
   await ensureDependencies(clean);
 
   const entryPath = path.join(BUILD_DIR, "swarm-ui-entry.mjs");
@@ -4402,11 +4452,30 @@ async function main() {
   const html = buildHtmlDocument(APP_CSS, bundledJs);
   const bytes = verifyBuiltHtml(html);
 
+  const kib = (bytes / 1024).toFixed(1);
+  const pct = ((bytes / MAX_HTML_BYTES) * 100).toFixed(1);
+
+  if (check) {
+    if (!fs.existsSync(OUTPUT_HTML)) {
+      console.error(`[build-ui] Drift detected: ${OUTPUT_HTML} does not exist. Run \`node scripts/build-ui.mjs\` to generate it.`);
+      process.exit(1);
+    }
+    const committed = await fsp.readFile(OUTPUT_HTML);
+    const built = Buffer.from(html, "utf8");
+    if (!built.equals(committed)) {
+      console.error(
+        `[build-ui] Drift detected: ${OUTPUT_HTML} does not match deterministic build output (committed: ${committed.length} bytes, built: ${built.length} bytes). Run \`node scripts/build-ui.mjs\` to update.`
+      );
+      process.exit(1);
+    }
+    console.log(`[build-ui] OK: ${OUTPUT_HTML} is up to date (${bytes} bytes, ${kib} KiB, ${pct}% of 1 MiB limit).`);
+    console.log("[build-ui] Checks passed: 0 external URLs, 0 repo node_modules/package.json.");
+    return;
+  }
+
   await fsp.mkdir(path.dirname(OUTPUT_HTML), { recursive: true });
   await fsp.writeFile(OUTPUT_HTML, html, "utf8");
 
-  const kib = (bytes / 1024).toFixed(1);
-  const pct = ((bytes / MAX_HTML_BYTES) * 100).toFixed(1);
   console.log(`[build-ui] Built ${OUTPUT_HTML}`);
   console.log(`[build-ui] Size: ${bytes} bytes (${kib} KiB, ${pct}% of 1 MiB limit)`);
   console.log("[build-ui] Checks passed: 0 external URLs, 0 repo node_modules/package.json.");

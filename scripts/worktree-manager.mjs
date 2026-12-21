@@ -2,19 +2,9 @@ import { execFile } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { canonicalizeExistingPath, isSameOrInside } from "./workspace-paths.mjs";
 
 const GIT_MAX_BUFFER = 10 * 1024 * 1024;
-
-function canonicalizePath(targetPath) {
-  const abs = path.resolve(targetPath);
-  try {
-    return typeof fs.realpathSync.native === "function"
-      ? fs.realpathSync.native(abs)
-      : fs.realpathSync(abs);
-  } catch {
-    return abs;
-  }
-}
 
 function sanitizeSegment(raw, fallback = "item") {
   const cleaned = String(raw || "")
@@ -31,14 +21,6 @@ function normalizePosixRel(relPath) {
     .replace(/\\/g, "/")
     .replace(/^\/+/, "")
     .replace(/\/+$/, "");
-}
-
-function isSameOrInside(candidateAbs, rootAbs) {
-  const ci = process.platform === "win32" || process.platform === "darwin";
-  const c = ci ? candidateAbs.toLowerCase() : candidateAbs;
-  const r = ci ? rootAbs.toLowerCase() : rootAbs;
-  const rel = path.relative(r, c);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function runGit(args, cwd, options = {}) {
@@ -77,14 +59,14 @@ function runGit(args, cwd, options = {}) {
  * Detect whether workspaceRoot lies inside a Git repository via `git rev-parse --show-toplevel`.
  */
 export async function detectGitRepo(workspaceRoot) {
-  const absWorkspace = canonicalizePath(workspaceRoot || process.cwd());
+  const absWorkspace = canonicalizeExistingPath(workspaceRoot || process.cwd());
   try {
     const { stdout } = await runGit(["rev-parse", "--show-toplevel"], absWorkspace);
     const rawTop = stdout.trim();
     if (!rawTop) {
       return { isGitRepo: false, repoRoot: null, relSubPath: "" };
     }
-    const repoRoot = canonicalizePath(rawTop);
+    const repoRoot = canonicalizeExistingPath(rawTop);
     const relSubPath = normalizePosixRel(path.relative(repoRoot, absWorkspace));
     return { isGitRepo: true, repoRoot, relSubPath };
   } catch {
@@ -179,7 +161,7 @@ function parseDiffNameStatusZ(stdout) {
  * changes (via `git status --porcelain`) and any commits made ahead of baseCommit.
  */
 async function collectWorktreeChanges(worktreePath, baseCommit = null) {
-  const absWorktree = canonicalizePath(worktreePath);
+  const absWorktree = canonicalizeExistingPath(worktreePath);
   const { stdout: porcelainOut } = await runGit(
     ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
     absWorktree
@@ -272,7 +254,7 @@ export async function createWorkerWorktree({ swarmId, workerName, workspaceRoot,
 
   await runGit(["worktree", "add", "-b", branch, worktreeDir, baseCommit], gitInfo.repoRoot);
 
-  const canonicalWorktree = canonicalizePath(worktreeDir);
+  const canonicalWorktree = canonicalizeExistingPath(worktreeDir);
   const effectiveWorkdir = gitInfo.relSubPath
     ? path.join(canonicalWorktree, ...gitInfo.relSubPath.split("/"))
     : canonicalWorktree;
@@ -290,7 +272,7 @@ export async function createWorkerWorktree({ swarmId, workerName, workspaceRoot,
  * Returns a summary of modified/added/deleted/untracked files and git diff --stat in a worktree.
  */
 export async function getWorktreeSummary(worktreePath, baseCommit = null) {
-  const absWorktree = canonicalizePath(worktreePath);
+  const absWorktree = canonicalizeExistingPath(worktreePath);
   if (!fs.existsSync(absWorktree)) {
     return { modifiedFiles: [], diffStat: "" };
   }
@@ -363,7 +345,7 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
 
   for (const w of Array.isArray(workers) ? workers : []) {
     if (!w || !w.worktreePath) continue;
-    const absWt = canonicalizePath(w.worktreePath);
+    const absWt = canonicalizeExistingPath(w.worktreePath);
     if (!fs.existsSync(absWt)) continue;
     const workerName = String(w.name || path.basename(absWt));
     const changes = await collectWorktreeChanges(absWt, w.baseCommit || null);
@@ -461,7 +443,7 @@ export function getWorkerWorktreeBranch(swarmId, workerName) {
  */
 export async function cleanupSwarmWorktrees({ workspaceRoot, worktrees = [] }) {
   const gitInfo = await detectGitRepo(workspaceRoot);
-  const repoRoot = gitInfo.repoRoot || canonicalizePath(workspaceRoot || process.cwd());
+  const repoRoot = gitInfo.repoRoot || canonicalizeExistingPath(workspaceRoot || process.cwd());
   const removed = [];
   const errors = [];
   const parentDirs = new Set();

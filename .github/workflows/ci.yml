@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Syntax check all scripts/*.mjs
+        run: |
+          for file in scripts/*.mjs; do
+            echo "Checking $file"
+            node --check "$file"
+          done
+
+      - name: Validate JSON manifests
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            for (const file of ["plugin.json", "mcp_config.json"]) {
+              JSON.parse(fs.readFileSync(file, "utf8"));
+              console.log(`Valid JSON: ${file}`);
+            }
+          '
+
+      - name: Run offline self-test suite
+        run: node scripts/self-test.mjs --offline
+
+      - name: Verify Swarm UI bundle has no drift
+        run: node scripts/build-ui.mjs --check

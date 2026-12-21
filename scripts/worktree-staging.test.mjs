@@ -14,7 +14,9 @@ import {
 } from "./worktree-manager.mjs";
 import {
   _swarmPersistInternals,
+  getMagpieSwarmSnapshot,
   mergeMagpieSwarmWorktrees,
+  retryFailedWorkers,
   startMagpieSwarm,
   stopMagpieSwarm
 } from "./swarm-engine.mjs";
@@ -1027,6 +1029,225 @@ test("stopMagpieSwarm prevents downstream staging and cleans up all worktrees an
     assert.equal(createCalls.some((c) => c.workerName === "consumer" && c.upstreamCount === 1), true);
   } finally {
     releaseConsumerStaging();
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+function buildNodeVerifyCommand(script, platform = process.platform, execPath = process.execPath) {
+  if (platform === "win32") {
+    const psQuote = (value) => `'${String(value).replace(/'/g, "''")}'`;
+    return `& ${psQuote(execPath)} -e ${psQuote(script)}`;
+  }
+  const shQuote = (value) => `'${String(value).replace(/'/g, "'\\''")}'`;
+  return `${shQuote(execPath)} -e ${shQuote(script)}`;
+}
+
+async function waitForSwarmStatus(swarmId, env, targetStatuses, timeoutMs = 10000) {
+  const deadline = Date.now() + timeoutMs;
+  const targets = new Set(targetStatuses);
+  while (Date.now() < deadline) {
+    const snap = await getMagpieSwarmSnapshot(swarmId, env);
+    if (snap && targets.has(snap.status)) {
+      return snap;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+  throw new Error(`Timed out waiting for swarm ${swarmId} to reach ${Array.from(targets).join("/")}`);
+}
+
+test("failed upstream verifyCommand blocks downstream and merge, then explicit retry stages fresh upstream snapshot into downstream", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-stage-verify-retry-");
+  const stepCounts = new Map();
+  let allowProducerFix = false;
+  let producerRetrySteps = 0;
+  let consumerActorCalls = 0;
+  let consumerReadContent = null;
+  let consumerSawWriteAfterRetry = false;
+
+  const gateway = await startScriptedGateway(async ({ workerName, messages }) => {
+    const step = (stepCounts.get(workerName) || 0) + 1;
+    stepCounts.set(workerName, step);
+
+    if (workerName === "producer") {
+      if (!allowProducerFix) {
+        // Attempt 1: write broken artifact and conclude via text so post-turn verification fails
+        if (step === 1) {
+          return makeToolCallResponse([
+            { name: "write_file", arguments: { path: "artifact.txt", content: "BROKEN_V1\n" } }
+          ]);
+        }
+        return {
+          id: "chatcmpl-producer-fail",
+          object: "chat.completion",
+          model: "mock/test-model",
+          choices: [
+            {
+              index: 0,
+              message: { role: "assistant", content: "Wrote initial artifact." },
+              finish_reason: "stop"
+            }
+          ],
+          usage: { prompt_tokens: 10, completion_tokens: 5 }
+        };
+      }
+      // Attempt 2 (after explicit retryFailedWorkers): fix artifact.txt and call finish_task
+      producerRetrySteps++;
+      if (producerRetrySteps === 1) {
+        return makeToolCallResponse([
+          { name: "write_file", arguments: { path: "artifact.txt", content: "VERIFIED_V2\n" } }
+        ]);
+      }
+      return makeToolCallResponse([
+        { name: "finish_task", arguments: { summary: "Fixed artifact.txt and passed verification." } }
+      ]);
+    }
+
+    if (workerName === "consumer") {
+      consumerActorCalls++;
+      if (step === 1) {
+        return makeToolCallResponse([
+          { name: "read_file", arguments: { path: "artifact.txt" } }
+        ]);
+      }
+      const lastToolMsg = [...messages].reverse().find((m) => m.role === "tool");
+      if (step === 2) {
+        consumerReadContent = String(lastToolMsg?.content || "");
+        consumerSawWriteAfterRetry = consumerReadContent.includes("VERIFIED_V2");
+        return makeToolCallResponse([
+          {
+            name: "write_file",
+            arguments: {
+              path: "consumer-report.txt",
+              content: consumerSawWriteAfterRetry ? "verified:VERIFIED_V2\n" : "unexpected\n"
+            }
+          }
+        ]);
+      }
+      return makeToolCallResponse([
+        { name: "finish_task", arguments: { summary: "Verified downstream read from fresh upstream snapshot." } }
+      ]);
+    }
+
+    return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Done" } }]);
+  });
+
+  try {
+    const baseEnv = { ...process.env, PLUGIN_DATA: dataDir };
+    const verifyCommand = buildNodeVerifyCommand(
+      'const fs = require("fs"); const v = fs.existsSync("artifact.txt") ? fs.readFileSync("artifact.txt", "utf8").trim() : ""; process.exit(v === "VERIFIED_V2" ? 0 : 1);'
+    );
+
+    const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
+      {
+        title: "Verify Failure Gate + Retry + Fresh Upstream Snapshot",
+        model: "mock/test-model",
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        isolatedWorktree: true,
+        autoMergeWorktrees: true,
+        configOverrides: { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" },
+        workers: [
+          {
+            name: "producer",
+            role: "author",
+            allowWrite: true,
+            allowShell: true,
+            maxSteps: 2,
+            verifyCommand,
+            task: "Create artifact.txt passing verification"
+          },
+          {
+            name: "consumer",
+            role: "author",
+            allowWrite: true,
+            dependsOn: ["producer"],
+            task: "Read artifact.txt and write consumer-report.txt"
+          }
+        ]
+      },
+      baseEnv
+    );
+
+    // 1. Upstream verification failure must fail producer, block downstream, and skip snapshot/merge
+    assert.equal(failedSnap.status, "failed");
+    const failedProducer = failedSnap.workers.find((w) => w.name === "producer");
+    const cascadedConsumer = failedSnap.workers.find((w) => w.name === "consumer");
+
+    assert.equal(failedProducer?.status, "failed");
+    assert.match(String(failedProducer?.error || ""), /Verification failed \(exit code 1\)/);
+    assert.equal(
+      failedProducer?.snapshotCommit,
+      failedProducer?.baseCommit,
+      "Failed verification must not commit a snapshot of unverified upstream edits"
+    );
+
+    assert.equal(cascadedConsumer?.status, "failed");
+    assert.match(
+      String(cascadedConsumer?.error || ""),
+      /Skipped because upstream dependency "producer" failed/
+    );
+    assert.equal(cascadedConsumer?.worktreePath, null, "Blocked downstream must not create a worktree");
+    assert.equal(consumerActorCalls, 0, "Blocked downstream must never be unlocked or invoked");
+    assert.equal(fs.existsSync(path.join(repoDir, "artifact.txt")), false, "Failed edits must not reach main repo");
+
+    // 2. Explicit merge before retry must reject non-done producer (#30) and preserve its worktree
+    const { mergeResult: preRetryMerge } = await mergeMagpieSwarmWorktrees(swarmId, baseEnv);
+    assert.equal(preRetryMerge.ok, false);
+    assert.deepEqual(preRetryMerge.mergedWorkers, []);
+    assert.equal(
+      preRetryMerge.skippedWorkers.some((w) => w.name === "producer" && w.status === "failed"),
+      true
+    );
+    assert.equal(fs.existsSync(path.join(repoDir, "artifact.txt")), false);
+    assert.equal(fs.existsSync(failedProducer.worktreePath), true);
+
+    // 3. Explicit retry recovers producer, creates a new snapshot, unlocks consumer with that snapshot, and merges cleanly
+    allowProducerFix = true;
+    await retryFailedWorkers(
+      swarmId,
+      { workers: ["producer"], text: "Update artifact.txt to VERIFIED_V2 so verification passes." },
+      baseEnv
+    );
+
+    const completedSnap = await waitForSwarmStatus(swarmId, baseEnv, ["completed", "failed"]);
+    assert.equal(completedSnap.status, "completed");
+
+    const doneProducer = completedSnap.workers.find((w) => w.name === "producer");
+    const doneConsumer = completedSnap.workers.find((w) => w.name === "consumer");
+    assert.equal(doneProducer?.status, "done");
+    assert.equal(doneConsumer?.status, "done");
+    assert.ok(doneProducer?.snapshotCommit);
+    assert.notEqual(
+      doneProducer.snapshotCommit,
+      doneProducer.baseCommit,
+      "Retried producer must create a new snapshot commit after passing verification"
+    );
+    assert.equal(
+      doneConsumer?.baseCommit,
+      doneProducer.snapshotCommit,
+      "Downstream consumer must stage from the retried producer's new snapshotCommit"
+    );
+    assert.equal(doneConsumer?.mainBaseCommit, doneProducer.mainBaseCommit);
+    assert.equal(consumerActorCalls > 0, true);
+    assert.equal(consumerSawWriteAfterRetry, true, `Expected consumer to read VERIFIED_V2, got: ${consumerReadContent}`);
+    assert.equal(
+      String(consumerReadContent || "").includes("BROKEN_V1"),
+      false,
+      "Downstream consumer must not see stale unverified BROKEN_V1 content"
+    );
+
+    assert.equal(completedSnap.worktreeMergeSummary?.ok, true);
+    assert.deepEqual(completedSnap.worktreeMergeSummary?.conflicts, []);
+    assert.deepEqual(
+      [...(completedSnap.worktreeMergeSummary?.mergedWorkers || [])].sort(),
+      ["consumer", "producer"]
+    );
+    assert.equal(await fsp.readFile(path.join(repoDir, "artifact.txt"), "utf8"), "VERIFIED_V2\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "consumer-report.txt"), "utf8"), "verified:VERIFIED_V2\n");
+    assert.equal(runGitSync(["branch", "--list", "magpie-swarm/*"], repoDir), "");
+  } finally {
     await gateway.close();
     await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});

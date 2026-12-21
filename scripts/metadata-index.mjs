@@ -19,8 +19,9 @@ export function getMetadataIndexPath(dir) {
 
 /**
  * Returns true if `name` is an individual record JSON file.
- * Atomic temp files end with `.tmp` (never `.json`), so valid record IDs
- * containing `.tmp` (e.g. `foo.tmp.json`) are never falsely excluded.
+ * Auxiliary files end with `.tmp`, `.bak`, `.corrupt`, or `.lock` (never `.json`),
+ * so they are always ignored while valid record IDs containing `.tmp` (e.g.
+ * `foo.tmp.json`) are never falsely excluded.
  */
 export function isRecordJsonFile(name) {
   return typeof name === "string" && name.endsWith(".json");

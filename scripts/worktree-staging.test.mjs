@@ -711,18 +711,19 @@ test("staged linear DAG separates baseCommit from mainBaseCommit and protects co
       const { mergeResult } = await mergeMagpieSwarmWorktrees(res.swarmId, baseEnv);
 
       assert.equal(mergeResult.ok, false);
+      assert.deepEqual(mergeResult.mergedWorkers, []);
       assert.deepEqual(mergeResult.conflicts, [
         { file: "shared.txt", reason: "main-advanced", workers: ["editor"] }
       ]);
-      assert.deepEqual(mergeResult.filesApplied, ["artifact.txt", "downstream.txt"]);
+      assert.deepEqual(mergeResult.filesApplied, []);
 
-      // Concurrent main updates must NOT be overwritten
+      // Concurrent main updates must NOT be overwritten and no partial staged files may be applied
       assert.equal(await fsp.readFile(path.join(repoDir, "shared.txt"), "utf8"), "main-v1-concurrent\n");
       assert.equal(await fsp.readFile(path.join(repoDir, "unrelated.txt"), "utf8"), "unrelated-v1-main\n");
-      // Non-conflicting staged files are applied cleanly
-      assert.equal(await fsp.readFile(path.join(repoDir, "artifact.txt"), "utf8"), "from-producer\n");
-      assert.equal(await fsp.readFile(path.join(repoDir, "downstream.txt"), "utf8"), "from-editor\n");
-      // Conflicted worktrees remain intact on disk
+      assert.equal(fs.existsSync(path.join(repoDir, "artifact.txt")), false);
+      assert.equal(fs.existsSync(path.join(repoDir, "downstream.txt")), false);
+      // All worktrees remain intact on disk for retry
+      assert.equal(fs.existsSync(producerSnap.worktreePath), true);
       assert.equal(fs.existsSync(editorSnap.worktreePath), true);
     } finally {
       await gateway.close();
@@ -856,10 +857,12 @@ test("staged fan-in DAG roots on common upstream mainBaseCommit and protects fil
     assert.deepEqual(mergeRes.conflicts, [
       { file: "shared.txt", reason: "main-advanced", workers: ["integrator"] }
     ]);
-    assert.deepEqual(mergeRes.mergedWorkers, ["right"]);
-    assert.deepEqual(mergeRes.filesApplied, ["left.txt", "right.txt", "summary.txt"]);
+    assert.deepEqual(mergeRes.mergedWorkers, []);
+    assert.deepEqual(mergeRes.filesApplied, []);
     assert.equal(await fsp.readFile(path.join(repoDir, "shared.txt"), "utf8"), "main-v1-before-fanin\n");
-    assert.equal(await fsp.readFile(path.join(repoDir, "summary.txt"), "utf8"), "integrated\n");
+    assert.equal(fs.existsSync(path.join(repoDir, "left.txt")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, "right.txt")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, "summary.txt")), false);
   } finally {
     if (worktrees.length > 0) {
       await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});

@@ -2014,14 +2014,16 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env) {
     skippedWorkers: cloneSkippedWorkers(skippedWorkers)
   };
 
-  // Clean up only the eligible worktrees that merged cleanly (keep conflicted and skipped ones intact!)
+  // Clean up eligible worker worktrees only when the entire merge succeeded (keep all worktrees intact on conflict for retry, and preserve skipped worktrees).
   const mergedSet = new Set(mergeResult.mergedWorkers);
-  const toCleanup = existingWorktrees
-    .filter((w) => mergedSet.has(w.name))
-    .map((w) => ({
-      worktreePath: w.worktreePath,
-      branch: w.branch || getWorkerWorktreeBranch(runtimeOrSnapshot.swarmId, w.name)
-    }));
+  const toCleanup = mergeResult.ok
+    ? existingWorktrees
+        .filter((w) => mergedSet.has(w.name))
+        .map((w) => ({
+          worktreePath: w.worktreePath,
+          branch: w.branch || getWorkerWorktreeBranch(runtimeOrSnapshot.swarmId, w.name)
+        }))
+    : [];
 
   if (toCleanup.length > 0) {
     await cleanupSwarmWorktrees({ workspaceRoot, worktrees: toCleanup });
@@ -2031,7 +2033,7 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env) {
     skippedWorkers.length > 0 ? ` Skipped non-completed worker(s): ${skippedListText}.` : "";
   const boardText = mergeResult.ok
     ? `Merged isolated worktrees cleanly: ${mergeResult.filesApplied.length} file(s) applied from [${mergeResult.mergedWorkers.join(", ")}].${skippedSuffix}`
-    : `Merged worktrees with ${mergeResult.conflicts.length} conflict(s); ${mergeResult.filesApplied.length} non-conflicting file(s) applied.${skippedSuffix}`;
+    : `Worktree merge aborted with ${mergeResult.conflicts.length} conflict(s); no files were applied and all worktrees were preserved for retry.${skippedSuffix}`;
 
   await recordWorktreeMergeOutcome(runtimeOrSnapshot, isLive, mergeResult, boardText, env);
 

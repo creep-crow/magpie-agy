@@ -216,24 +216,146 @@ function shrinkMessageContentToFit(payload, msgIndex, maxBytes, suffix) {
   return serializedPrettyJsonBytes(payload) <= maxBytes;
 }
 
+const DEFAULT_OPTIONAL_SUMMARY_FIELDS = ["lastSummary"];
+const DEFAULT_OPTIONAL_METADATA_FIELDS = [
+  "filesRead",
+  "filesModified",
+  "activatedGlobRules",
+  "protocolsUsed",
+  "injectedSeedFiles"
+];
+
+function shrinkStringFieldToFit(payload, fieldName, maxBytes, suffix = "...") {
+  if (!payload || typeof payload[fieldName] !== "string" || payload[fieldName].length === 0) {
+    return serializedPrettyJsonBytes(payload) <= maxBytes;
+  }
+
+  const original = payload[fieldName];
+  payload[fieldName] = "";
+  if (serializedPrettyJsonBytes(payload) > maxBytes) {
+    return false;
+  }
+
+  const origBytes = Buffer.byteLength(original, "utf8");
+  const suffixStr = String(suffix || "");
+  const suffixBytes = Buffer.byteLength(suffixStr, "utf8");
+  let lo = 0;
+  let hi = origBytes;
+  let best = "";
+
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (mid === 0) {
+      payload[fieldName] = "";
+    } else if (mid <= suffixBytes) {
+      payload[fieldName] = sliceUtf8ByCodePoints(original, mid);
+    } else {
+      payload[fieldName] = truncateUtf8Text(original, mid, suffixStr);
+    }
+    if (serializedPrettyJsonBytes(payload) <= maxBytes) {
+      best = payload[fieldName];
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+
+  payload[fieldName] = best;
+  return serializedPrettyJsonBytes(payload) <= maxBytes;
+}
+
+function shrinkOptionalMetadataFieldToFit(payload, fieldName, maxBytes) {
+  if (!payload || !(fieldName in payload)) {
+    return serializedPrettyJsonBytes(payload) <= maxBytes;
+  }
+  const value = payload[fieldName];
+  if (typeof value === "string") {
+    return shrinkStringFieldToFit(payload, fieldName, maxBytes, "...");
+  }
+  if (Array.isArray(value)) {
+    if (value.length === 0) return serializedPrettyJsonBytes(payload) <= maxBytes;
+    const original = value.slice();
+    payload[fieldName] = [];
+    if (serializedPrettyJsonBytes(payload) > maxBytes) {
+      return false;
+    }
+    let lo = 0;
+    let hi = original.length;
+    let best = [];
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const candidate = mid === 0 ? [] : original.slice(original.length - mid);
+      payload[fieldName] = candidate;
+      if (serializedPrettyJsonBytes(payload) <= maxBytes) {
+        best = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    payload[fieldName] = best;
+    return serializedPrettyJsonBytes(payload) <= maxBytes;
+  }
+  if (value && typeof value === "object") {
+    const entries = Object.entries(value);
+    if (entries.length === 0) return serializedPrettyJsonBytes(payload) <= maxBytes;
+    payload[fieldName] = {};
+    if (serializedPrettyJsonBytes(payload) > maxBytes) {
+      return false;
+    }
+    let lo = 0;
+    let hi = entries.length;
+    let best = {};
+    while (lo <= hi) {
+      const mid = (lo + hi) >> 1;
+      const candidate = mid === 0 ? {} : Object.fromEntries(entries.slice(entries.length - mid));
+      payload[fieldName] = candidate;
+      if (serializedPrettyJsonBytes(payload) <= maxBytes) {
+        best = candidate;
+        lo = mid + 1;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    payload[fieldName] = best;
+    return serializedPrettyJsonBytes(payload) <= maxBytes;
+  }
+  return serializedPrettyJsonBytes(payload) <= maxBytes;
+}
+
 /**
  * Enforces a strict UTF-8 byte budget on a persisted JSON history payload
- * (`sessions/*.json` or `agents/*.json`), trimming oldest atomic message groups
- * first so `assistant` tool-call messages and their `tool` result messages are
- * never orphaned. Mutates `payload.messages` to a new array of cloned messages
- * (never mutating caller's original message objects).
+ * (`sessions/*.json` or `agents/*.json`), prioritizing UTF-8 trimming of
+ * optional summary fields (e.g. `lastSummary`), then trimming oldest atomic
+ * message groups so `assistant` tool-call messages and their `tool` result
+ * messages are never orphaned, then trimming optional metadata fields.
+ * Throws a `RangeError` (`ERR_HISTORY_BUDGET_EXCEEDED`) if required fields
+ * alone cannot fit within `maxBytes`.
+ * Mutates `payload.messages` to a new array of cloned messages (never mutating
+ * caller's original message objects).
  */
 export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
-  const budget = Math.max(512, Math.floor(Number(maxBytes) || 0));
+  const numericBudget = Number(maxBytes);
+  if (!Number.isFinite(numericBudget) || numericBudget <= 0) {
+    throw new RangeError(`Persisted history budget maxBytes must be a positive number (got ${maxBytes}).`);
+  }
+  const budget = Math.floor(numericBudget);
   const maxMessageCount = options.maxMessageCount;
   const suffix = options.truncationSuffix || "\n... [truncated to fit history byte budget]";
+  const summarySuffix = options.summaryTruncationSuffix ?? "...";
+  const optionalSummaryFields = Array.isArray(options.optionalSummaryFields)
+    ? options.optionalSummaryFields
+    : DEFAULT_OPTIONAL_SUMMARY_FIELDS;
+  const optionalMetadataFields = Array.isArray(options.optionalMetadataFields)
+    ? options.optionalMetadataFields
+    : DEFAULT_OPTIONAL_METADATA_FIELDS;
 
   const rawMessages = Array.isArray(payload?.messages) ? payload.messages : [];
   const { systemMessages, groups: rawGroups } = partitionAndGroupMessages(rawMessages, {
     dropOrphanToolGroups: true
   });
 
-  let groups = Number.isFinite(maxMessageCount) && maxMessageCount > 0
+  const groups = Number.isFinite(maxMessageCount) && maxMessageCount > 0
     ? trimGroupsByMessageCount(rawGroups, maxMessageCount)
     : rawGroups;
 
@@ -245,17 +367,76 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
     ...clonedGroups.flat()
   ];
 
+  let droppedGroups = rawGroups.length - clonedGroups.length;
+  let truncated = false;
+  const trimmedFieldsSet = new Set();
+
   payload.messages = rebuildMessages();
   if (serializedPrettyJsonBytes(payload) <= budget) {
     return {
       totalBytes: serializedPrettyJsonBytes(payload),
-      droppedGroups: rawGroups.length - clonedGroups.length,
-      truncated: false
+      droppedGroups,
+      truncated,
+      trimmedFields: []
     };
   }
 
-  // Drop oldest atomic groups while more than 1 group remains
-  let droppedGroups = rawGroups.length - clonedGroups.length;
+  // Step 1: Prioritize trimming optional summary fields (e.g. lastSummary) by UTF-8 bytes.
+  const activeSummaryFields = optionalSummaryFields.filter(
+    (field) => typeof payload[field] === "string" && payload[field].length > 0
+  );
+  if (activeSummaryFields.length > 0) {
+    const savedSummaries = new Map(activeSummaryFields.map((f) => [f, payload[f]]));
+    for (const field of activeSummaryFields) {
+      payload[field] = "";
+    }
+    const fitsWithoutSummaries = serializedPrettyJsonBytes(payload) <= budget;
+    for (const [field, original] of savedSummaries) {
+      payload[field] = original;
+    }
+
+    if (fitsWithoutSummaries) {
+      for (const field of activeSummaryFields) {
+        if (serializedPrettyJsonBytes(payload) <= budget) break;
+        const before = payload[field];
+        shrinkStringFieldToFit(payload, field, budget, summarySuffix);
+        if (payload[field] !== before) {
+          truncated = true;
+          trimmedFieldsSet.add(field);
+        }
+      }
+      if (serializedPrettyJsonBytes(payload) <= budget) {
+        return {
+          totalBytes: serializedPrettyJsonBytes(payload),
+          droppedGroups,
+          truncated,
+          trimmedFields: Array.from(trimmedFieldsSet)
+        };
+      }
+    } else {
+      // Cap oversized optional summaries to a bounded UTF-8 share so they do not crowd out messages.
+      const summaryShareBytes = Math.max(0, Math.floor(budget / 4));
+      const summarySuffixBytes = Buffer.byteLength(String(summarySuffix || ""), "utf8");
+      for (const field of activeSummaryFields) {
+        const before = payload[field];
+        if (Buffer.byteLength(before, "utf8") > summaryShareBytes) {
+          const capped =
+            summaryShareBytes === 0
+              ? ""
+              : summaryShareBytes <= summarySuffixBytes
+                ? sliceUtf8ByCodePoints(before, summaryShareBytes)
+                : truncateUtf8Text(before, summaryShareBytes, summarySuffix);
+          if (capped !== before) {
+            payload[field] = capped;
+            truncated = true;
+            trimmedFieldsSet.add(field);
+          }
+        }
+      }
+    }
+  }
+
+  // Step 2: Drop oldest atomic message groups while more than 1 group remains.
   while (clonedGroups.length > 1 && serializedPrettyJsonBytes(payload) > budget) {
     clonedGroups.shift();
     droppedGroups++;
@@ -266,18 +447,38 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
     return {
       totalBytes: serializedPrettyJsonBytes(payload),
       droppedGroups,
-      truncated: false
+      truncated,
+      trimmedFields: Array.from(trimmedFieldsSet)
     };
   }
 
-  let truncated = false;
+  // Step 3: Further shrink optional summary fields (down to "") before shrinking/dropping remaining messages.
+  for (const field of optionalSummaryFields) {
+    if (serializedPrettyJsonBytes(payload) <= budget) break;
+    if (typeof payload[field] === "string" && payload[field].length > 0) {
+      const before = payload[field];
+      shrinkStringFieldToFit(payload, field, budget, summarySuffix);
+      if (payload[field] !== before) {
+        truncated = true;
+        trimmedFieldsSet.add(field);
+      }
+    }
+  }
 
-  // If 1 atomic group remains and still exceeds budget, shrink its text contents
+  if (serializedPrettyJsonBytes(payload) <= budget) {
+    return {
+      totalBytes: serializedPrettyJsonBytes(payload),
+      droppedGroups,
+      truncated,
+      trimmedFields: Array.from(trimmedFieldsSet)
+    };
+  }
+
+  // Step 4: If 1 atomic group remains and still exceeds budget, shrink its text contents
   // (tool outputs first, then user/assistant content) while keeping pairing intact.
   if (clonedGroups.length === 1) {
     const startIdx = clonedSystem.length;
     const groupLen = clonedGroups[0].length;
-    // Shrink tool outputs first, then non-tool messages
     const order = [];
     for (let i = groupLen - 1; i >= 0; i--) {
       if (payload.messages[startIdx + i]?.role === "tool") order.push(startIdx + i);
@@ -292,7 +493,7 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
     }
   }
 
-  // If still over budget and system messages exist, shrink system message content
+  // Step 5: If still over budget and system messages exist, shrink system message content.
   if (serializedPrettyJsonBytes(payload) > budget && clonedSystem.length > 0) {
     for (let i = clonedSystem.length - 1; i >= 0; i--) {
       if (serializedPrettyJsonBytes(payload) <= budget) break;
@@ -301,16 +502,48 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
     }
   }
 
-  // Last resort: if the single remaining atomic group still cannot fit, drop the whole group
+  // Step 6: Trim optional non-message metadata fields before dropping the remaining messages.
+  if (serializedPrettyJsonBytes(payload) > budget) {
+    for (const field of optionalMetadataFields) {
+      if (serializedPrettyJsonBytes(payload) <= budget) break;
+      if (!(field in payload)) continue;
+      const beforeBytes = serializedUtf8Bytes(payload[field]);
+      shrinkOptionalMetadataFieldToFit(payload, field, budget);
+      if (serializedUtf8Bytes(payload[field]) < beforeBytes) {
+        truncated = true;
+        trimmedFieldsSet.add(field);
+      }
+    }
+  }
+
+  // Step 7: Last resort for messages — drop the single remaining atomic group, then system messages.
   if (serializedPrettyJsonBytes(payload) > budget && clonedGroups.length > 0) {
     clonedGroups.shift();
     droppedGroups++;
     payload.messages = rebuildMessages();
   }
+  if (serializedPrettyJsonBytes(payload) > budget && clonedSystem.length > 0) {
+    clonedSystem.length = 0;
+    payload.messages = rebuildMessages();
+    truncated = true;
+  }
+
+  // Step 8: Explicit fail-closed error when required fields alone cannot fit within budget.
+  const finalBytes = serializedPrettyJsonBytes(payload);
+  if (finalBytes > budget) {
+    const err = new RangeError(
+      `Persisted history required fields (${finalBytes} bytes) exceed budget (${budget} bytes) even after trimming optional fields and messages.`
+    );
+    err.code = "ERR_HISTORY_BUDGET_EXCEEDED";
+    err.totalBytes = finalBytes;
+    err.budget = budget;
+    throw err;
+  }
 
   return {
-    totalBytes: serializedPrettyJsonBytes(payload),
+    totalBytes: finalBytes,
     droppedGroups,
-    truncated
+    truncated,
+    trimmedFields: Array.from(trimmedFieldsSet)
   };
 }

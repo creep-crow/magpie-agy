@@ -15,6 +15,10 @@ import {
   preloadContextSpecs,
   preloadRawContextSpecs
 } from "./context-loader.mjs";
+import {
+  enforcePersistedHistoryBudget,
+  serializedPrettyJsonBytes
+} from "./history-budget.mjs";
 import { loadSessionHistory, saveSessionHistory } from "./magpie-client.mjs";
 import { buildInitialWorkerPrompt } from "./swarm-engine.mjs";
 
@@ -597,6 +601,146 @@ test("saveSessionHistory and runMagpieAgentTask enforce configured total byte li
       const saved = await loadSavedAgent(first.agentId, env);
       assertValidToolCallPairing(saved.messages);
     }
+  } finally {
+    await gateway.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("enforcePersistedHistoryBudget trims multi-byte optional summaries first, trims optional metadata, and fails explicitly when required fields exceed budget", () => {
+  // 1. 1200 Chinese characters in lastSummary (~3600 UTF-8 bytes) + 1 short message under 1024-byte budget
+  const payloadWithCjkSummary = {
+    agentId: "agent_cjk_1",
+    model: "openai/gpt-test",
+    provider: "openai",
+    endpoint: "chat",
+    workspaceRoot: "/tmp/ws",
+    lastSummary: "中".repeat(1200),
+    messages: [{ role: "user", content: "hi" }]
+  };
+  const res1 = enforcePersistedHistoryBudget(payloadWithCjkSummary, 1024);
+  assert.ok(
+    res1.totalBytes <= 1024,
+    `Expected totalBytes <= 1024 after trimming multi-byte lastSummary, got ${res1.totalBytes}`
+  );
+  assert.equal(serializedPrettyJsonBytes(payloadWithCjkSummary), res1.totalBytes);
+  assert.equal(res1.droppedGroups, 0, "Short message must not be dropped when trimming optional summary suffices");
+  assert.equal(res1.truncated, true);
+  assert.ok(res1.trimmedFields.includes("lastSummary"));
+  assert.deepEqual(payloadWithCjkSummary.messages, [{ role: "user", content: "hi" }]);
+  assert.ok(payloadWithCjkSummary.lastSummary.length > 0 && payloadWithCjkSummary.lastSummary.length < 1200);
+  assert.ok(!payloadWithCjkSummary.lastSummary.includes("\uFFFD"), "Truncated UTF-8 summary must not contain replacement chars");
+
+  // 2. Oversized optional metadata fields (filesRead, injectedSeedFiles) are trimmed to satisfy budget
+  const payloadWithLargeMetadata = {
+    agentId: "agent_meta_1",
+    model: "openai/gpt-test",
+    workspaceRoot: "/tmp/ws",
+    filesRead: Array.from({ length: 60 }, (_, i) => `src/module-${i}/implementation-file-${i}.mjs`),
+    injectedSeedFiles: Object.fromEntries(
+      Array.from({ length: 20 }, (_, i) => [`/tmp/ws/seed-${i}.txt`, "a".repeat(64)])
+    ),
+    lastSummary: "ok",
+    messages: [{ role: "user", content: "hi" }]
+  };
+  const res2 = enforcePersistedHistoryBudget(payloadWithLargeMetadata, 1024);
+  assert.ok(res2.totalBytes <= 1024, `Expected totalBytes <= 1024, got ${res2.totalBytes}`);
+  assert.equal(serializedPrettyJsonBytes(payloadWithLargeMetadata), res2.totalBytes);
+  assert.ok(
+    res2.trimmedFields.includes("filesRead") || res2.trimmedFields.includes("injectedSeedFiles"),
+    `Expected optional metadata fields to be trimmed, got ${JSON.stringify(res2.trimmedFields)}`
+  );
+
+  // 3. Required fields alone exceeding budget throw an explicit RangeError instead of silently exceeding maxBytes
+  const impossiblePayload = {
+    agentId: "agent_impossible",
+    model: "openai/gpt-test",
+    workspaceRoot: "/" + "segment/".repeat(200),
+    lastSummary: "中".repeat(200),
+    messages: [{ role: "user", content: "hi" }]
+  };
+  assert.throws(
+    () => enforcePersistedHistoryBudget(impossiblePayload, 1024),
+    (err) => {
+      assert.ok(err instanceof RangeError);
+      assert.equal(err.code, "ERR_HISTORY_BUDGET_EXCEEDED");
+      assert.equal(err.budget, 1024);
+      assert.ok(err.totalBytes > 1024);
+      return true;
+    }
+  );
+});
+
+test("runMagpieAgentTask enforces on-disk byte budget with 1200-char multi-byte finalAnswer and refuses over-budget required payloads", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-cjk-disk-cap-"));
+  const dataDir = path.join(tmpDir, "data");
+  const wsDir = path.join(tmpDir, "ws");
+  await fsp.mkdir(wsDir, { recursive: true });
+  const env = { ...process.env, PLUGIN_DATA: dataDir };
+
+  const cjkAnswer = "摘".repeat(1200); // 1200 CJK chars = 3600 UTF-8 bytes
+  const gateway = await createMockGatewayServer((_body, callNum) => ({
+    id: `cmpl_cjk_${callNum}`,
+    model: "openai/gpt-test",
+    choices: [
+      {
+        index: 0,
+        message: { role: "assistant", content: cjkAnswer },
+        finish_reason: "stop"
+      }
+    ],
+    usage: { prompt_tokens: 10, completion_tokens: 5 }
+  }));
+
+  try {
+    // 1. Actual on-disk size must stay <= 1024 bytes even with a 1200-CJK-char finalAnswer
+    const res = await runMagpieAgentTask(
+      {
+        model: "openai/gpt-test",
+        endpoint: "chat",
+        workspaceRoot: wsDir,
+        task: "请输出简短中文总结",
+        maxHistoryBytes: 1024,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false }
+      },
+      env
+    );
+    const agentPath = path.join(dataDir, "agents", `${res.agentId}.json`);
+    const stat = await fsp.stat(agentPath);
+    assert.ok(
+      stat.size <= 1024,
+      `Expected on-disk agents/${res.agentId}.json <= 1024 bytes, got ${stat.size}`
+    );
+    const saved = await loadSavedAgent(res.agentId, env);
+    assert.ok(saved, "Saved agent JSON must parse cleanly");
+    assert.ok(!String(saved.lastSummary || "").includes("\uFFFD"), "Saved lastSummary must be valid UTF-8");
+    assertValidToolCallPairing(saved.messages);
+
+    // 2. When required fields alone exceed budget, persistence fails explicitly without writing an over-budget file
+    const deepSubDir = path.join(
+      wsDir,
+      ...Array.from({ length: 18 }, (_, i) => `nested-directory-segment-${String(i).padStart(2, "0")}-abcdef0123456789`)
+    );
+    await fsp.mkdir(deepSubDir, { recursive: true });
+    const agentsDir = path.join(dataDir, "agents");
+    const filesBefore = await fsp.readdir(agentsDir);
+    await assert.rejects(
+      () =>
+        runMagpieAgentTask(
+          {
+            model: "openai/gpt-test",
+            endpoint: "chat",
+            workspaceRoot: deepSubDir,
+            task: "hi",
+            maxHistoryBytes: 1024,
+            configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false }
+          },
+          env
+        ),
+      (err) => err instanceof RangeError && err.code === "ERR_HISTORY_BUDGET_EXCEEDED"
+    );
+    const filesAfter = await fsp.readdir(agentsDir);
+    assert.deepEqual(filesAfter, filesBefore, "Over-budget agent payload must not be written to disk");
   } finally {
     await gateway.close();
     await fsp.rm(tmpDir, { recursive: true, force: true });

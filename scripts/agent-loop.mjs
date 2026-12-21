@@ -1837,35 +1837,35 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
     signal: params.signal
   });
 
-  const nowIso = new Date().toISOString();
-  const maxAgentHistoryBytes =
-    Number.isFinite(Number(params.maxHistoryBytes)) && Number(params.maxHistoryBytes) > 0
-      ? Math.max(1024, Math.round(Number(params.maxHistoryBytes)))
-      : actor.cfg.maxAgentHistoryBytes;
-  const persistedPayload = {
-    agentId,
-    model: actor.resolvedModel,
-    provider: actor.provider,
-    endpoint: actor.endpoint,
-    workspaceRoot: actor.workspaceRoot,
-    allowWrite: actor.allowWrite,
-    allowShell: actor.allowShell,
-    inheritWorkspaceRules: actor.inheritWorkspaceRules,
-    createdAt: priorSession?.createdAt || nowIso,
-    updatedAt: nowIso,
-    turnsExecuted: actor.tracker.turnsExecuted,
-    totalStepsExecuted: (Number(priorSession?.totalStepsExecuted) || 0) + res.stepsExecuted,
-    filesRead: res.filesRead,
-    filesModified: res.filesModified,
-    activatedGlobRules: res.activatedGlobRules,
-    injectedSeedFiles: Object.fromEntries(actor.injectedSeedFiles),
-    protocolsUsed: res.protocolsUsed,
-    lastSummary: String(res.finalAnswer || "").slice(0, 1200),
-    messages: sanitizeMessagesForAgentStorage(actor.messages)
-  };
-  enforcePersistedHistoryBudget(persistedPayload, maxAgentHistoryBytes);
-
   if (params.persistSession !== false) {
+    const nowIso = new Date().toISOString();
+    const maxAgentHistoryBytes =
+      Number.isFinite(Number(params.maxHistoryBytes)) && Number(params.maxHistoryBytes) > 0
+        ? Math.max(1024, Math.round(Number(params.maxHistoryBytes)))
+        : actor.cfg.maxAgentHistoryBytes;
+    const persistedPayload = {
+      agentId,
+      model: actor.resolvedModel,
+      provider: actor.provider,
+      endpoint: actor.endpoint,
+      workspaceRoot: actor.workspaceRoot,
+      allowWrite: actor.allowWrite,
+      allowShell: actor.allowShell,
+      inheritWorkspaceRules: actor.inheritWorkspaceRules,
+      createdAt: priorSession?.createdAt || nowIso,
+      updatedAt: nowIso,
+      turnsExecuted: actor.tracker.turnsExecuted,
+      totalStepsExecuted: (Number(priorSession?.totalStepsExecuted) || 0) + res.stepsExecuted,
+      filesRead: res.filesRead,
+      filesModified: res.filesModified,
+      activatedGlobRules: res.activatedGlobRules,
+      injectedSeedFiles: Object.fromEntries(actor.injectedSeedFiles),
+      protocolsUsed: res.protocolsUsed,
+      lastSummary: truncateUtf8Text(res.finalAnswer || "", 1200),
+      messages: sanitizeMessagesForAgentStorage(actor.messages)
+    };
+    enforcePersistedHistoryBudget(persistedPayload, maxAgentHistoryBytes);
+
     const filePath = getAgentFilePath(agentId, env);
     await writeAgentJsonAtomic(filePath, persistedPayload);
     const fileName = path.basename(filePath);

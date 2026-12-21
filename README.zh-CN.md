@@ -14,7 +14,7 @@ flowchart LR
     direction TB
     CHAT["AGY 对话 / 全局侧边栏 / 侧边面板"]
     RULES["rules/AGENTS.md（零回合内联工具 Schema）"]
-    DISP["magpie-worker（flash_lite 后台派发代理）"]
+    DISP["内置 self 子代理（flash_lite 后台派发）"]
     UI["Magpie 蜂群看板（MCP App 交互界面）"]
   end
 
@@ -87,7 +87,7 @@ flowchart LR
 ### 6. 低延迟执行管线
 - **连接池 Keep-Alive 与流式容错**：采用原生 Node.js `http.Agent` 连接池与 `TCP_NODELAY`、带首字延迟（TTFT）遥测的增量 SSE 流式传输，以及在首字节返回前遇到瞬态 `429`/`5xx` 时的同级路由自动故障转移。
 - **多级缓存与文件切片加载**：MCP 启动后在后台静默预热网关连接；`/v1/models` 采用 L1 内存 + 过期异步刷新（SWR）+ L2 磁盘三级缓存；工作区文件支持并发加载与基于 `mtime` 的 LRU 切片缓存；`magpie_council` 采用单次共享上下文预加载以消除重复 I/O。
-- **零回合直达路由与极速后台派发**：`rules/AGENTS.md` 内嵌紧凑别名与内联工具 Schema，使 Antigravity 在第 1 回合即可直接调用 `magpie-bridge_gateway` 而无需额外读取说明文件（`/magpie` 命令配置了 `disable-model-invocation: true`）。需要非阻塞后台执行时，内置的 `magpie-worker` 子代理运行在 `flash_lite` 上，实现亚秒级调度派发。
+- **零回合直达路由与极速后台派发**：`rules/AGENTS.md` 内嵌紧凑别名与内联工具 Schema，使 Antigravity 在第 1 回合即可直接调用 `magpie-bridge_gateway` 而无需额外读取说明文件（`/magpie` 命令配置了 `disable-model-invocation: true`）。需要非阻塞后台执行且保持标准 `1x` Antigravity 额度时，可直接向 `magpie_swarm` 传入 `background: true`，或调用 Antigravity 内置 `self` 子代理（`Model="flash_lite"`），无需自定义插件 `agents/*`。
 
 ---
 
@@ -253,11 +253,12 @@ node ./scripts/mcp-server.mjs --cli swarm --spec ./swarm-spec.json
 
 ## CLI 全命令参考（`--cli`）
 
-`scripts/mcp-server.mjs` 同时支持独立的命令行模式，便于在终端脚本、CI 流水线或非 MCP 环境下直接调用：
+`scripts/mcp-server.mjs` 同时支持独立的命令行模式，便于在终端脚本、CI 流水线或非 MCP 环境下直接调用。所有子命令均支持 `--help`（`-h`）查看参数说明、`--json` 在 stdout 输出结构化 JSON，以及使用 `--` 传递以 `-` 开头的位置参数：
 
 ```bash
-# 1. 检测网关连通性、延迟及 ToS 防护栏状态
+# 1. 检测网关连通性、延迟及 ToS 防护栏状态（网关不可达时退出码为 1；支持 --json）
 node ./scripts/mcp-server.mjs --cli doctor
+node ./scripts/mcp-server.mjs --cli doctor --json
 
 # 2. 列出可用外部模型（支持 --provider、--search、--refresh）
 node ./scripts/mcp-server.mjs --cli models --provider codex --refresh
@@ -361,10 +362,9 @@ node ./scripts/build-ui.mjs --clean
 ├── skills/
 │   └── magpie/
 │       └── SKILL.md           # 手动触发的 /magpie 斜杠命令（disable-model-invocation: true）
-├── agents/
-│   └── magpie-worker.md       # 基于 flash_lite 的后台派发子代理
 └── scripts/
     ├── mcp-server.mjs         # 双模 Stdio MCP 服务、MCP App 资源与 --cli 入口
+    ├── cli.mjs                # 声明式独立 --cli 参数解析、帮助渲染与 --json 输出模块
     ├── swarm-engine.mjs       # 持久化 DAG 调度与 @mention 留言板核心引擎
     ├── worktree-manager.mjs   # 独立 Git Worktree 创建、冲突检测与安全合并
     ├── swarm-runner.mjs       # [已弃用] 兼容封装层（底层由 swarm-engine.mjs 驱动）

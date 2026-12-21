@@ -16,7 +16,7 @@ flowchart LR
     direction TB
     CHAT["AGY Chat / Sidebar / Side Pane"]
     RULES["rules/AGENTS.md (Zero-Turn Inline Schemas)"]
-    DISP["magpie-worker (flash_lite Background Dispatcher)"]
+    DISP["Built-In self Subagent (flash_lite Background Dispatcher)"]
     UI["Magpie 蜂群看板 (MCP App UI)"]
   end
 
@@ -89,7 +89,7 @@ flowchart LR
 ### 6. Low-Latency Execution Pipeline
 - **Pooled Keep-Alive SSE Transport**: Native Node.js `http.Agent` connection pooling with `TCP_NODELAY`, incremental SSE streaming with TTFT telemetry, and automatic pre-first-byte sibling route failover on transient `429`/`5xx` responses.
 - **Multi-Tier Caching & File Slicing**: Silent background gateway pre-warming on MCP startup; L1 memory, Stale-While-Revalidate (SWR), and L2 disk caching for `/v1/models`; concurrent workspace file loading with an `mtime`-keyed LRU slice cache; and single-pass shared context preloading for `magpie_council`.
-- **Zero-Turn Routing & Fast Background Dispatch**: `rules/AGENTS.md` embeds compact aliases and inline tool schemas so Antigravity invokes `magpie-bridge_gateway` directly on Turn 1 without extra file reads (`/magpie` uses `disable-model-invocation: true`). For non-blocking background runs, the bundled `magpie-worker` subagent runs on `flash_lite` for sub-second dispatch.
+- **Zero-Turn Routing & Fast Background Dispatch**: `rules/AGENTS.md` embeds compact aliases and inline tool schemas so Antigravity invokes `magpie-bridge_gateway` directly on Turn 1 without extra file reads (`/magpie` uses `disable-model-invocation: true`). For non-blocking background runs while preserving standard `1x` Antigravity quota, pass `background: true` directly to `magpie_swarm` or invoke Antigravity's built-in `self` subagent with `Model="flash_lite"` (no custom plugin `agents/*`).
 
 ---
 
@@ -263,11 +263,12 @@ node ./scripts/mcp-server.mjs --cli swarm --spec ./swarm-spec.json
 
 ## CLI Reference (`--cli`)
 
-`scripts/mcp-server.mjs` also serves as a standalone CLI for shell workflows, CI scripts, and non-MCP environments:
+`scripts/mcp-server.mjs` also serves as a standalone CLI for shell workflows, CI scripts, and non-MCP environments. Every subcommand supports `--help` (`-h`) for flag usage, `--json` for machine-readable JSON output on stdout, and `--` to pass positional prompts starting with `-`:
 
 ```bash
-# 1. Gateway connectivity, latency, and ToS guardrail check
+# 1. Gateway connectivity, latency, and ToS guardrail check (exits 1 when unreachable; supports --json)
 node ./scripts/mcp-server.mjs --cli doctor
+node ./scripts/mcp-server.mjs --cli doctor --json
 
 # 2. List external models (supports --provider, --search, --refresh)
 node ./scripts/mcp-server.mjs --cli models --provider codex --refresh
@@ -371,10 +372,9 @@ node ./scripts/build-ui.mjs --clean
 ├── skills/
 │   └── magpie/
 │       └── SKILL.md           # Manual /magpie slash command (disable-model-invocation: true)
-├── agents/
-│   └── magpie-worker.md       # flash_lite background dispatcher subagent
 └── scripts/
-    ├── mcp-server.mjs         # Dual-mode stdio MCP server, MCP App resources & --cli
+    ├── mcp-server.mjs         # Dual-mode stdio MCP server, MCP App resources & --cli entrypoint
+    ├── cli.mjs                # Declarative standalone --cli parser, help renderer & --json output
     ├── swarm-engine.mjs       # Persistent DAG scheduler & @mention message board engine
     ├── worktree-manager.mjs   # Isolated Git worktree creation, conflict detection & merge
     ├── swarm-runner.mjs       # [Deprecated] Compatibility wrapper over swarm-engine.mjs

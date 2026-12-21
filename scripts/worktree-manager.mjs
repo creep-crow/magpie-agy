@@ -6,6 +6,190 @@ import { canonicalizeExistingPath, isSameOrInside } from "./workspace-paths.mjs"
 
 const GIT_MAX_BUFFER = 10 * 1024 * 1024;
 const DEFAULT_WORKTREE_CONCURRENCY = 6;
+const GIT_ADD_BATCH_SIZE = 100;
+const SNAPSHOT_GIT_AUTHOR_ARGS = [
+  "-c",
+  "user.name=Magpie Swarm",
+  "-c",
+  "user.email=magpie-swarm@local"
+];
+
+function createWorktreeAbortError(message = "Worktree operation aborted.") {
+  const err = new Error(message);
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  return err;
+}
+
+function throwIfAborted(signal) {
+  if (signal?.aborted) {
+    throw createWorktreeAbortError();
+  }
+}
+
+async function resolveCommonMainBaseCommit(repoRoot, commits, fallback) {
+  const unique = [];
+  const seen = new Set();
+  for (const commit of commits || []) {
+    const trimmed = typeof commit === "string" ? commit.trim() : "";
+    if (trimmed && !seen.has(trimmed)) {
+      seen.add(trimmed);
+      unique.push(trimmed);
+    }
+  }
+  if (unique.length === 0) return fallback;
+  if (unique.length === 1) return unique[0];
+  try {
+    const { stdout } = await runGit(["merge-base", "--octopus", ...unique], repoRoot);
+    const resolved = stdout.trim();
+    if (resolved) return resolved;
+  } catch {
+    // Fall back to pairwise merge-base reduction
+  }
+  let current = unique[0];
+  for (let i = 1; i < unique.length; i++) {
+    try {
+      const { stdout } = await runGit(["merge-base", current, unique[i]], repoRoot);
+      const next = stdout.trim();
+      if (!next) return fallback;
+      current = next;
+    } catch {
+      return fallback;
+    }
+  }
+  return current || fallback;
+}
+
+function buildAncestorMap(entries) {
+  const byName = new Map();
+  for (const entry of entries || []) {
+    if (entry && entry.name) {
+      byName.set(entry.name, Array.isArray(entry.dependsOn) ? entry.dependsOn : []);
+    }
+  }
+
+  const ancestors = new Map();
+  function resolve(name, visiting) {
+    if (ancestors.has(name)) return ancestors.get(name);
+    const set = new Set();
+    if (visiting.has(name)) return set;
+    visiting.add(name);
+    for (const dep of byName.get(name) || []) {
+      if (!dep || dep === name) continue;
+      set.add(dep);
+      if (byName.has(dep)) {
+        for (const trans of resolve(dep, visiting)) {
+          set.add(trans);
+        }
+      }
+    }
+    visiting.delete(name);
+    ancestors.set(name, set);
+    return set;
+  }
+
+  for (const name of byName.keys()) {
+    resolve(name, new Set());
+  }
+  return ancestors;
+}
+
+function findMaximalWorkers(workerNames, ancestorMap) {
+  const unique = [];
+  const seen = new Set();
+  for (const name of workerNames || []) {
+    if (name && !seen.has(name)) {
+      seen.add(name);
+      unique.push(name);
+    }
+  }
+  if (unique.length <= 1) return unique;
+  return unique.filter(
+    (candidate) => !unique.some((other) => other !== candidate && ancestorMap.get(other)?.has(candidate))
+  );
+}
+
+function topologicalSortEntries(entries) {
+  const list = Array.isArray(entries) ? entries : [];
+  if (list.length <= 1) return [...list];
+
+  const byName = new Map();
+  const orderIndex = new Map();
+  for (let i = 0; i < list.length; i++) {
+    byName.set(list[i].name, list[i]);
+    orderIndex.set(list[i].name, i);
+  }
+
+  const inDegree = new Map();
+  const dependents = new Map();
+  for (const entry of list) {
+    inDegree.set(entry.name, 0);
+    dependents.set(entry.name, []);
+  }
+
+  for (const entry of list) {
+    const seenDeps = new Set();
+    for (const dep of Array.isArray(entry.dependsOn) ? entry.dependsOn : []) {
+      if (!byName.has(dep) || dep === entry.name || seenDeps.has(dep)) continue;
+      seenDeps.add(dep);
+      inDegree.set(entry.name, inDegree.get(entry.name) + 1);
+      dependents.get(dep).push(entry.name);
+    }
+  }
+
+  const ready = [];
+  for (const entry of list) {
+    if (inDegree.get(entry.name) === 0) {
+      ready.push(entry.name);
+    }
+  }
+
+  const sorted = [];
+  while (ready.length > 0) {
+    // Keep deterministic original input ordering among ready nodes
+    ready.sort((a, b) => orderIndex.get(a) - orderIndex.get(b));
+    const currentName = ready.shift();
+    sorted.push(byName.get(currentName));
+    for (const childName of dependents.get(currentName) || []) {
+      const nextDeg = inDegree.get(childName) - 1;
+      inDegree.set(childName, nextDeg);
+      if (nextDeg === 0) {
+        ready.push(childName);
+      }
+    }
+  }
+
+  // Defensive fallback if any cyclic/unvisited entries remained
+  if (sorted.length < list.length) {
+    const included = new Set(sorted.map((e) => e.name));
+    for (const entry of list) {
+      if (!included.has(entry.name)) {
+        sorted.push(entry);
+      }
+    }
+  }
+
+  return sorted;
+}
+
+async function stagePathsInBatches(worktreePath, relPaths) {
+  for (let i = 0; i < relPaths.length; i += GIT_ADD_BATCH_SIZE) {
+    const batch = relPaths.slice(i, i + GIT_ADD_BATCH_SIZE);
+    if (batch.length > 0) {
+      await runGit(["add", "-A", "--", ...batch], worktreePath);
+    }
+  }
+}
+
+async function hasStagedChanges(worktreePath) {
+  try {
+    await runGit(["diff", "--cached", "--quiet"], worktreePath);
+    return false;
+  } catch (err) {
+    if (err && err.exitCode === 1) return true;
+    throw err;
+  }
+}
 
 async function mapWithConcurrency(items, concurrency, fn) {
   const list = Array.isArray(items) ? items : [];
@@ -360,10 +544,153 @@ async function collectWorktreeChanges(worktreePath, baseCommit = null, { require
 }
 
 /**
+ * Commits all verified confined additions, edits, and deletions in an isolated worker worktree
+ * onto its `magpie-swarm/*` branch as a snapshot commit so downstream DAG workers can branch
+ * from it without touching the main repository working tree.
+ */
+export async function snapshotWorkerWorktree({
+  worktreePath,
+  baseCommit = null,
+  workerName = "worker",
+  signal = null
+}) {
+  throwIfAborted(signal);
+  if (!worktreePath) {
+    throw new Error("snapshotWorkerWorktree requires worktreePath.");
+  }
+  const absWorktree = canonicalizeExistingPath(worktreePath);
+  await fsp.access(absWorktree);
+  throwIfAborted(signal);
+
+  const { stdout: initialPorcelain } = await runGit(
+    ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
+    absWorktree
+  );
+  throwIfAborted(signal);
+  const initialChanges = parsePorcelainZ(initialPorcelain);
+  const blocked = [];
+
+  if (initialChanges.size > 0) {
+    // Reset index to HEAD first so no unverified symlink/outside path can remain staged
+    await runGit(["reset", "-q", "HEAD"], absWorktree);
+    throwIfAborted(signal);
+
+    const { stdout: resetPorcelain } = await runGit(
+      ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
+      absWorktree
+    );
+    throwIfAborted(signal);
+    const workingChanges = parsePorcelainZ(resetPorcelain);
+    const entries = Array.from(workingChanges.entries());
+
+    const checked = await mapWithConcurrency(
+      entries,
+      DEFAULT_WORKTREE_CONCURRENCY,
+      async ([rel, action]) => {
+        const check = await validateConfinedWorktreePath(absWorktree, rel, {
+          requireRegularFile: action !== "deleted"
+        });
+        if (!check.ok) {
+          if (check.reason === "symlink-blocked" || check.reason === "path-outside-repo") {
+            return { kind: "blocked", rel, reason: check.reason };
+          }
+          if (check.reason === "missing") {
+            return { kind: "stage", rel };
+          }
+          return null;
+        }
+        return { kind: "stage", rel };
+      }
+    );
+    throwIfAborted(signal);
+
+    const pathsToStage = [];
+    for (const item of checked) {
+      if (!item) continue;
+      if (item.kind === "blocked") {
+        blocked.push({ file: item.rel, reason: item.reason });
+      } else {
+        pathsToStage.push(item.rel);
+      }
+    }
+
+    if (pathsToStage.length > 0) {
+      pathsToStage.sort((a, b) => a.localeCompare(b));
+      await stagePathsInBatches(absWorktree, pathsToStage);
+      throwIfAborted(signal);
+      if (await hasStagedChanges(absWorktree)) {
+        throwIfAborted(signal);
+        const safeLabel = sanitizeSegment(workerName, "worker");
+        await runGit(
+          [
+            ...SNAPSHOT_GIT_AUTHOR_ARGS,
+            "commit",
+            "-m",
+            `magpie-swarm snapshot: ${safeLabel}`,
+            "--no-verify",
+            "--no-gpg-sign"
+          ],
+          absWorktree
+        );
+      }
+    }
+  }
+
+  throwIfAborted(signal);
+  const { stdout: headOut } = await runGit(["rev-parse", "HEAD"], absWorktree);
+  const snapshotCommit = headOut.trim();
+  const { changes, blocked: netBlocked } = await collectWorktreeChanges(absWorktree, baseCommit);
+  const modifiedFiles = Array.from(changes.keys()).sort((a, b) => a.localeCompare(b));
+
+  const seenBlocked = new Set(blocked.map((b) => `${b.file}:${b.reason}`));
+  for (const item of netBlocked) {
+    const key = `${item.file}:${item.reason}`;
+    if (!seenBlocked.has(key)) {
+      seenBlocked.add(key);
+      blocked.push(item);
+    }
+  }
+
+  return {
+    snapshotCommit,
+    baseCommit: baseCommit || snapshotCommit,
+    modifiedFiles,
+    blocked
+  };
+}
+
+function createStagingConflictError(workerName, conflicts) {
+  const summary = conflicts
+    .map((c) => `${c.file} (${c.reason}${c.workers?.length ? `: ${c.workers.join(", ")}` : ""})`)
+    .join("; ");
+  const err = new Error(
+    `Cannot stage upstream worktrees for worker "${workerName}": conflicting upstream edits on ${summary}`
+  );
+  err.code = "WORKTREE_STAGING_CONFLICT";
+  err.conflicts = conflicts;
+  return err;
+}
+
+/**
  * Creates an isolated git worktree under `${dataDir}/worktrees/${swarmId}/${workerName}`
  * on branch `magpie-swarm/${swarmId}/${workerName}`.
+ *
+ * When `upstreamWorktrees` is provided, roots the new worktree on the upstream snapshot commit
+ * (single frontier ancestor) or builds a combined base commit across multiple upstream snapshots,
+ * failing with a structured `WORKTREE_STAGING_CONFLICT` error if independent upstream workers
+ * edited the same file.
  */
-export async function createWorkerWorktree({ swarmId, workerName, workspaceRoot, dataDir }) {
+export async function createWorkerWorktree({
+  swarmId,
+  workerName,
+  workspaceRoot,
+  dataDir,
+  baseCommit: requestedBaseCommit = null,
+  mainBaseCommit: requestedMainBaseCommit = null,
+  upstreamWorktrees = [],
+  signal = null
+}) {
+  throwIfAborted(signal);
   if (!swarmId) throw new Error("createWorkerWorktree requires swarmId.");
   if (!workerName) throw new Error("createWorkerWorktree requires workerName.");
   if (!dataDir) throw new Error("createWorkerWorktree requires dataDir.");
@@ -374,16 +701,137 @@ export async function createWorkerWorktree({ swarmId, workerName, workspaceRoot,
       `Cannot create isolated worktree: "${workspaceRoot}" is not inside a Git repository.`
     );
   }
+  throwIfAborted(signal);
 
-  let baseCommit;
+  let repoHead;
   try {
     const { stdout } = await runGit(["rev-parse", "HEAD"], gitInfo.repoRoot);
-    baseCommit = stdout.trim();
+    repoHead = stdout.trim();
   } catch {
     throw new Error(
       `Cannot create isolated worktree: Git repository "${gitInfo.repoRoot}" has no commits yet (unborn HEAD).`
     );
   }
+
+  const validUpstreams = (Array.isArray(upstreamWorktrees) ? upstreamWorktrees : []).filter(
+    (u) => u && u.name && u.worktreePath
+  );
+
+  // Plan upstream staging BEFORE creating/modifying any worktree so conflicts fail cleanly
+  let startCommit = requestedBaseCommit || repoHead;
+  let effectiveMainBaseCommit = requestedMainBaseCommit || requestedBaseCommit || repoHead;
+  let fanInPlan = null;
+
+  if (validUpstreams.length > 0) {
+    const orderedUpstreams = topologicalSortEntries(validUpstreams);
+    const ancestorMap = buildAncestorMap(orderedUpstreams);
+    const frontier = findMaximalWorkers(
+      orderedUpstreams.map((u) => u.name),
+      ancestorMap
+    );
+
+    const resolveUpstreamMainBase = async (u, fallbackCommit) => {
+      if (u?.mainBaseCommit) return u.mainBaseCommit;
+      const candidate = u?.baseCommit || u?.snapshotCommit || fallbackCommit;
+      if (candidate && candidate !== repoHead) {
+        try {
+          const { stdout } = await runGit(["merge-base", repoHead, candidate], gitInfo.repoRoot);
+          const merged = stdout.trim();
+          if (merged) return merged;
+        } catch {
+          // ignore
+        }
+      }
+      return candidate || fallbackCommit;
+    };
+
+    if (frontier.length === 1) {
+      const parent = orderedUpstreams.find((u) => u.name === frontier[0]);
+      if (parent?.snapshotCommit) {
+        startCommit = parent.snapshotCommit;
+      } else if (parent?.worktreePath) {
+        const { stdout: parentHead } = await runGit(["rev-parse", "HEAD"], parent.worktreePath);
+        startCommit = parentHead.trim() || parent.baseCommit || repoHead;
+      }
+      if (!requestedMainBaseCommit) {
+        const upstreamMainBases = await mapWithConcurrency(
+          orderedUpstreams,
+          DEFAULT_WORKTREE_CONCURRENCY,
+          (u) => resolveUpstreamMainBase(u, repoHead)
+        );
+        effectiveMainBaseCommit = await resolveCommonMainBaseCommit(
+          gitInfo.repoRoot,
+          upstreamMainBases,
+          repoHead
+        );
+      }
+    } else if (frontier.length > 1) {
+      const collected = await mapWithConcurrency(
+        orderedUpstreams,
+        DEFAULT_WORKTREE_CONCURRENCY,
+        async (u) => {
+          const absWt = canonicalizeExistingPath(u.worktreePath);
+          const { changes, blocked } = await collectWorktreeChanges(absWt, u.baseCommit || repoHead);
+          const mainBase = await resolveUpstreamMainBase(u, repoHead);
+          return {
+            name: u.name,
+            worktreePath: absWt,
+            mainBaseCommit: mainBase,
+            changes,
+            blocked
+          };
+        }
+      );
+      throwIfAborted(signal);
+
+      const byName = new Map(collected.map((c) => [c.name, c]));
+      const fileToUpstreams = new Map();
+      for (const entry of collected) {
+        for (const rel of entry.changes.keys()) {
+          if (!fileToUpstreams.has(rel)) fileToUpstreams.set(rel, []);
+          fileToUpstreams.get(rel).push(entry.name);
+        }
+      }
+
+      const conflicts = [];
+      const winningFiles = [];
+      for (const [rel, touchingNames] of fileToUpstreams.entries()) {
+        const maximal = findMaximalWorkers(touchingNames, ancestorMap);
+        if (maximal.length > 1) {
+          conflicts.push({
+            file: rel,
+            reason: "worker-overlap",
+            workers: maximal
+          });
+        } else if (maximal.length === 1) {
+          const winnerName = maximal[0];
+          const winnerEntry = byName.get(winnerName);
+          winningFiles.push({
+            file: rel,
+            action: winnerEntry.changes.get(rel),
+            winnerName,
+            winnerWorktreePath: winnerEntry.worktreePath
+          });
+        }
+      }
+
+      if (conflicts.length > 0) {
+        conflicts.sort((a, b) => a.file.localeCompare(b.file));
+        throw createStagingConflictError(workerName, conflicts);
+      }
+
+      const commonMainBase = await resolveCommonMainBaseCommit(
+        gitInfo.repoRoot,
+        collected.map((c) => c.mainBaseCommit),
+        repoHead
+      );
+      effectiveMainBaseCommit = requestedMainBaseCommit || commonMainBase;
+      startCommit = commonMainBase;
+      fanInPlan = winningFiles;
+    }
+  }
+
+  throwIfAborted(signal);
 
   const safeSwarmId = sanitizeSegment(swarmId, "swarm");
   const safeWorkerName = sanitizeSegment(workerName, "worker");
@@ -391,6 +839,7 @@ export async function createWorkerWorktree({ swarmId, workerName, workspaceRoot,
   const branch = `magpie-swarm/${safeSwarmId}/${safeWorkerName}`;
 
   await fsp.mkdir(path.dirname(worktreeDir), { recursive: true });
+  throwIfAborted(signal);
 
   // Clean up any stale leftover worktree/branch from an aborted prior run
   if (fs.existsSync(worktreeDir)) {
@@ -399,10 +848,105 @@ export async function createWorkerWorktree({ swarmId, workerName, workspaceRoot,
   }
   await runGit(["worktree", "prune"], gitInfo.repoRoot).catch(() => {});
   await runGit(["branch", "-D", branch], gitInfo.repoRoot).catch(() => {});
+  throwIfAborted(signal);
 
-  await runGit(["worktree", "add", "-b", branch, worktreeDir, baseCommit], gitInfo.repoRoot);
+  await runGit(["worktree", "add", "-b", branch, worktreeDir, startCommit], gitInfo.repoRoot);
 
   const canonicalWorktree = canonicalizeExistingPath(worktreeDir);
+  let effectiveBaseCommit = startCommit;
+
+  if (fanInPlan && fanInPlan.length > 0) {
+    try {
+      throwIfAborted(signal);
+      const appliedPaths = new Set();
+      const stagingConflicts = [];
+
+      for (const item of fanInPlan) {
+        throwIfAborted(signal);
+        const destCheck = await validateConfinedWorktreePath(canonicalWorktree, item.file, {
+          requireRegularFile: false
+        });
+        if (!destCheck.ok) {
+          stagingConflicts.push({
+            file: item.file,
+            reason: destCheck.reason,
+            workers: [item.winnerName]
+          });
+          continue;
+        }
+
+        if (item.action === "deleted") {
+          await fsp.rm(destCheck.absPath, { force: true });
+          appliedPaths.add(item.file);
+        } else {
+          const srcCheck = await validateConfinedWorktreePath(item.winnerWorktreePath, item.file, {
+            requireRegularFile: true
+          });
+          if (!srcCheck.ok) {
+            stagingConflicts.push({
+              file: item.file,
+              reason: srcCheck.reason,
+              workers: [item.winnerName]
+            });
+            continue;
+          }
+          await fsp.mkdir(path.dirname(destCheck.absPath), { recursive: true });
+          await fsp.copyFile(srcCheck.absPath, destCheck.absPath);
+          appliedPaths.add(item.file);
+        }
+      }
+
+      if (stagingConflicts.length > 0) {
+        throw createStagingConflictError(workerName, stagingConflicts);
+      }
+
+      throwIfAborted(signal);
+
+      // Stage only paths that actually differ from startCommit and were in appliedPaths
+      const { stdout: stagedStatusOut } = await runGit(
+        ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
+        canonicalWorktree
+      );
+      const statusPaths = Array.from(parsePorcelainZ(stagedStatusOut).keys())
+        .filter((rel) => appliedPaths.has(rel))
+        .sort((a, b) => a.localeCompare(b));
+
+      if (statusPaths.length > 0) {
+        await stagePathsInBatches(canonicalWorktree, statusPaths);
+        throwIfAborted(signal);
+        if (await hasStagedChanges(canonicalWorktree)) {
+          throwIfAborted(signal);
+          await runGit(
+            [
+              ...SNAPSHOT_GIT_AUTHOR_ARGS,
+              "commit",
+              "-m",
+              `magpie-swarm staged base: ${safeWorkerName}`,
+              "--no-verify",
+              "--no-gpg-sign"
+            ],
+            canonicalWorktree
+          );
+          const { stdout: combinedHead } = await runGit(["rev-parse", "HEAD"], canonicalWorktree);
+          effectiveBaseCommit = combinedHead.trim() || startCommit;
+        }
+      }
+    } catch (err) {
+      // Roll back the partially staged worktree and branch cleanly on failure or abort
+      await runGit(["worktree", "remove", "--force", canonicalWorktree], gitInfo.repoRoot).catch(() => {});
+      await fsp.rm(canonicalWorktree, { recursive: true, force: true }).catch(() => {});
+      await runGit(["worktree", "prune"], gitInfo.repoRoot).catch(() => {});
+      await runGit(["branch", "-D", branch], gitInfo.repoRoot).catch(() => {});
+      throw err;
+    }
+  } else if (signal?.aborted) {
+    await runGit(["worktree", "remove", "--force", canonicalWorktree], gitInfo.repoRoot).catch(() => {});
+    await fsp.rm(canonicalWorktree, { recursive: true, force: true }).catch(() => {});
+    await runGit(["worktree", "prune"], gitInfo.repoRoot).catch(() => {});
+    await runGit(["branch", "-D", branch], gitInfo.repoRoot).catch(() => {});
+    throw createWorktreeAbortError();
+  }
+
   const effectiveWorkdir = gitInfo.relSubPath
     ? path.join(canonicalWorktree, ...gitInfo.relSubPath.split("/"))
     : canonicalWorktree;
@@ -410,7 +954,8 @@ export async function createWorkerWorktree({ swarmId, workerName, workspaceRoot,
   return {
     worktreePath: canonicalWorktree,
     branch,
-    baseCommit,
+    baseCommit: effectiveBaseCommit,
+    mainBaseCommit: effectiveMainBaseCommit,
     repoRoot: gitInfo.repoRoot,
     effectiveWorkdir
   };
@@ -540,16 +1085,76 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
       requireBaseCommit: true
     });
 
-    let mainAdvancedFiles = new Set();
-    if (resolvedBaseCommit && mainHead && mainHead !== resolvedBaseCommit) {
+    const dependsOn = Array.isArray(w.dependsOn) ? [...w.dependsOn] : [];
+
+    // Resolve the original main baseline commit separately from the staged worktree start commit
+    // so main-advanced drift checks compare main's original baseline against current mainHead
+    // without falsely flagging upstream staged changes as main drift.
+    let resolvedMainBaseCommit = null;
+    if (w.mainBaseCommit) {
       try {
-        mainAdvancedFiles = await getMainAdvancedFiles(resolvedBaseCommit);
+        const { stdout: verifiedMainBaseOut } = await runGit(
+          ["rev-parse", "--verify", `${w.mainBaseCommit}^{commit}`],
+          repoRoot
+        );
+        resolvedMainBaseCommit = verifiedMainBaseOut.trim() || null;
+      } catch {
+        resolvedMainBaseCommit = null;
+      }
+      if (!resolvedMainBaseCommit) {
+        return {
+          name: workerName,
+          worktreePath: absWt,
+          branch: w.branch || null,
+          baseCommit: resolvedBaseCommit,
+          mainBaseCommit: null,
+          dependsOn,
+          changes: new Map(),
+          blocked: [{ file: "*", reason: "unresolved-base-commit" }],
+          mainAdvancedFiles: new Set()
+        };
+      }
+    } else if (resolvedBaseCommit) {
+      if (dependsOn.length > 0 && mainHead && resolvedBaseCommit !== mainHead) {
+        try {
+          const { stdout: mergeBaseOut } = await runGit(
+            ["merge-base", mainHead, resolvedBaseCommit],
+            repoRoot
+          );
+          resolvedMainBaseCommit = mergeBaseOut.trim() || null;
+        } catch {
+          resolvedMainBaseCommit = null;
+        }
+        if (!resolvedMainBaseCommit) {
+          return {
+            name: workerName,
+            worktreePath: absWt,
+            branch: w.branch || null,
+            baseCommit: resolvedBaseCommit,
+            mainBaseCommit: null,
+            dependsOn,
+            changes: new Map(),
+            blocked: [{ file: "*", reason: "unresolved-base-commit" }],
+            mainAdvancedFiles: new Set()
+          };
+        }
+      } else {
+        resolvedMainBaseCommit = resolvedBaseCommit;
+      }
+    }
+
+    let mainAdvancedFiles = new Set();
+    if (resolvedMainBaseCommit && mainHead && mainHead !== resolvedMainBaseCommit) {
+      try {
+        mainAdvancedFiles = await getMainAdvancedFiles(resolvedMainBaseCommit);
       } catch {
         return {
           name: workerName,
           worktreePath: absWt,
           branch: w.branch || null,
           baseCommit: null,
+          mainBaseCommit: null,
+          dependsOn,
           changes: new Map(),
           blocked: [{ file: "*", reason: "unresolved-base-commit" }],
           mainAdvancedFiles: new Set()
@@ -561,20 +1166,20 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
       worktreePath: absWt,
       branch: w.branch || null,
       baseCommit: resolvedBaseCommit,
+      mainBaseCommit: resolvedMainBaseCommit,
+      dependsOn,
       changes,
       blocked,
       mainAdvancedFiles
     };
   });
 
-  const workerEntries = [];
-  const workerEntryByName = new Map();
+  const workerEntries = topologicalSortEntries(collected.filter(Boolean));
+  const workerEntryByName = new Map(workerEntries.map((entry) => [entry.name, entry]));
+  const ancestorMap = buildAncestorMap(workerEntries);
   const fileToWorkers = new Map();
 
-  for (const entry of collected) {
-    if (!entry) continue;
-    workerEntries.push(entry);
-    workerEntryByName.set(entry.name, entry);
+  for (const entry of workerEntries) {
     for (const rel of entry.changes.keys()) {
       if (!fileToWorkers.has(rel)) fileToWorkers.set(rel, []);
       fileToWorkers.get(rel).push(entry.name);
@@ -582,27 +1187,34 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
   }
 
   // 3. Detect ALL conflicts upfront before modifying workspaceRoot
+  // DAG ancestor-descendant edits resolve in topological order so downstream edits supersede
+  // upstream ancestor versions without triggering false `worker-overlap` conflicts.
   const conflicts = [];
   const conflictedFiles = new Set();
+  const fileWinner = new Map();
 
   for (const [rel, touchingWorkers] of fileToWorkers.entries()) {
-    if (touchingWorkers.length > 1) {
+    const maximalWorkers = findMaximalWorkers(touchingWorkers, ancestorMap);
+    if (maximalWorkers.length > 1) {
       conflictedFiles.add(rel);
       conflicts.push({
         file: rel,
         reason: "worker-overlap",
-        workers: touchingWorkers
+        workers: maximalWorkers
       });
     } else if (mainDirtyFiles.has(rel)) {
       conflictedFiles.add(rel);
       conflicts.push({
         file: rel,
         reason: "dirty-main",
-        workers: touchingWorkers
+        workers: maximalWorkers
       });
-    } else {
-      const entry = workerEntryByName.get(touchingWorkers[0]);
-      if (entry && entry.mainAdvancedFiles && entry.mainAdvancedFiles.has(rel)) {
+    } else if (maximalWorkers.length === 1) {
+      const winnerName = maximalWorkers[0];
+      const hasMainAdvanced = touchingWorkers.some((name) =>
+        workerEntryByName.get(name)?.mainAdvancedFiles?.has(rel)
+      );
+      if (hasMainAdvanced) {
         const destCheck = await validateConfinedWorktreePath(repoRoot, rel, {
           requireRegularFile: false
         });
@@ -611,9 +1223,13 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
           conflicts.push({
             file: rel,
             reason: "main-advanced",
-            workers: touchingWorkers
+            workers: maximalWorkers
           });
+        } else {
+          fileWinner.set(rel, winnerName);
         }
+      } else {
+        fileWinner.set(rel, winnerName);
       }
     }
   }
@@ -637,6 +1253,11 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
     for (const [rel, action] of entry.changes.entries()) {
       if (conflictedFiles.has(rel)) {
         workerHadConflict = true;
+        continue;
+      }
+
+      // Skip ancestor version when superseded by a downstream DAG descendant
+      if (fileWinner.has(rel) && fileWinner.get(rel) !== entry.name) {
         continue;
       }
 

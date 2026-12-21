@@ -1011,6 +1011,93 @@ test("mergeSwarmWorktrees rolls back all prior file writes, deletes, and created
   }
 });
 
+test("mergeSwarmWorktrees records unrecoverable rollback paths and preserves their backups when restore fails", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-rollback-fail-");
+  const worktrees = [];
+  const originalCopyFile = fsp.copyFile;
+  let preservedBackupDir = null;
+  try {
+    await fsp.writeFile(path.join(repoDir, "a.txt"), "original-a\n", "utf8");
+    await fsp.writeFile(path.join(repoDir, "b.txt"), "original-b\n", "utf8");
+    await fsp.mkdir(path.join(repoDir, "z-dir"), { recursive: true });
+    await fsp.writeFile(path.join(repoDir, "z-dir", "placeholder.txt"), "keep-me\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial"], repoDir);
+
+    const wt = await createWorkerWorktree({
+      swarmId: "swarm-rollback-fail",
+      workerName: "w1",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    worktrees.push(wt);
+
+    await fsp.writeFile(path.join(wt.worktreePath, "a.txt"), "worker-modified-a\n", "utf8");
+    await fsp.writeFile(path.join(wt.worktreePath, "b.txt"), "worker-modified-b\n", "utf8");
+    await fsp.rm(path.join(wt.worktreePath, "z-dir"), { recursive: true, force: true });
+    await fsp.writeFile(path.join(wt.worktreePath, "z-dir"), "worker-file-replacing-dir\n", "utf8");
+
+    const targetAPath = path.join(repoDir, "a.txt");
+    fsp.copyFile = async (src, dest, ...rest) => {
+      if (
+        typeof src === "string" &&
+        src.includes("magpie-merge-backup-") &&
+        path.resolve(String(dest)) === path.resolve(targetAPath)
+      ) {
+        const err = new Error("EACCES: simulated rollback restore failure for a.txt");
+        err.code = "EACCES";
+        throw err;
+      }
+      return originalCopyFile.call(fsp, src, dest, ...rest);
+    };
+
+    let caughtErr = null;
+    try {
+      await mergeSwarmWorktrees({
+        workspaceRoot: repoDir,
+        workers: [{ name: "w1", worktreePath: wt.worktreePath, branch: wt.branch, baseCommit: wt.baseCommit }]
+      });
+    } catch (err) {
+      caughtErr = err;
+    }
+
+    assert.ok(caughtErr, "Expected mergeSwarmWorktrees to throw on mid-apply I/O failure");
+    assert.ok(Array.isArray(caughtErr.rollbackFailures), "Expected rollbackFailures array on thrown error");
+    assert.equal(caughtErr.rollbackFailures.length, 1);
+    const failure = caughtErr.rollbackFailures[0];
+    assert.equal(failure.file, "a.txt");
+    assert.equal(path.resolve(failure.destPath), path.resolve(targetAPath));
+    assert.ok(failure.backupPath, "Expected backupPath to be recorded for failed restore");
+    assert.match(failure.error, /simulated rollback restore failure/);
+
+    // Preserved backup directory and the unrecovered backup file must remain on disk with original contents
+    preservedBackupDir = caughtErr.backupDir;
+    assert.ok(preservedBackupDir && fs.existsSync(preservedBackupDir), "Expected backupDir to be preserved");
+    assert.equal(fs.existsSync(failure.backupPath), true);
+    assert.equal(await fsp.readFile(failure.backupPath, "utf8"), "original-a\n");
+
+    // Error message must expose the unrecovered path and preserved backup location for manual recovery
+    assert.match(caughtErr.message, /a\.txt/);
+    assert.ok(caughtErr.message.includes(failure.backupPath));
+    assert.ok(caughtErr.message.includes(preservedBackupDir));
+
+    // Other entries (b.txt) must still have been rolled back and their backup cleaned up
+    assert.equal(await fsp.readFile(path.join(repoDir, "b.txt"), "utf8"), "original-b\n");
+    const remainingBackups = await fsp.readdir(preservedBackupDir);
+    assert.deepEqual(remainingBackups, [path.basename(failure.backupPath)]);
+  } finally {
+    fsp.copyFile = originalCopyFile;
+    if (preservedBackupDir) {
+      await fsp.rm(preservedBackupDir, { recursive: true, force: true }).catch(() => {});
+    }
+    if (worktrees.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
 test("mergeMagpieSwarmWorktrees preserves all worktrees on conflict and succeeds cleanly on retry without spurious dirty-main errors", async () => {
   const gateway = await startMockGateway();
   const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-retry-");

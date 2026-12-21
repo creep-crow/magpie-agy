@@ -712,6 +712,7 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
   const rollbackEntries = [];
   let backupDir = null;
   let backupCounter = 0;
+  let preserveBackupDir = false;
 
   try {
     for (const op of plannedOperations) {
@@ -724,9 +725,9 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
           }
           const backupPath = path.join(backupDir, `bak-${backupCounter++}`);
           await fsp.copyFile(op.destPath, backupPath);
-          prior = { existed: true, destPath: op.destPath, backupPath, mode: st.mode };
+          prior = { existed: true, rel: op.rel, destPath: op.destPath, backupPath, mode: st.mode };
         } else {
-          prior = { existed: true, skipRestore: true, destPath: op.destPath };
+          prior = { existed: true, skipRestore: true, rel: op.rel, destPath: op.destPath };
         }
       } catch (err) {
         if (err && err.code === "ENOENT") {
@@ -745,7 +746,7 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
               }
             }
           }
-          prior = { existed: false, destPath: op.destPath, createdDirs };
+          prior = { existed: false, rel: op.rel, destPath: op.destPath, createdDirs };
         } else {
           throw err;
         }
@@ -764,6 +765,7 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
       filesApplied.push(op.rel);
     }
   } catch (applyErr) {
+    const rollbackFailures = [];
     for (let i = rollbackEntries.length - 1; i >= 0; i--) {
       const entry = rollbackEntries[i];
       try {
@@ -771,19 +773,51 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
           await fsp.mkdir(path.dirname(entry.destPath), { recursive: true });
           await fsp.copyFile(entry.backupPath, entry.destPath);
           await fsp.chmod(entry.destPath, entry.mode).catch(() => {});
+          await fsp.rm(entry.backupPath, { force: true }).catch(() => {});
         } else {
           await fsp.rm(entry.destPath, { force: true });
           for (const dir of entry.createdDirs) {
             await fsp.rmdir(dir).catch(() => {});
           }
         }
-      } catch {
-        // Best-effort restore remaining entries even if one rollback step fails
+      } catch (rollbackErr) {
+        if (entry.existed && entry.backupPath) {
+          preserveBackupDir = true;
+        }
+        rollbackFailures.push({
+          file: entry.rel,
+          destPath: entry.destPath,
+          backupPath: entry.existed ? entry.backupPath : null,
+          error: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr)
+        });
       }
+    }
+    if (rollbackFailures.length > 0) {
+      const failedSummary = rollbackFailures
+        .map((f) =>
+          f.backupPath
+            ? `${f.file} (dest: ${f.destPath}, backup: ${f.backupPath}, error: ${f.error})`
+            : `${f.file} (dest: ${f.destPath}, error: ${f.error})`
+        )
+        .join("; ");
+      const backupNote =
+        preserveBackupDir && backupDir
+          ? ` Preserved backups for manual recovery in: ${backupDir}.`
+          : "";
+      const rollbackError = new Error(
+        `${applyErr instanceof Error ? applyErr.message : String(applyErr)}; rollback failed for ${rollbackFailures.length} path(s): ${failedSummary}.${backupNote}`,
+        { cause: applyErr }
+      );
+      if (applyErr && typeof applyErr === "object" && "code" in applyErr) {
+        rollbackError.code = applyErr.code;
+      }
+      rollbackError.rollbackFailures = rollbackFailures;
+      rollbackError.backupDir = preserveBackupDir ? backupDir : null;
+      throw rollbackError;
     }
     throw applyErr;
   } finally {
-    if (backupDir) {
+    if (backupDir && !preserveBackupDir) {
       await fsp.rm(backupDir, { recursive: true, force: true }).catch(() => {});
     }
   }

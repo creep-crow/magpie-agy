@@ -4,7 +4,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
-import { createMetadataIndex, INDEX_FILENAME } from "./metadata-index.mjs";
+import { createMetadataIndex } from "./metadata-index.mjs";
 import { loadContextFiles, parseFileSpec } from "./context-loader.mjs";
 import {
   fetchMagpieModels,
@@ -1014,7 +1014,7 @@ export async function clearSavedAgent(agentId, env = process.env) {
       const entries = await fsp.readdir(dir);
       await Promise.all(
         entries
-          .filter((name) => (name.endsWith(".json") && name !== INDEX_FILENAME) || name.endsWith(".tmp"))
+          .filter((name) => name.endsWith(".json") || name.endsWith(".tmp"))
           .map((name) => fsp.rm(path.join(dir, name), { force: true }))
       );
     } catch {

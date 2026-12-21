@@ -1,22 +1,29 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
 
-export const INDEX_FILENAME = "index.json";
 const INDEX_VERSION = 1;
 const DEFAULT_REBUILD_CONCURRENCY = 32;
 
 let tmpWriteCounter = 0;
 
 /**
- * Returns true if `name` is an individual record JSON file (excludes index.json and .tmp files).
+ * Resolves the metadata index file path outside the record directory so no
+ * valid record filename (e.g. `index.json`) can ever collide with the index.
+ */
+export function getMetadataIndexPath(dir) {
+  const resolvedDir = path.resolve(dir);
+  const parentDir = path.dirname(resolvedDir);
+  const baseName = path.basename(resolvedDir) || "root";
+  return path.join(parentDir, `.${baseName}-index.json`);
+}
+
+/**
+ * Returns true if `name` is an individual record JSON file.
+ * Atomic temp files end with `.tmp` (never `.json`), so valid record IDs
+ * containing `.tmp` (e.g. `foo.tmp.json`) are never falsely excluded.
  */
 export function isRecordJsonFile(name) {
-  return (
-    typeof name === "string" &&
-    name.endsWith(".json") &&
-    name !== INDEX_FILENAME &&
-    !name.includes(".tmp")
-  );
+  return typeof name === "string" && name.endsWith(".json");
 }
 
 /**
@@ -103,9 +110,13 @@ function buildIndexPayload(entries, ignoredFiles) {
 }
 
 /**
- * Creates a per-directory atomic metadata index manager backed by `index.json`.
+ * Creates a per-directory atomic metadata index manager backed by an external index file.
  */
-export function createMetadataIndex({ extractSummary, concurrency = DEFAULT_REBUILD_CONCURRENCY }) {
+export function createMetadataIndex({
+  extractSummary,
+  concurrency = DEFAULT_REBUILD_CONCURRENCY,
+  resolveIndexPath = getMetadataIndexPath
+}) {
   // resolvedDir -> { mtimeMs, size, data }
   const cache = new Map();
   // resolvedDir -> Promise chain for serialized mutations
@@ -125,7 +136,7 @@ export function createMetadataIndex({ extractSummary, concurrency = DEFAULT_REBU
   }
 
   async function loadCachedOrDiskIndex(resolvedDir) {
-    const indexPath = path.join(resolvedDir, INDEX_FILENAME);
+    const indexPath = resolveIndexPath(resolvedDir);
     let stat;
     try {
       stat = await fsp.stat(indexPath);
@@ -153,7 +164,7 @@ export function createMetadataIndex({ extractSummary, concurrency = DEFAULT_REBU
   }
 
   async function persistIndex(resolvedDir, data) {
-    const indexPath = path.join(resolvedDir, INDEX_FILENAME);
+    const indexPath = resolveIndexPath(resolvedDir);
     await writeJsonAtomic(indexPath, data, { compact: true });
     try {
       const stat = await fsp.stat(indexPath);
@@ -300,7 +311,7 @@ export function createMetadataIndex({ extractSummary, concurrency = DEFAULT_REBU
     const resolvedDir = path.resolve(dir);
     return enqueueDirMutation(resolvedDir, async () => {
       cache.delete(resolvedDir);
-      await fsp.rm(path.join(resolvedDir, INDEX_FILENAME), { force: true }).catch(() => {});
+      await fsp.rm(resolveIndexPath(resolvedDir), { force: true }).catch(() => {});
     });
   }
 

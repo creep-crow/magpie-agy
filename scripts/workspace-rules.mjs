@@ -2,10 +2,14 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import {
+  SENSITIVE_BASENAME_RE,
+  canonicalizeExistingPath,
+  isSameOrInside
+} from "./workspace-paths.mjs";
 
 const DEFAULT_MAX_FILE_BYTES = 24 * 1024; // 24 KiB per rule file
 const DEFAULT_MAX_TOTAL_STATIC_BYTES = 48 * 1024; // 48 KiB total static rules
-const SENSITIVE_BASENAME_RE = /^\.env(?:\..+)?$/i;
 const RULE_DIR_CANDIDATES = [
   ".agents/rules",
   ".agent/rules",
@@ -15,29 +19,10 @@ const RULE_DIR_CANDIDATES = [
 const ROOT_RULE_FILENAMES = ["GEMINI.md", "AGENTS.md"];
 const VALID_TRIGGERS = new Set(["always_on", "glob", "model_decision", "manual"]);
 
-function canonicalizePath(targetPath) {
-  const abs = path.resolve(targetPath);
-  try {
-    return typeof fs.realpathSync.native === "function"
-      ? fs.realpathSync.native(abs)
-      : fs.realpathSync(abs);
-  } catch {
-    return abs;
-  }
-}
-
 function normalizeRealKey(realPath) {
   return process.platform === "win32" || process.platform === "darwin"
     ? realPath.toLowerCase()
     : realPath;
-}
-
-function isSameOrInside(candidateAbs, rootAbs) {
-  const ci = process.platform === "win32" || process.platform === "darwin";
-  const c = ci ? candidateAbs.toLowerCase() : candidateAbs;
-  const r = ci ? rootAbs.toLowerCase() : rootAbs;
-  const rel = path.relative(r, c);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
 }
 
 function normalizePosixRelPath(rawPath, workspaceRoot = null) {
@@ -507,7 +492,7 @@ function getInstalledMagpiePluginDir(homeDir = os.homedir()) {
  */
 export async function loadWorkspaceRules(workspaceRoot, options = {}) {
   const rawWorkspace = path.resolve(workspaceRoot || process.cwd());
-  const realWorkspace = canonicalizePath(rawWorkspace);
+  const realWorkspace = canonicalizeExistingPath(rawWorkspace);
   const maxFileBytes = Math.max(1024, Number(options.maxFileBytes) || DEFAULT_MAX_FILE_BYTES);
   const maxTotalStaticBytes = Math.max(
     2048,
@@ -521,11 +506,11 @@ export async function loadWorkspaceRules(workspaceRoot, options = {}) {
     installedPluginDir &&
       (isSameOrInside(rawWorkspace, installedPluginDir) ||
         (fs.existsSync(installedPluginDir) &&
-          isSameOrInside(realWorkspace, canonicalizePath(installedPluginDir))))
+          isSameOrInside(realWorkspace, canonicalizeExistingPath(installedPluginDir))))
   );
   const internalPluginAgentsKey =
     workspaceInsideInstalledPlugin && installedPluginDir
-      ? normalizeRealKey(canonicalizePath(path.join(installedPluginDir, "rules", "AGENTS.md")))
+      ? normalizeRealKey(canonicalizeExistingPath(path.join(installedPluginDir, "rules", "AGENTS.md")))
       : null;
 
   const candidateFiles = [];
@@ -574,7 +559,7 @@ export async function loadWorkspaceRules(workspaceRoot, options = {}) {
   let usedStaticBytes = Buffer.byteLength(headerLine, "utf8");
 
   for (const candidate of candidateFiles) {
-    const realFile = canonicalizePath(candidate.absPath);
+    const realFile = canonicalizeExistingPath(candidate.absPath);
     const realKey = normalizeRealKey(realFile);
 
     if (seenRealPaths.has(realKey)) continue;

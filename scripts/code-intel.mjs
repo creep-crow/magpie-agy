@@ -3,21 +3,15 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import {
+  IGNORED_DIRS,
+  SENSITIVE_BASENAME_RE,
+  canonicalizeExistingPath,
+  isSensitiveRelPath,
+  resolveConfinedPath
+} from "./workspace-paths.mjs";
 import { compileGlobMatcher, splitGlobPatterns } from "./workspace-rules.mjs";
 
-const IGNORED_DIRS = new Set([
-  ".git",
-  "node_modules",
-  ".venv",
-  "venv",
-  "__pycache__",
-  ".next",
-  "dist",
-  "build",
-  ".cache"
-]);
-
-const SENSITIVE_BASENAME_RE = /^\.env(?:\..+)?$/i;
 const MAX_SEARCH_LINE_CHARS = 240;
 const MAX_OUTLINE_TOTAL_BYTES = 16 * 1024; // ~16 KiB total outline budget
 const MAX_GIT_DIFF_BYTES = 20 * 1024; // 20 KiB total git diff budget
@@ -27,71 +21,6 @@ const SYNTAX_CHECK_TIMEOUT_MS = 1400; // <1500ms budget
 // Process-level cached binary availability checks
 let cachedRgAvailablePromise = null;
 let cachedPythonCommandPromise = null;
-
-function canonicalizeExistingPath(targetPath) {
-  const abs = path.resolve(targetPath);
-  try {
-    return typeof fs.realpathSync.native === "function"
-      ? fs.realpathSync.native(abs)
-      : fs.realpathSync(abs);
-  } catch {
-    return abs;
-  }
-}
-
-function isSameOrInside(candidateAbs, rootAbs) {
-  const ci = process.platform === "win32" || process.platform === "darwin";
-  const c = ci ? candidateAbs.toLowerCase() : candidateAbs;
-  const r = ci ? rootAbs.toLowerCase() : rootAbs;
-  const rel = path.relative(r, c);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
-}
-
-function isSensitiveRelPath(relOrAbs) {
-  const segments = String(relOrAbs || "").split(/[\\/]/);
-  for (const seg of segments) {
-    if (seg && SENSITIVE_BASENAME_RE.test(seg)) return true;
-  }
-  return false;
-}
-
-function stripOptionalLineSpec(rawSpec) {
-  let cleaned = String(rawSpec || "").trim();
-  const hashMatch = /^(.*)#L\d+(?:-L?\d+)?$/i.exec(cleaned);
-  if (hashMatch) return hashMatch[1];
-  const colonMatch = /^(.+?):\d+(?:-\d+)?$/.exec(cleaned);
-  if (colonMatch && colonMatch[1].length > 1) return colonMatch[1];
-  return cleaned;
-}
-
-function resolveConfinedPath(rawRelOrAbs, workspaceRoot) {
-  const raw = stripOptionalLineSpec(rawRelOrAbs || ".");
-  if (!raw) {
-    throw new Error("Path must not be empty.");
-  }
-  const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(workspaceRoot, raw);
-
-  let probe = resolved;
-  while (!fs.existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    probe = parent;
-  }
-  const realProbe = canonicalizeExistingPath(probe);
-  const tail = path.relative(probe, resolved);
-  const effectivePath = tail ? path.join(realProbe, tail) : realProbe;
-
-  if (!isSameOrInside(effectivePath, workspaceRoot)) {
-    throw new Error(`Path "${raw}" escapes workspace boundary (${workspaceRoot}).`);
-  }
-
-  const relFromRoot = path.relative(workspaceRoot, effectivePath);
-  if (isSensitiveRelPath(relFromRoot) || SENSITIVE_BASENAME_RE.test(path.basename(effectivePath))) {
-    throw new Error(`Access to "${path.basename(effectivePath)}" is restricted in autonomous agent mode.`);
-  }
-
-  return effectivePath;
-}
 
 function toPosixRel(workspaceRoot, targetAbs) {
   const rel = path.relative(workspaceRoot, targetAbs).replace(/\\/g, "/");
@@ -268,7 +197,11 @@ export async function searchWorkspaceText({
   _forceEngine = null
 } = {}) {
   const absWorkspace = canonicalizeExistingPath(workspaceRoot || process.cwd());
-  const targetAbs = resolveConfinedPath(subDir || ".", absWorkspace);
+  const targetAbs = resolveConfinedPath(subDir || ".", absWorkspace, {
+    stripLineSpec: true,
+    checkAllSegments: true,
+    rejectEmpty: true
+  });
   const queryStr = String(query ?? "");
   const cap = Math.max(1, Math.min(200, Number(maxMatches) || 60));
 
@@ -1454,7 +1387,11 @@ export async function outlineWorkspaceFiles({ workspaceRoot, paths = [], maxFile
 
   // Enforce strict workspace confinement & .env* refusal upfront on every requested path
   const resolvedTargets = slice.map((rawPath) => {
-    const abs = resolveConfinedPath(rawPath, absWorkspace);
+    const abs = resolveConfinedPath(rawPath, absWorkspace, {
+      stripLineSpec: true,
+      checkAllSegments: true,
+      rejectEmpty: true
+    });
     const rel = toPosixRel(absWorkspace, abs);
     return { rawPath, abs, rel };
   });
@@ -1560,7 +1497,11 @@ export async function getWorkspaceGitDiff({
 
   // Confine every requested path inside workspaceRoot (refuses ../ and .env*)
   const confinedRelPaths = rawPaths.map((p) => {
-    const abs = resolveConfinedPath(p, absWorkspace);
+    const abs = resolveConfinedPath(p, absWorkspace, {
+      stripLineSpec: true,
+      checkAllSegments: true,
+      rejectEmpty: true
+    });
     return toPosixRel(absWorkspace, abs);
   });
 

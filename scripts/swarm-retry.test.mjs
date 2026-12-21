@@ -1,0 +1,797 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import {
+  startMagpieSwarm,
+  getMagpieSwarmSnapshot,
+  postToMagpieSwarm,
+  retryFailedWorkers,
+  stopMagpieSwarm
+} from "./swarm-engine.mjs";
+import { createWorkerWorktree } from "./worktree-manager.mjs";
+import { MagpieMcpServer } from "./mcp-server.mjs";
+
+const TEST_MODEL_ID = "openai/mock-retry-model";
+
+function extractWorkerNameFromBody(body) {
+  const texts = [];
+  if (typeof body?.instructions === "string") texts.push(body.instructions);
+  if (Array.isArray(body?.messages)) {
+    for (const m of body.messages) {
+      if (typeof m?.content === "string") texts.push(m.content);
+    }
+  }
+  if (Array.isArray(body?.input)) {
+    for (const item of body.input) {
+      if (typeof item?.content === "string") texts.push(item.content);
+    }
+  }
+  const combined = texts.join("\n");
+  const match = combined.match(/You are worker @([a-zA-Z0-9._-]+)/);
+  return match ? match[1] : "unknown";
+}
+
+async function createMockSwarmGateway(onCompletion) {
+  const callsByWorker = new Map();
+
+  const server = http.createServer((req, res) => {
+    if (req.url && req.url.includes("/v1/models")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: TEST_MODEL_ID,
+              owned_by: "openai",
+              display_name: "Mock Retry Model",
+              tool_call: true
+            }
+          ]
+        })
+      );
+      return;
+    }
+
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", async () => {
+      let body = {};
+      try {
+        body = raw ? JSON.parse(raw) : {};
+      } catch {
+        body = {};
+      }
+      const workerName = extractWorkerNameFromBody(body);
+      const count = (callsByWorker.get(workerName) || 0) + 1;
+      callsByWorker.set(workerName, count);
+
+      try {
+        const outcome = await onCompletion({ workerName, callNumber: count, body, req, res });
+        if (res.writableEnded) return;
+        if (outcome && outcome.statusCode && outcome.statusCode >= 400) {
+          res.writeHead(outcome.statusCode, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: outcome.errorMessage || "Transient upstream failure" } }));
+          return;
+        }
+        const content =
+          typeof outcome === "string"
+            ? outcome
+            : outcome?.content || `Completed turn ${count} for @${workerName}.`;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [
+              {
+                message: { role: "assistant", content },
+                finish_reason: "stop"
+              }
+            ],
+            usage: { prompt_tokens: 12, completion_tokens: 6 }
+          })
+        );
+      } catch (err) {
+        if (!res.writableEnded) {
+          res.writeHead(500, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: err instanceof Error ? err.message : String(err) } }));
+        }
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    callsByWorker,
+    getCalls: (name) => callsByWorker.get(name) || 0,
+    close: () =>
+      new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections?.();
+      })
+  };
+}
+
+async function waitForSwarmStatus(swarmId, env, targetStatuses, timeoutMs = 10_000) {
+  const allowed = new Set(Array.isArray(targetStatuses) ? targetStatuses : [targetStatuses]);
+  const deadline = Date.now() + timeoutMs;
+  let lastSnap = null;
+  while (Date.now() < deadline) {
+    lastSnap = await getMagpieSwarmSnapshot(swarmId, env);
+    if (lastSnap && allowed.has(lastSnap.status)) {
+      return lastSnap;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(
+    `Timed out waiting for swarm ${swarmId} to reach ${Array.from(allowed).join("|")} (last status: ${lastSnap?.status})`
+  );
+}
+
+test("Probe P7: retryFailedWorkers recovers failed_worker without re-running done_worker and finishes completed", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-retry-p7-"));
+  let releaseRetryTurn = null;
+  const gateway = await createMockSwarmGateway(async ({ workerName, callNumber }) => {
+    if (workerName === "failed_worker" && callNumber === 1) {
+      return { statusCode: 500, errorMessage: "Simulated HTTP 500 on first attempt" };
+    }
+    if (workerName === "failed_worker" && callNumber === 2) {
+      await new Promise((resolve) => {
+        releaseRetryTurn = resolve;
+      });
+    }
+    return `Done ${workerName} #${callNumber}`;
+  });
+  const env = { ...process.env, PLUGIN_DATA: tmpDir };
+
+  try {
+    const { swarmId, snapshot: snap1 } = await startMagpieSwarm(
+      {
+        title: "Probe P7 Retry Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: tmpDir,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "done_worker", role: "author", task: "Succeed immediately." },
+          { name: "failed_worker", role: "author", task: "Fail once then succeed on retry." }
+        ]
+      },
+      env
+    );
+
+    assert.equal(snap1.status, "failed");
+    assert.equal(gateway.getCalls("done_worker"), 1);
+    assert.equal(gateway.getCalls("failed_worker"), 1);
+    const failedBefore = snap1.workers.find((w) => w.name === "failed_worker");
+    assert.equal(failedBefore.status, "failed");
+    assert.ok(failedBefore.error, "Expected error on failed_worker before retry");
+
+    // Retry failed workers with an optional board note
+    const retrySnap = await retryFailedWorkers(
+      swarmId,
+      { text: "Upstream gateway recovered; please retry." },
+      env
+    );
+    assert.equal(retrySnap.status, "running");
+    const doneDuringRetry = retrySnap.workers.find((w) => w.name === "done_worker");
+    assert.equal(doneDuringRetry.status, "done");
+    const failedDuringRetry = retrySnap.workers.find((w) => w.name === "failed_worker");
+    assert.equal(failedDuringRetry.status, "working");
+    assert.equal(failedDuringRetry.error, null);
+
+    releaseRetryTurn?.();
+    const snap2 = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+    assert.equal(snap2.status, "completed");
+    assert.equal(gateway.getCalls("done_worker"), 1, "done_worker must execute zero extra turns on retry");
+    assert.equal(gateway.getCalls("failed_worker"), 2, "failed_worker must execute retry turn");
+
+    const failedAfter = snap2.workers.find((w) => w.name === "failed_worker");
+    assert.equal(failedAfter.status, "done");
+    assert.equal(failedAfter.error, null);
+
+    // Verify system board entry and optional coordinator note were recorded
+    const sysRetryMsg = snap2.board.find(
+      (m) => m.from === "system" && m.kind === "system" && m.text.includes("@failed_worker") && m.text.includes("Retrying")
+    );
+    assert.ok(sysRetryMsg, "Expected system board message naming retried worker");
+    const noteMsg = snap2.board.find(
+      (m) => m.from === "coordinator" && m.text.includes("Upstream gateway recovered")
+    );
+    assert.ok(noteMsg, "Expected optional coordinator retry note on board");
+  } finally {
+    releaseRetryTurn?.();
+    await gateway.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Broadcast @all on failed swarm records message without waking done_worker, while explicit @done_worker still wakes", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-retry-broadcast-"));
+  const gateway = await createMockSwarmGateway(({ workerName, callNumber }) => {
+    if (workerName === "failed_worker") {
+      return { statusCode: 500, errorMessage: "Persistent 500" };
+    }
+    return `Done ${workerName} #${callNumber}`;
+  });
+  const env = { ...process.env, PLUGIN_DATA: tmpDir };
+
+  try {
+    const { swarmId, snapshot: snap1 } = await startMagpieSwarm(
+      {
+        title: "Broadcast Guard Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: tmpDir,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "done_worker", role: "author", task: "Succeed." },
+          { name: "failed_worker", role: "author", task: "Fail." }
+        ]
+      },
+      env
+    );
+
+    assert.equal(snap1.status, "failed");
+    assert.equal(gateway.getCalls("done_worker"), 1);
+    assert.equal(gateway.getCalls("failed_worker"), 1);
+
+    // 1. Broadcast @all on failed swarm must NOT wake done_worker
+    const afterBroadcast = await postToMagpieSwarm(
+      swarmId,
+      { from: "coordinator", to: ["@all"], kind: "message", text: "Status note to everyone." },
+      env
+    );
+    assert.equal(afterBroadcast.status, "failed");
+    assert.ok(
+      afterBroadcast.board.some((m) => m.text === "Status note to everyone."),
+      "Broadcast message must still be recorded on board"
+    );
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(gateway.getCalls("done_worker"), 1, "@all on failed swarm must not wake done_worker");
+    assert.equal(gateway.getCalls("failed_worker"), 1);
+
+    // 2. Explicit @done_worker mention on failed swarm MUST still wake done_worker
+    await postToMagpieSwarm(
+      swarmId,
+      { from: "coordinator", to: ["@done_worker"], kind: "message", text: "Please do a follow-up check." },
+      env
+    );
+    const afterExplicit = await waitForSwarmStatus(swarmId, env, ["failed", "completed"]);
+    assert.equal(afterExplicit.status, "failed"); // failed_worker is still failed
+    assert.equal(gateway.getCalls("done_worker"), 2, "Explicit @done_worker mention must wake done_worker");
+    assert.equal(gateway.getCalls("failed_worker"), 1, "failed_worker must remain untouched");
+  } finally {
+    await gateway.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Broadcast @all on a completed swarm preserves existing wakeup behavior", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-retry-completed-all-"));
+  const gateway = await createMockSwarmGateway(({ workerName, callNumber }) => {
+    return `Done ${workerName} #${callNumber}`;
+  });
+  const env = { ...process.env, PLUGIN_DATA: tmpDir };
+
+  try {
+    const { swarmId, snapshot: snap1 } = await startMagpieSwarm(
+      {
+        title: "Completed Broadcast Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: tmpDir,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [{ name: "worker_a", role: "author", task: "Do work." }]
+      },
+      env
+    );
+
+    assert.equal(snap1.status, "completed");
+    assert.equal(gateway.getCalls("worker_a"), 1);
+
+    await postToMagpieSwarm(
+      swarmId,
+      { from: "coordinator", to: ["@all"], kind: "message", text: "Follow up on completed swarm." },
+      env
+    );
+    const snap2 = await waitForSwarmStatus(swarmId, env, "completed");
+    assert.equal(snap2.status, "completed");
+    assert.equal(gateway.getCalls("worker_a"), 2, "@all on completed swarm must still wake done worker");
+  } finally {
+    await gateway.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Retrying a failed upstream worker resets cascaded downstream dependents to pending and runs them once upstream completes", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-retry-dag-"));
+  const executionOrder = [];
+  let releaseUpstreamRetry = null;
+  const gateway = await createMockSwarmGateway(async ({ workerName, callNumber }) => {
+    executionOrder.push(`${workerName}#${callNumber}`);
+    if (workerName === "upstream" && callNumber === 1) {
+      return { statusCode: 500, errorMessage: "Transient upstream 500" };
+    }
+    if (workerName === "upstream" && callNumber === 2) {
+      await new Promise((resolve) => {
+        releaseUpstreamRetry = resolve;
+      });
+    }
+    return `Done ${workerName} #${callNumber}`;
+  });
+  const env = { ...process.env, PLUGIN_DATA: tmpDir };
+
+  try {
+    const { swarmId, snapshot: snap1 } = await startMagpieSwarm(
+      {
+        title: "DAG Cascade Retry Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: tmpDir,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "done_peer", role: "researcher", task: "Independent work." },
+          { name: "upstream", role: "author", task: "Upstream work." },
+          { name: "downstream", role: "verifier", dependsOn: ["upstream"], task: "Downstream verification." },
+          { name: "finalizer", role: "author", dependsOn: ["downstream"], task: "Final step." }
+        ]
+      },
+      env
+    );
+
+    assert.equal(snap1.status, "failed");
+    assert.equal(snap1.workers.find((w) => w.name === "done_peer").status, "done");
+    assert.equal(snap1.workers.find((w) => w.name === "upstream").status, "failed");
+    assert.equal(snap1.workers.find((w) => w.name === "downstream").status, "failed");
+    assert.equal(snap1.workers.find((w) => w.name === "finalizer").status, "failed");
+    assert.equal(gateway.getCalls("downstream"), 0);
+    assert.equal(gateway.getCalls("finalizer"), 0);
+
+    // Retry only specifying upstream: downstream & finalizer must be reset to pending and run automatically
+    const retrySnap = await retryFailedWorkers(swarmId, { workers: ["upstream"] }, env);
+    assert.equal(retrySnap.status, "running");
+    assert.equal(retrySnap.workers.find((w) => w.name === "done_peer").status, "done");
+    assert.equal(retrySnap.workers.find((w) => w.name === "upstream").status, "working");
+    assert.equal(retrySnap.workers.find((w) => w.name === "downstream").status, "pending");
+    assert.equal(retrySnap.workers.find((w) => w.name === "downstream").error, null);
+    assert.equal(retrySnap.workers.find((w) => w.name === "finalizer").status, "pending");
+    assert.equal(retrySnap.workers.find((w) => w.name === "finalizer").error, null);
+    assert.equal(gateway.getCalls("downstream"), 0, "downstream must not start before upstream finishes");
+
+    const sysMsg = retrySnap.board.find(
+      (m) =>
+        m.from === "system" &&
+        m.kind === "system" &&
+        m.text.includes("@upstream") &&
+        m.text.includes("@downstream") &&
+        m.text.includes("@finalizer")
+    );
+    assert.ok(sysMsg, "System board entry must name retried worker and reset downstream dependents");
+
+    releaseUpstreamRetry?.();
+    const snap2 = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+    assert.equal(snap2.status, "completed");
+    assert.equal(gateway.getCalls("done_peer"), 1, "done_peer must not re-run");
+    assert.equal(gateway.getCalls("upstream"), 2);
+    assert.equal(gateway.getCalls("downstream"), 1);
+    assert.equal(gateway.getCalls("finalizer"), 1);
+
+    const up2Idx = executionOrder.indexOf("upstream#2");
+    const down1Idx = executionOrder.indexOf("downstream#1");
+    const fin1Idx = executionOrder.indexOf("finalizer#1");
+    assert.ok(up2Idx !== -1 && down1Idx > up2Idx && fin1Idx > down1Idx, `Expected DAG order, got: ${executionOrder.join(" -> ")}`);
+  } finally {
+    releaseUpstreamRetry?.();
+    await gateway.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("retryFailedWorkers grants extra wakeup budget when retried worker has existing actor at maxWakeups", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-retry-maxwakeups-"));
+  const gateway = await createMockSwarmGateway(({ workerName, callNumber }) => {
+    if (workerName === "flaky" && callNumber === 2) {
+      // Fail on the 1st wakeup (which exhausts maxWakeups=1)
+      return { statusCode: 500, errorMessage: "Failed during wakeup #1" };
+    }
+    return `Done ${workerName} #${callNumber}`;
+  });
+  const env = { ...process.env, PLUGIN_DATA: tmpDir };
+
+  try {
+    const { swarmId, snapshot: snap1 } = await startMagpieSwarm(
+      {
+        title: "MaxWakeups Retry Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: tmpDir,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [{ name: "flaky", role: "author", maxWakeups: 1, task: "Initial work." }]
+      },
+      env
+    );
+    assert.equal(snap1.status, "completed");
+    assert.equal(gateway.getCalls("flaky"), 1);
+
+    // Trigger wakeup #1 (hits maxWakeups=1 and fails with HTTP 500)
+    await postToMagpieSwarm(
+      swarmId,
+      { from: "coordinator", to: ["@flaky"], kind: "message", text: "Trigger wakeup 1." },
+      env
+    );
+    const failedSnap = await waitForSwarmStatus(swarmId, env, "failed");
+    const flakyFailed = failedSnap.workers.find((w) => w.name === "flaky");
+    assert.equal(flakyFailed.status, "failed");
+    assert.equal(flakyFailed.wakeups, 1);
+
+    // Retry must grant extra wakeup budget (beyond maxWakeups=1) and succeed
+    await retryFailedWorkers(swarmId, {}, env);
+    const recoveredSnap = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+    assert.equal(recoveredSnap.status, "completed");
+    assert.equal(gateway.getCalls("flaky"), 3);
+    const flakyRecovered = recoveredSnap.workers.find((w) => w.name === "flaky");
+    assert.equal(flakyRecovered.status, "done");
+    assert.equal(flakyRecovered.wakeups, 2);
+  } finally {
+    await gateway.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("retryFailedWorkers guardrails: rejects stopped swarms, disk-only swarms, non-failed workers, and blocked downstream-only retries", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-retry-guards-"));
+  const gateway = await createMockSwarmGateway(({ workerName }) => {
+    if (workerName === "upstream") {
+      return { statusCode: 500, errorMessage: "Always fail" };
+    }
+    return `Done ${workerName}`;
+  });
+  const env = { ...process.env, PLUGIN_DATA: tmpDir };
+
+  try {
+    // 1. Disk-only swarm (no live runtime)
+    const swarmsDir = path.join(tmpDir, "swarms");
+    await fsp.mkdir(swarmsDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(swarmsDir, "swarm_disk_only.json"),
+      JSON.stringify({
+        swarmId: "swarm_disk_only",
+        title: "Disk Only Failed Swarm",
+        status: "failed",
+        revision: 1,
+        workspaceRoot: tmpDir,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        board: [],
+        workers: [{ name: "w1", role: "author", phase: 0, dependsOn: [], status: "failed", error: "boom" }]
+      }),
+      "utf8"
+    );
+
+    await assert.rejects(
+      () => retryFailedWorkers("swarm_disk_only", {}, env),
+      /live retry requires an active swarm runtime/i
+    );
+
+    // 2. Live failed swarm with upstream -> downstream and done peer
+    const { swarmId } = await startMagpieSwarm(
+      {
+        title: "Guardrail Swarm",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: tmpDir,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "ok_worker", role: "author", task: "Succeed." },
+          { name: "upstream", role: "author", task: "Fail." },
+          { name: "downstream", role: "verifier", dependsOn: ["upstream"], task: "Verify." }
+        ]
+      },
+      env
+    );
+
+    // Cannot retry a done worker
+    await assert.rejects(
+      () => retryFailedWorkers(swarmId, { workers: ["ok_worker"] }, env),
+      /only failed workers can be retried/i
+    );
+
+    // Cannot retry downstream while upstream is still failed and excluded
+    await assert.rejects(
+      () => retryFailedWorkers(swarmId, { workers: ["downstream"] }, env),
+      /upstream dependency "@upstream"/i
+    );
+
+    // Stop the swarm -> retry must be rejected
+    await stopMagpieSwarm(swarmId, env);
+    await assert.rejects(
+      () => retryFailedWorkers(swarmId, {}, env),
+      /Cannot retry stopped swarm/i
+    );
+  } finally {
+    await gateway.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("MCP magpie_swarm_control supports action='retry' and guides operators on @all broadcast to failed swarm", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-retry-mcp-"));
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = tmpDir;
+
+  let releaseRetryTurn = null;
+  const gateway = await createMockSwarmGateway(async ({ workerName, callNumber }) => {
+    if (workerName === "failed_worker" && callNumber === 1) {
+      return { statusCode: 500, errorMessage: "Transient 500" };
+    }
+    if (workerName === "failed_worker" && callNumber === 2) {
+      // Hold briefly so immediate snapshot shows working
+      await new Promise((resolve) => {
+        releaseRetryTurn = resolve;
+      });
+      return "Recovered after retry";
+    }
+    return `Done ${workerName} #${callNumber}`;
+  });
+
+  try {
+    const mcp = new MagpieMcpServer();
+    const { swarmId } = await startMagpieSwarm(
+      {
+        title: "MCP Retry Control Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: tmpDir,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "done_worker", role: "author", task: "Done." },
+          { name: "failed_worker", role: "author", task: "Fail once." }
+        ]
+      },
+      process.env
+    );
+
+    // 1. action="send" with @all on failed swarm explains retry should be used and does not wake done_worker
+    const sendRes = await mcp.handleToolCall("magpie_swarm_control", {
+      action: "send",
+      swarmId,
+      to: "@all",
+      text: "Checking in on failed swarm."
+    });
+    assert.match(sendRes.text, /action:\s*"retry"/i);
+    assert.equal(sendRes.structuredContent.swarm.status, "failed");
+    assert.equal(gateway.getCalls("done_worker"), 1);
+
+    // 2. action="retry" returns updated snapshot showing retried worker running and done_worker unchanged
+    const retryRes = await mcp.handleToolCall("magpie_swarm_control", {
+      action: "retry",
+      swarmId,
+      workers: ["failed_worker"],
+      text: "Retry via MCP control."
+    });
+    const retrySwarm = retryRes.structuredContent.swarm;
+    assert.equal(retrySwarm.status, "running");
+    assert.equal(retrySwarm.workers.find((w) => w.name === "done_worker").status, "done");
+    assert.equal(retrySwarm.workers.find((w) => w.name === "failed_worker").status, "working");
+    assert.equal(retrySwarm.workers.find((w) => w.name === "failed_worker").error, null);
+
+    // Release held turn and verify completion
+    releaseRetryTurn?.();
+    const finalSnap = await waitForSwarmStatus(swarmId, process.env, ["completed", "failed"]);
+    assert.equal(finalSnap.status, "completed");
+    assert.equal(gateway.getCalls("done_worker"), 1);
+    assert.equal(gateway.getCalls("failed_worker"), 2);
+  } finally {
+    releaseRetryTurn?.();
+    if (prevPluginData === undefined) {
+      delete process.env.PLUGIN_DATA;
+    } else {
+      process.env.PLUGIN_DATA = prevPluginData;
+    }
+    await gateway.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("Subset retry via options.workers only runs targeted failed workers and leaves unselected failed workers failed", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-retry-subset-"));
+  const gateway = await createMockSwarmGateway(({ workerName, callNumber }) => {
+    if ((workerName === "fail_a" || workerName === "fail_b") && callNumber === 1) {
+      return { statusCode: 500, errorMessage: `Transient failure on ${workerName}` };
+    }
+    return `Done ${workerName} #${callNumber}`;
+  });
+  const env = { ...process.env, PLUGIN_DATA: tmpDir };
+
+  try {
+    const { swarmId, snapshot: snap1 } = await startMagpieSwarm(
+      {
+        title: "Subset Retry Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: tmpDir,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "done_w", role: "author", task: "Done." },
+          { name: "fail_a", role: "author", task: "Fail A." },
+          { name: "fail_b", role: "author", task: "Fail B." }
+        ]
+      },
+      env
+    );
+
+    assert.equal(snap1.status, "failed");
+    assert.equal(gateway.getCalls("done_w"), 1);
+    assert.equal(gateway.getCalls("fail_a"), 1);
+    assert.equal(gateway.getCalls("fail_b"), 1);
+
+    // Retry only fail_a -> fail_a becomes done, fail_b remains failed, done_w stays untouched
+    await retryFailedWorkers(swarmId, { workers: ["@fail_a"] }, env);
+    const snapMid = await waitForSwarmStatus(swarmId, env, ["failed", "completed"]);
+    assert.equal(snapMid.status, "failed");
+    assert.equal(snapMid.workers.find((w) => w.name === "done_w").status, "done");
+    assert.equal(snapMid.workers.find((w) => w.name === "fail_a").status, "done");
+    assert.equal(snapMid.workers.find((w) => w.name === "fail_b").status, "failed");
+    assert.equal(gateway.getCalls("done_w"), 1);
+    assert.equal(gateway.getCalls("fail_a"), 2);
+    assert.equal(gateway.getCalls("fail_b"), 1);
+
+    // Now retry remaining failed worker (default all failed) -> swarm completes
+    await retryFailedWorkers(swarmId, {}, env);
+    const snapEnd = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+    assert.equal(snapEnd.status, "completed");
+    assert.equal(gateway.getCalls("done_w"), 1);
+    assert.equal(gateway.getCalls("fail_a"), 2);
+    assert.equal(gateway.getCalls("fail_b"), 2);
+  } finally {
+    await gateway.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("stopMagpieSwarm right as a retried worker creates its worktree drains and cleans up worktree and branch", async () => {
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-retry-stop-wt-"));
+  const repoDir = path.join(tmpRoot, "repo");
+  const dataDir = path.join(tmpRoot, "data");
+  await fsp.mkdir(repoDir, { recursive: true });
+  await fsp.mkdir(dataDir, { recursive: true });
+
+  const runGit = (args) =>
+    execFileSync("git", args, {
+      cwd: repoDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"]
+    }).trim();
+
+  runGit(["init"]);
+  runGit(["config", "user.email", "test@magpie.local"]);
+  runGit(["config", "user.name", "Magpie Test"]);
+  runGit(["config", "core.autocrlf", "false"]);
+  await fsp.writeFile(path.join(repoDir, "README.md"), "# retry stop test\n", "utf8");
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "init"]);
+
+  const createDeferred = () => {
+    let resolve;
+    const promise = new Promise((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  };
+
+  let worktreeAttempts = 0;
+  let createdWorktreePath = null;
+  const worktreeCreatedOnRetry = createDeferred();
+  const releaseRetryWorktree = createDeferred();
+
+  const gateway = await createMockSwarmGateway(({ workerName }) => `Completed @${workerName}.`);
+  const env = { ...process.env, PLUGIN_DATA: dataDir };
+
+  try {
+    const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
+      {
+        title: "Retry Immediate Stop Worktree Cleanup Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "done_w", role: "author", task: "Complete normally.", allowWrite: false, isolatedWorktree: false },
+          { name: "retry_wt", role: "author", task: "Create worktree on retry.", allowWrite: true, isolatedWorktree: true }
+        ],
+        _createWorkerWorktree: async (args) => {
+          worktreeAttempts++;
+          if (worktreeAttempts === 1) {
+            throw new Error("Transient worktree creation failure");
+          }
+          const wt = await createWorkerWorktree(args);
+          createdWorktreePath = wt.worktreePath;
+          worktreeCreatedOnRetry.resolve();
+          await releaseRetryWorktree.promise;
+          return wt;
+        }
+      },
+      env
+    );
+
+    assert.equal(failedSnap.status, "failed");
+    assert.equal(worktreeAttempts, 1);
+    assert.equal(gateway.getCalls("done_w"), 1);
+    assert.equal(gateway.getCalls("retry_wt"), 0);
+    assert.equal(failedSnap.workers.find((w) => w.name === "retry_wt").worktreePath, null);
+
+    // Trigger retry -> worker creates its worktree on attempt 2
+    await retryFailedWorkers(swarmId, { workers: ["retry_wt"] }, env);
+    await worktreeCreatedOnRetry.promise;
+    assert.ok(createdWorktreePath && fs.existsSync(createdWorktreePath));
+
+    // Immediately stop while retry_wt is finishing worktree creation, then release the hook
+    const stopPromise = stopMagpieSwarm(swarmId, env, { cleanupWorktrees: true });
+    releaseRetryWorktree.resolve();
+    const stopped = await stopPromise;
+
+    assert.equal(stopped.status, "stopped");
+    assert.equal(stopped.worktreesCleanedUp, true);
+    assert.deepEqual(stopped.worktreeCleanupErrors, []);
+    assert.equal(stopped.workers.find((w) => w.name === "done_w").status, "done");
+    assert.equal(stopped.workers.find((w) => w.name === "retry_wt").status, "stopped");
+    assert.equal(stopped.workers.find((w) => w.name === "retry_wt").worktreePath, null);
+    assert.equal(gateway.getCalls("done_w"), 1);
+    assert.equal(gateway.getCalls("retry_wt"), 0);
+
+    // Verify worktree directory, parent folder, git worktree list, and swarm branches are all cleaned up
+    assert.equal(fs.existsSync(createdWorktreePath), false);
+    assert.equal(fs.existsSync(path.join(dataDir, "worktrees", swarmId)), false);
+    const remainingBranches = runGit(["branch", "--list", "magpie-swarm/*"])
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\*?\s+/, "").trim())
+      .filter(Boolean);
+    assert.deepEqual(remainingBranches, []);
+    const remainingWorktrees = runGit(["worktree", "list", "--porcelain"])
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("worktree "));
+    assert.equal(remainingWorktrees.length, 1);
+
+    // Verify persisted snapshot on disk matches
+    const diskSnap = JSON.parse(
+      await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8")
+    );
+    assert.equal(diskSnap.status, "stopped");
+    assert.equal(diskSnap.worktreesCleanedUp, true);
+    assert.deepEqual(diskSnap.worktreeCleanupErrors, []);
+    assert.equal(diskSnap.workers.find((w) => w.name === "retry_wt").worktreePath, null);
+  } finally {
+    releaseRetryWorktree.resolve();
+    await gateway.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});

@@ -31,6 +31,7 @@ import {
   getMagpieSwarmDeltaSnapshot,
   listMagpieSwarms,
   postToMagpieSwarm,
+  retryFailedWorkers,
   stopMagpieSwarm,
   stopAllActiveMagpieSwarms,
   mergeMagpieSwarmWorktrees
@@ -611,11 +612,16 @@ function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
   }
   if (snapshot.worktreeMergeSummary) {
     const m = snapshot.worktreeMergeSummary;
-    const statusLabel = m.ok ? "✅ Clean Merge" : "⚠️ Merge Conflicts";
-    const applied = Array.isArray(m.filesApplied) ? m.filesApplied.length : 0;
     const conflicts = Array.isArray(m.conflicts) ? m.conflicts.length : 0;
+    const skipped = Array.isArray(m.skippedWorkers) ? m.skippedWorkers.length : 0;
+    const statusLabel = m.ok
+      ? "✅ Clean Merge"
+      : conflicts > 0
+        ? "⚠️ Merge Conflicts"
+        : "⚠️ Merge Skipped";
+    const applied = Array.isArray(m.filesApplied) ? m.filesApplied.length : 0;
     lines.push(
-      `- **Worktree Merge**: ${statusLabel} (${applied} file(s) applied${conflicts ? `, ${conflicts} conflict(s)` : ""})`
+      `- **Worktree Merge**: ${statusLabel} (${applied} file(s) applied${conflicts ? `, ${conflicts} conflict(s)` : ""}${skipped ? `, ${skipped} worker(s) skipped` : ""})`
     );
   }
   if (Array.isArray(snapshot.worktreeCleanupErrors) && snapshot.worktreeCleanupErrors.length > 0 && !snapshot.worktreesCleanedUp) {
@@ -722,10 +728,30 @@ function formatWorktreeMergeMarkdown(snapshot, mergeResult) {
   const mergedWorkers = Array.isArray(mergeResult?.mergedWorkers) ? mergeResult.mergedWorkers : [];
   const filesApplied = Array.isArray(mergeResult?.filesApplied) ? mergeResult.filesApplied : [];
   const conflicts = Array.isArray(mergeResult?.conflicts) ? mergeResult.conflicts : [];
+  const skippedWorkers = Array.isArray(mergeResult?.skippedWorkers) ? mergeResult.skippedWorkers : [];
+  const reason =
+    typeof mergeResult?.reason === "string" && mergeResult.reason.trim()
+      ? mergeResult.reason.trim()
+      : "";
+  const resultLabel = ok
+    ? "✅ Clean merge succeeded"
+    : conflicts.length > 0
+      ? "⚠️ Merge blocked by conflicts"
+      : "⚠️ Merge skipped (no eligible completed workers)";
+  const formatSkippedWorker = (w) => {
+    if (typeof w === "string") return `\`${w}\``;
+    const name = w?.name || "unknown";
+    const status = w?.status ? ` (${w.status})` : "";
+    return `\`${name}\`${status}`;
+  };
   const lines = [
     `# Magpie Swarm Worktree Merge (\`${snapshot?.swarmId || "unknown"}\`)`,
-    `- **Result**: ${ok ? "✅ Clean merge succeeded" : "⚠️ Merge blocked by conflicts"}`,
+    `- **Result**: ${resultLabel}`,
+    reason ? `- **Reason**: ${reason}` : null,
     mergedWorkers.length > 0 ? `- **Merged Workers**: ${mergedWorkers.map((w) => `\`${w}\``).join(", ")}` : null,
+    skippedWorkers.length > 0
+      ? `- **Skipped Workers (${skippedWorkers.length})**: ${skippedWorkers.map(formatSkippedWorker).join(", ")}`
+      : null,
     filesApplied.length > 0 ? `- **Files Applied (${filesApplied.length})**: ${filesApplied.map((f) => `\`${f}\``).join(", ")}` : "- **Files Applied**: 0"
   ].filter(Boolean);
 
@@ -903,14 +929,14 @@ const TOOL_DEFINITIONS = [
     name: "magpie_swarm_control",
     title: "Magpie Swarm Control",
     description:
-      "Inspect status, read the message board, send @mention messages to wake workers, list persistent swarms, stop a running swarm, or merge isolated git worktrees.",
+      "Inspect status, read the message board, send @mention messages to wake workers, retry failed workers, list persistent swarms, stop a running swarm, or merge isolated git worktrees.",
     _meta: SWARM_UI_META,
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["status", "board", "send", "list", "stop", "merge"],
+          enum: ["status", "board", "send", "retry", "list", "stop", "merge"],
           description: "Control action to execute."
         },
         swarmId: { type: "string", description: "Target swarm ID (defaults to the most recent swarm if omitted)." },
@@ -920,7 +946,12 @@ const TOOL_DEFINITIONS = [
           enum: ["message", "handoff", "review", "fix_request", "system"],
           description: "Board message kind for action='send' (default 'message')."
         },
-        text: { type: "string", description: "Message text for action='send'." },
+        text: { type: "string", description: "Message text for action='send', or optional board note for action='retry'." },
+        workers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of failed worker names to retry for action='retry' (defaults to all failed workers)."
+        },
         sinceSeq: { type: "integer", description: "Return board messages with seq > sinceSeq for action='board'." }
       },
       required: ["action"]
@@ -1422,10 +1453,35 @@ class MagpieMcpServer {
           { from: "coordinator", to, kind, text },
           process.env
         );
-        const headerNote =
-          snapshot.status !== "running"
+        const isFailedAllBroadcast =
+          snapshot.status === "failed" &&
+          to.some((recipient) => recipient.toLowerCase() === "@all");
+        const headerNote = isFailedAllBroadcast
+          ? `Posted \`${kind}\` to ${to.join(", ")}. Broadcast \`@all\` does not wake completed workers on a failed swarm; use \`magpie_swarm_control\` with \`action: "retry"\` to recover failed workers (or mention \`@workerName\` explicitly).`
+          : snapshot.status !== "running"
             ? `Posted \`${kind}\` to ${to.join(", ")}. Swarm is \`${snapshot.status}\`; no live worker is running to process this message.`
             : `Posted \`${kind}\` to ${to.join(", ")}.`;
+        return {
+          text: formatSwarmSnapshotMarkdown(snapshot, { headerNote }),
+          structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
+        };
+      }
+      if (action === "retry") {
+        const swarmId = await this.resolveSwarmId(args.swarmId);
+        const workers =
+          args.workers !== undefined && args.workers !== null
+            ? normalizeStringArrayArg(args.workers)
+            : undefined;
+        const text = typeof args.text === "string" && args.text.trim() ? args.text.trim() : undefined;
+        const snapshot = await retryFailedWorkers(
+          swarmId,
+          { workers, text },
+          process.env
+        );
+        const headerNote =
+          workers && workers.length > 0
+            ? `Retried failed worker(s): ${workers.map((w) => `@${w.replace(/^@/, "")}`).join(", ")}.`
+            : "Retried failed worker(s).";
         return {
           text: formatSwarmSnapshotMarkdown(snapshot, { headerNote }),
           structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
@@ -1613,8 +1669,12 @@ class MagpieMcpServer {
         { from: "user", to, kind, text },
         process.env
       );
-      const replyText =
-        swarm.status !== "running"
+      const isFailedAllBroadcast =
+        swarm.status === "failed" &&
+        to.some((recipient) => recipient.toLowerCase() === "@all");
+      const replyText = isFailedAllBroadcast
+        ? `Posted ${kind} to ${to.join(", ")} in ${swarmId}. Broadcast @all does not wake completed workers on a failed swarm; use action="retry" to recover failed workers.`
+        : swarm.status !== "running"
           ? `Posted ${kind} to ${to.join(", ")} in ${swarmId}, but swarm is ${swarm.status} and no live worker is running to process this message.`
           : `Posted ${kind} to ${to.join(", ")} in ${swarmId}.`;
       return {
@@ -2028,7 +2088,7 @@ class MagpieMcpServer {
           capabilities: { tools: {}, resources: {} },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
           instructions:
-            "Use magpie_swarm (DAG phases, inter-worker @mention board, optional isolatedWorktree, MCP App UI), magpie_swarm_control (status/board/send/list/stop/merge), open_magpie_swarm (interactive Swarm Board UI), or magpie_agent_task directly on Turn 1 without reading SKILL.md or schema files. Omit reasoningEffort and serviceTier unless explicitly requested."
+            "Use magpie_swarm (DAG phases, inter-worker @mention board, optional isolatedWorktree, MCP App UI), magpie_swarm_control (status/board/send/retry/list/stop/merge), open_magpie_swarm (interactive Swarm Board UI), or magpie_agent_task directly on Turn 1 without reading SKILL.md or schema files. Omit reasoningEffort and serviceTier unless explicitly requested."
         });
         return;
       }

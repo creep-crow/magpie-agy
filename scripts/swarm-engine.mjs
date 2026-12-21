@@ -33,6 +33,8 @@ const VALID_KINDS = new Set([
 const DEFAULT_MAX_WAKEUPS = 6;
 const DEFAULT_MAX_BOARD_MESSAGES = 80;
 const DEFAULT_WAIT_TIMEOUT_SEC = 480;
+const DEFAULT_PROGRESS_PERSIST_INTERVAL_MS = 1000;
+const TERMINAL_SWARM_STATUSES = new Set(["completed", "failed", "stopped"]);
 
 // In-memory store for live/recently created swarms
 const activeSwarms = new Map();
@@ -67,14 +69,38 @@ function buildSwarmSummaryFromRuntime(runtime) {
   };
 }
 
+function hasSameStructuralSummary(a, b) {
+  if (!a || !b) return false;
+  return (
+    a.swarmId === b.swarmId &&
+    a.title === b.title &&
+    a.status === b.status &&
+    a.workerCount === b.workerCount &&
+    a.doneCount === b.doneCount &&
+    a.boardCount === b.boardCount &&
+    a.createdAt === b.createdAt &&
+    a.workspaceRoot === b.workspaceRoot
+  );
+}
+
 const swarmIndex = createMetadataIndex({ extractSummary: extractSwarmSummary });
 
-async function persistSwarmSnapshot(filePath, snap) {
+async function persistSwarmSnapshot(filePath, snap, { runtime = null, forceIndex = true } = {}) {
   await writeJsonAtomic(filePath, snap);
   try {
     const summary = extractSwarmSummary(snap);
-    if (summary) {
+    if (!summary) return;
+    const isTerminal = TERMINAL_SWARM_STATUSES.has(summary.status);
+    const shouldUpsert =
+      forceIndex ||
+      isTerminal ||
+      !runtime ||
+      !hasSameStructuralSummary(runtime._lastIndexedSummary, summary);
+    if (shouldUpsert) {
       await swarmIndex.upsert(path.dirname(filePath), path.basename(filePath), summary);
+      if (runtime) {
+        runtime._lastIndexedSummary = summary;
+      }
     }
   } catch {
     // Non-fatal index error should not block swarm operations; next list call self-heals
@@ -407,26 +433,104 @@ function buildSnapshot(runtime) {
   };
 }
 
-function schedulePersist(runtime) {
-  bumpRevision(runtime);
-  runtime.updatedAt = new Date().toISOString();
-  runtime._persistDirty = true;
+function clearPersistTimer(runtime) {
+  if (runtime._persistTimer) {
+    clearTimeout(runtime._persistTimer);
+    runtime._persistTimer = null;
+  }
+}
+
+function resolvePersistThrottleMs(runtime, minIntervalMs) {
+  const candidate =
+    minIntervalMs !== undefined
+      ? minIntervalMs
+      : runtime?.persistThrottleMs !== undefined
+        ? runtime.persistThrottleMs
+        : DEFAULT_PROGRESS_PERSIST_INTERVAL_MS;
+  const num = Number(candidate);
+  if (!Number.isFinite(num) || num < 0) return DEFAULT_PROGRESS_PERSIST_INTERVAL_MS;
+  return num;
+}
+
+function scheduleThrottledTimer(runtime, delayMs, intervalMs) {
+  if (runtime._persistTimer) return;
+  const safeDelay = Math.max(1, Math.ceil(delayMs));
+  runtime._persistTimer = setTimeout(() => {
+    runtime._persistTimer = null;
+    if (runtime._persistDirty && !runtime._persistInFlight) {
+      void startPersistLoop(runtime, intervalMs);
+    }
+  }, safeDelay);
+  runtime._persistTimer.unref?.();
+}
+
+function startPersistLoop(runtime, intervalMs) {
   if (runtime._persistInFlight) return runtime._persistInFlight;
 
   runtime._persistInFlight = (async () => {
-    while (runtime._persistDirty) {
-      runtime._persistDirty = false;
-      const snap = buildSnapshot(runtime);
-      try {
-        await persistSwarmSnapshot(runtime.filePath, snap);
-      } catch {
-        // Non-fatal persistence error should not crash active swarm execution
+    try {
+      while (runtime._persistDirty) {
+        const forceIndex =
+          Boolean(runtime._persistForceIndex) || TERMINAL_SWARM_STATUSES.has(runtime.status);
+        runtime._persistDirty = false;
+        runtime._persistForceIndex = false;
+        runtime._lastPersistAtMs = Date.now();
+        const snap = buildSnapshot(runtime);
+        try {
+          await persistSwarmSnapshot(runtime.filePath, snap, { runtime, forceIndex });
+        } catch {
+          // Non-fatal persistence error should not crash active swarm execution
+        }
+
+        if (
+          runtime._persistDirty &&
+          !runtime._persistForceIndex &&
+          !TERMINAL_SWARM_STATUSES.has(runtime.status)
+        ) {
+          const effectiveInterval = resolvePersistThrottleMs(runtime, intervalMs);
+          const elapsed = Date.now() - (runtime._lastPersistAtMs || 0);
+          if (effectiveInterval > 0 && elapsed < effectiveInterval) {
+            scheduleThrottledTimer(runtime, effectiveInterval - elapsed, effectiveInterval);
+            break;
+          }
+        }
       }
+    } finally {
+      runtime._persistInFlight = null;
     }
-  })().finally(() => {
-    runtime._persistInFlight = null;
-  });
+  })();
   return runtime._persistInFlight;
+}
+
+function schedulePersist(runtime, options = {}) {
+  const throttled = Boolean(options?.throttled);
+  const intervalMs = resolvePersistThrottleMs(runtime, options?.minIntervalMs);
+
+  bumpRevision(runtime);
+  runtime.updatedAt = new Date().toISOString();
+  runtime._persistDirty = true;
+
+  if (!throttled) {
+    runtime._persistForceIndex = true;
+    clearPersistTimer(runtime);
+    return startPersistLoop(runtime, intervalMs);
+  }
+
+  if (runtime._persistInFlight) {
+    return runtime._persistInFlight;
+  }
+
+  if (intervalMs > 0) {
+    const lastAt = runtime._lastPersistAtMs || 0;
+    const elapsed = Date.now() - lastAt;
+    if (lastAt > 0 && elapsed < intervalMs) {
+      scheduleThrottledTimer(runtime, intervalMs - elapsed, intervalMs);
+      return Promise.resolve();
+    }
+  }
+
+  clearPersistTimer(runtime);
+  return startPersistLoop(runtime, intervalMs);
 }
 
 function appendBoardMessage(runtime, { from, to, kind, text }) {
@@ -1022,7 +1126,7 @@ async function executeWorkerJob(runtime, worker, reason) {
       skipAutoVerify: () => turnFlags.postedPeerRequest,
       onProgress: (stats) => {
         syncActorStatsToWorker(worker, stats);
-        schedulePersist(runtime);
+        schedulePersist(runtime, { throttled: true });
       }
     });
 
@@ -1250,6 +1354,12 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
   const waitTimeoutSec = Math.max(1, Math.min(3600, Number(params.waitTimeoutSec) || DEFAULT_WAIT_TIMEOUT_SEC));
   const maxBoardMessages = Math.max(10, Math.min(500, Number(params.maxBoardMessages) || DEFAULT_MAX_BOARD_MESSAGES));
   const autoMergeWorktrees = Boolean(params.autoMergeWorktrees);
+  const persistThrottleMs =
+    params.persistThrottleMs !== undefined &&
+    Number.isFinite(Number(params.persistThrottleMs)) &&
+    Number(params.persistThrottleMs) >= 0
+      ? Number(params.persistThrottleMs)
+      : DEFAULT_PROGRESS_PERSIST_INTERVAL_MS;
 
   // Normalize worker definitions and validate DAG upfront
   const workerStates = rawWorkers.map((spec, idx) => {
@@ -1413,8 +1523,13 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     completionPromise: null,
     completionSettled: false,
     resolveCompletion: null,
+    persistThrottleMs,
     _persistDirty: false,
-    _persistInFlight: null
+    _persistForceIndex: false,
+    _persistInFlight: null,
+    _persistTimer: null,
+    _lastPersistAtMs: 0,
+    _lastIndexedSummary: null
   };
 
   ensureCompletionDeferred(runtime);
@@ -1900,3 +2015,12 @@ export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env) {
     mergeResult
   };
 }
+
+export const _swarmPersistInternals = Object.freeze({
+  DEFAULT_PROGRESS_PERSIST_INTERVAL_MS,
+  hasSameStructuralSummary,
+  persistSwarmSnapshot,
+  schedulePersist,
+  finalizeSwarmIfIdle,
+  activeSwarms
+});

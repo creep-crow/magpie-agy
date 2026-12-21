@@ -5,6 +5,7 @@ import path from "node:path";
 import {
   getSessionsDir,
   isTosBlockedModel,
+  normalizeBlockedProviders,
   resolveRuntimeConfig
 } from "./config.mjs";
 import {
@@ -56,15 +57,7 @@ function computeApiKeyFingerprint(apiKey) {
 }
 
 function canonicalizeBlockedProviders(tosBlockedProviders) {
-  if (!Array.isArray(tosBlockedProviders)) return "[]";
-  const normalized = Array.from(
-    new Set(
-      tosBlockedProviders
-        .map((p) => String(p ?? "").trim().toLowerCase())
-        .filter(Boolean)
-    )
-  ).sort();
-  return JSON.stringify(normalized);
+  return JSON.stringify(normalizeBlockedProviders(tosBlockedProviders));
 }
 
 function getModelCacheKeys(cfg) {

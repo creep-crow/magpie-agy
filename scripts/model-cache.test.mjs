@@ -5,6 +5,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { DEFAULT_TOS_BLOCKED_PROVIDERS } from "./config.mjs";
 import { clearModelCache, fetchMagpieModels, invokeMagpieRaw } from "./magpie-client.mjs";
 
 function sha256Hex(value) {
@@ -421,4 +422,161 @@ test("invokeMagpieRaw fallback metadata lookup uses caller-isolated modelCache e
 
   assert.equal(cheapRes.estimatedCostUsd, 0.1);
   assert.equal(expensiveRes.estimatedCostUsd, 10);
+});
+
+test("cold and warm cache return identical models in both call orders for whitespace/case-variant tosBlockedProviders", async (t) => {
+  let requestCount = 0;
+  const gw = await startMockGateway((_req, res) => {
+    requestCount++;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        data: [
+          { id: "codex/gpt-6.2-sol", owned_by: "codex" },
+          { id: "cpa/claude-opus-5-5", owned_by: "cpa" },
+          { id: "agy/native-model", owned_by: "agy" }
+        ]
+      })
+    );
+  });
+  t.after(() => gw.close());
+
+  const paddedUppercaseCfg = makeConfig({
+    baseUrl: gw.baseUrl,
+    apiKey: "norm-order-key",
+    tosBlockedProviders: [" CPA ", " AGY ", "cpa"]
+  });
+  const canonicalLowercaseCfg = makeConfig({
+    baseUrl: gw.baseUrl,
+    apiKey: "norm-order-key",
+    tosBlockedProviders: ["agy", "cpa"]
+  });
+
+  // Order 1: cold padded uppercase -> warm canonical lowercase -> cold canonical lowercase
+  clearModelCache();
+  requestCount = 0;
+  const order1Cold = await fetchMagpieModels({ config: paddedUppercaseCfg });
+  assert.equal(order1Cold.cached, false);
+  assert.deepEqual(order1Cold.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
+  assert.deepEqual(order1Cold.blockedModels.map((m) => m.id), ["cpa/claude-opus-5-5", "agy/native-model"]);
+  assert.equal(requestCount, 1);
+
+  const order1Warm = await fetchMagpieModels({ config: canonicalLowercaseCfg });
+  assert.equal(order1Warm.cached, true);
+  assert.equal(order1Warm.cacheMode, "memory-fresh");
+  assert.deepEqual(order1Warm.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
+  assert.deepEqual(order1Warm.blockedModels.map((m) => m.id), ["cpa/claude-opus-5-5", "agy/native-model"]);
+  assert.equal(requestCount, 1);
+
+  clearModelCache();
+  const order1FreshCanonical = await fetchMagpieModels({ config: canonicalLowercaseCfg });
+  assert.equal(order1FreshCanonical.cached, false);
+  assert.deepEqual(
+    order1FreshCanonical.allowedModels.map((m) => m.id),
+    order1Warm.allowedModels.map((m) => m.id)
+  );
+  assert.deepEqual(
+    order1FreshCanonical.blockedModels.map((m) => m.id),
+    order1Warm.blockedModels.map((m) => m.id)
+  );
+  assert.equal(requestCount, 2);
+
+  // Order 2: cold canonical lowercase -> warm padded uppercase -> cold padded uppercase
+  clearModelCache();
+  requestCount = 0;
+  const order2Cold = await fetchMagpieModels({ config: canonicalLowercaseCfg });
+  assert.equal(order2Cold.cached, false);
+  assert.deepEqual(order2Cold.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
+  assert.deepEqual(order2Cold.blockedModels.map((m) => m.id), ["cpa/claude-opus-5-5", "agy/native-model"]);
+  assert.equal(requestCount, 1);
+
+  const order2Warm = await fetchMagpieModels({ config: paddedUppercaseCfg });
+  assert.equal(order2Warm.cached, true);
+  assert.equal(order2Warm.cacheMode, "memory-fresh");
+  assert.deepEqual(order2Warm.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
+  assert.deepEqual(order2Warm.blockedModels.map((m) => m.id), ["cpa/claude-opus-5-5", "agy/native-model"]);
+  assert.equal(requestCount, 1);
+
+  clearModelCache();
+  const order2FreshPadded = await fetchMagpieModels({ config: paddedUppercaseCfg });
+  assert.equal(order2FreshPadded.cached, false);
+  assert.deepEqual(
+    order2FreshPadded.allowedModels.map((m) => m.id),
+    order2Warm.allowedModels.map((m) => m.id)
+  );
+  assert.deepEqual(
+    order2FreshPadded.blockedModels.map((m) => m.id),
+    order2Warm.blockedModels.map((m) => m.id)
+  );
+  assert.equal(requestCount, 2);
+});
+
+test("omitted tosBlockedProviders uses DEFAULT_TOS_BLOCKED_PROVIDERS consistently and never collides with explicit empty list", async (t) => {
+  let requestCount = 0;
+  const gw = await startMockGateway((_req, res) => {
+    requestCount++;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        data: [
+          { id: "codex/gpt-6.2-sol", owned_by: "codex" },
+          { id: "agy/native-model", owned_by: "agy" }
+        ]
+      })
+    );
+  });
+  t.after(() => gw.close());
+
+  const omittedCfg = makeConfig({
+    baseUrl: gw.baseUrl,
+    apiKey: "default-policy-key",
+    tosBlockedProviders: undefined
+  });
+  const explicitDefaultCfg = makeConfig({
+    baseUrl: gw.baseUrl,
+    apiKey: "default-policy-key",
+    tosBlockedProviders: [...DEFAULT_TOS_BLOCKED_PROVIDERS]
+  });
+  const emptyCfg = makeConfig({
+    baseUrl: gw.baseUrl,
+    apiKey: "default-policy-key",
+    tosBlockedProviders: []
+  });
+
+  // Order 1: omitted -> explicit empty -> explicit default
+  clearModelCache();
+  requestCount = 0;
+  const omittedRes1 = await fetchMagpieModels({ config: omittedCfg });
+  assert.equal(omittedRes1.cached, false);
+  assert.deepEqual(omittedRes1.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
+  assert.deepEqual(omittedRes1.blockedModels.map((m) => m.id), ["agy/native-model"]);
+  assert.equal(requestCount, 1);
+
+  const emptyRes1 = await fetchMagpieModels({ config: emptyCfg });
+  assert.equal(emptyRes1.cached, false);
+  assert.deepEqual(emptyRes1.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol", "agy/native-model"]);
+  assert.deepEqual(emptyRes1.blockedModels.map((m) => m.id), []);
+  assert.equal(requestCount, 2);
+
+  const explicitDefaultRes1 = await fetchMagpieModels({ config: explicitDefaultCfg });
+  assert.equal(explicitDefaultRes1.cached, true);
+  assert.equal(explicitDefaultRes1.cacheMode, "memory-fresh");
+  assert.deepEqual(explicitDefaultRes1.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
+  assert.deepEqual(explicitDefaultRes1.blockedModels.map((m) => m.id), ["agy/native-model"]);
+  assert.equal(requestCount, 2);
+
+  // Order 2: explicit empty -> omitted
+  clearModelCache();
+  requestCount = 0;
+  const emptyRes2 = await fetchMagpieModels({ config: emptyCfg });
+  assert.equal(emptyRes2.cached, false);
+  assert.deepEqual(emptyRes2.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol", "agy/native-model"]);
+  assert.deepEqual(emptyRes2.blockedModels.map((m) => m.id), []);
+  assert.equal(requestCount, 1);
+
+  const omittedRes2 = await fetchMagpieModels({ config: omittedCfg });
+  assert.equal(omittedRes2.cached, false);
+  assert.deepEqual(omittedRes2.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
+  assert.deepEqual(omittedRes2.blockedModels.map((m) => m.id), ["agy/native-model"]);
+  assert.equal(requestCount, 2);
 });

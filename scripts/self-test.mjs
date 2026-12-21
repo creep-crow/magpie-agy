@@ -463,6 +463,7 @@ async function main() {
       "magpie_ui_get_swarm",
       "magpie_ui_post_message",
       "magpie_ui_stop_swarm",
+      "magpie_ui_retry_swarm",
       "magpie_ui_merge_worktrees",
       "magpie_ui_start_swarm",
     ];
@@ -500,9 +501,26 @@ async function main() {
       );
     }
     assert.equal(
+      toolMap.get("magpie_swarm_control")?.inputSchema?.properties?.cleanupWorktrees?.type,
+      "boolean",
+      "magpie_swarm_control must declare boolean cleanupWorktrees property",
+    );
+    assert.equal(
       toolMap.get("magpie_ui_stop_swarm")?.inputSchema?.properties?.cleanupWorktrees?.type,
       "boolean",
       "magpie_ui_stop_swarm must declare boolean cleanupWorktrees property",
+    );
+    const uiRetrySchema = toolMap.get("magpie_ui_retry_swarm")?.inputSchema || {};
+    assert.deepEqual(uiRetrySchema.required, ["swarmId"], "magpie_ui_retry_swarm must require swarmId");
+    assert.equal(
+      uiRetrySchema.properties?.workers?.type,
+      "array",
+      "magpie_ui_retry_swarm must declare array workers property",
+    );
+    assert.equal(
+      uiRetrySchema.properties?.text?.type,
+      "string",
+      "magpie_ui_retry_swarm must declare string text property",
     );
 
     const uiGetSchemaProps = toolMap.get("magpie_ui_get_swarm")?.inputSchema?.properties || {};
@@ -1094,6 +1112,8 @@ async function main() {
         ],
         ["swarm", ["--spec", "--background", "--bg", "--json"]],
         ["swarm-status", ["--id", "--swarm", "--board", "--since", "--json"]],
+        ["swarm-retry", ["--id", "--swarm", "--workers", "--worker", "--text", "--json"]],
+        ["swarm-stop", ["--id", "--swarm", "--keep-worktrees", "--json"]],
         ["doctor", ["--json"]],
       ];
       for (const [sub, expectedFlags] of subHelpChecks) {

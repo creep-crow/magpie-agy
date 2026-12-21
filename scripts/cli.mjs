@@ -385,6 +385,39 @@ export const CLI_COMMANDS = [
     ],
   },
   {
+    name: "swarm-retry",
+    summary: "Retry failed workers in a live failed swarm without re-running completed workers.",
+    positionals: {
+      name: "[swarmId]",
+      multiple: false,
+      optional: true,
+      description: "Optional swarm ID (defaults to the most recent swarm).",
+    },
+    options: [
+      {
+        name: "id",
+        aliases: ["swarm"],
+        type: "string",
+        placeholder: "<swarmId>",
+        description: "Target swarm ID.",
+      },
+      {
+        name: "workers",
+        aliases: ["worker"],
+        type: "string",
+        multiple: true,
+        placeholder: "<name[,name...]>",
+        description: "Optional failed worker name(s) to retry (repeatable or comma-separated).",
+      },
+      {
+        name: "text",
+        type: "string",
+        placeholder: "<note>",
+        description: "Optional board note to attach when retrying failed workers.",
+      },
+    ],
+  },
+  {
     name: "swarm-stop",
     summary: "Request cancellation of a running swarm.",
     positionals: {
@@ -400,6 +433,11 @@ export const CLI_COMMANDS = [
         type: "string",
         placeholder: "<swarmId>",
         description: "Target swarm ID.",
+      },
+      {
+        name: "keep-worktrees",
+        type: "boolean",
+        description: "Preserve unmerged isolated git worktrees when stopping.",
       },
     ],
   },
@@ -738,13 +776,39 @@ async function resolveToolInvocation(parsed) {
     };
   }
 
-  if (command === "swarm-stop") {
+  if (command === "swarm-retry") {
+    const workerList = [];
+    if (Array.isArray(opts.workers)) {
+      for (const entry of opts.workers) {
+        for (const part of String(entry || "").split(",")) {
+          const clean = part.trim();
+          if (clean) workerList.push(clean);
+        }
+      }
+    }
+    const toolArgs = {
+      action: "retry",
+      swarmId: opts.id ?? positionals[0],
+    };
+    if (workerList.length > 0) toolArgs.workers = workerList;
+    if (opts.text !== undefined) toolArgs.text = opts.text;
     return {
       toolName: "magpie_swarm_control",
-      toolArgs: {
-        action: "stop",
-        swarmId: opts.id ?? positionals[0],
-      },
+      toolArgs,
+    };
+  }
+
+  if (command === "swarm-stop") {
+    const toolArgs = {
+      action: "stop",
+      swarmId: opts.id ?? positionals[0],
+    };
+    if (opts["keep-worktrees"]) {
+      toolArgs.cleanupWorktrees = false;
+    }
+    return {
+      toolName: "magpie_swarm_control",
+      toolArgs,
     };
   }
 

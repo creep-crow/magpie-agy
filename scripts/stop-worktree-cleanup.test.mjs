@@ -13,6 +13,7 @@ import {
   getMagpieSwarmSnapshot,
   getMagpieSwarmDeltaSnapshot
 } from "./swarm-engine.mjs";
+import { createWorkerWorktree } from "./worktree-manager.mjs";
 import { MagpieMcpServer } from "./mcp-server.mjs";
 import { runSwarmUiClonePermissionsRegressionTest } from "./ui-a11y-test.mjs";
 
@@ -28,7 +29,59 @@ function runGit(args, cwd) {
   });
 }
 
-async function createMockGateway() {
+function listSwarmBranches(repoDir) {
+  return runGit(["branch", "--list", "magpie-swarm/*"], repoDir)
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\*?\s+/, "").trim())
+    .filter(Boolean);
+}
+
+function listWorktreePaths(repoDir) {
+  return runGit(["worktree", "list", "--porcelain"], repoDir)
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("worktree "))
+    .map((line) => path.resolve(line.slice("worktree ".length).trim()));
+}
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function waitForCondition(checkFn, timeoutMs = 10_000, description = "condition") {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await checkFn();
+    if (value) return value;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Timed out waiting for ${description}`);
+}
+
+async function initTempGitRepo(prefix) {
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), prefix));
+  const repoDir = path.join(tmpRoot, "repo");
+  const dataDir = path.join(tmpRoot, "data");
+  await fsp.mkdir(repoDir, { recursive: true });
+  await fsp.mkdir(dataDir, { recursive: true });
+
+  runGit(["init"], repoDir);
+  runGit(["config", "user.email", "test@magpie.local"], repoDir);
+  runGit(["config", "user.name", "Magpie Test"], repoDir);
+  runGit(["config", "core.autocrlf", "false"], repoDir);
+  await fsp.writeFile(path.join(repoDir, "README.md"), "# test\n", "utf8");
+  runGit(["add", "."], repoDir);
+  runGit(["commit", "-m", "init"], repoDir);
+
+  return { tmpRoot, repoDir, dataDir };
+}
+
+async function createMockGateway({ onCompletionRequest } = {}) {
   const server = http.createServer((req, res) => {
     if (req.url && req.url.includes("/v1/models")) {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -45,6 +98,9 @@ async function createMockGateway() {
         })
       );
       return;
+    }
+    if (typeof onCompletionRequest === "function") {
+      onCompletionRequest(req);
     }
     // Keep completion requests open until aborted by stopMagpieSwarm
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -426,4 +482,257 @@ test("swarm snapshots and delta snapshots persist explicit per-worker allowWrite
 
 test("UI clone swarm preserves explicit permissions and never escalates on read-only, mixed, legacy, or verifyResult snapshots", async () => {
   await runSwarmUiClonePermissionsRegressionTest();
+});
+
+test("immediate stop during worktree creation drains worker and leaves zero worktrees or magpie-swarm/* branches", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-stop-immediate-");
+  const gateway = await createMockGateway();
+
+  try {
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key"
+    };
+
+    const { swarmId } = await startMagpieSwarm(
+      {
+        title: "Immediate Stop Worktree Race Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: true,
+        workers: [{ name: "worker-a", task: "Edit file A", isolatedWorktree: true }]
+      },
+      env
+    );
+
+    const stopped = await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: true });
+
+    assert.equal(stopped.status, "stopped");
+    assert.equal(stopped.worktreesCleanedUp, true);
+    assert.deepEqual(stopped.worktreeCleanupErrors, []);
+    assert.equal(stopped.workers[0].worktreePath, null);
+    assert.equal(stopped.workers[0].status, "stopped");
+
+    const swarmWorktreeParent = path.join(dataDir, "worktrees", swarmId);
+    assert.equal(fs.existsSync(swarmWorktreeParent), false);
+    assert.deepEqual(listSwarmBranches(repoDir), []);
+    assert.equal(listWorktreePaths(repoDir).length, 1);
+
+    const diskSnap = JSON.parse(
+      await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8")
+    );
+    assert.equal(diskSnap.status, "stopped");
+    assert.equal(diskSnap.worktreesCleanedUp, true);
+    assert.deepEqual(diskSnap.worktreeCleanupErrors, []);
+    assert.equal(diskSnap.workers[0].worktreePath, null);
+  } finally {
+    await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("immediate stop with cleanupWorktrees=false preserves worktree and branch, and subsequent cleanup removes them", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-stop-preserve-");
+  const gateway = await createMockGateway();
+
+  try {
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key"
+    };
+
+    const { swarmId } = await startMagpieSwarm(
+      {
+        title: "Immediate Safe Stop Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: true,
+        workers: [{ name: "worker-preserve", task: "Edit file A", isolatedWorktree: true }]
+      },
+      env
+    );
+
+    const stopped = await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: false });
+
+    assert.equal(stopped.status, "stopped");
+    assert.equal(stopped.worktreesCleanedUp, false);
+    assert.deepEqual(stopped.worktreeCleanupErrors, []);
+    const wtPath = stopped.workers[0].worktreePath;
+    assert.ok(wtPath && fs.existsSync(wtPath), `Expected preserved worktree at ${wtPath}`);
+    assert.equal(listSwarmBranches(repoDir).length, 1);
+
+    const diskSnap = JSON.parse(
+      await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8")
+    );
+    assert.equal(diskSnap.worktreesCleanedUp, false);
+    assert.equal(diskSnap.workers[0].worktreePath, wtPath);
+
+    // Follow-up cleanup removes the preserved worktree and branch cleanly
+    const cleaned = await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: true });
+    assert.equal(cleaned.worktreesCleanedUp, true);
+    assert.deepEqual(cleaned.worktreeCleanupErrors, []);
+    assert.equal(cleaned.workers[0].worktreePath, null);
+    assert.equal(fs.existsSync(wtPath), false);
+    assert.deepEqual(listSwarmBranches(repoDir), []);
+    assert.equal(listWorktreePaths(repoDir).length, 1);
+  } finally {
+    await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("mid-turn stop aborts in-flight worker turn, drains cleanly, and removes worktree and branch", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-stop-midturn-");
+  const completionStarted = createDeferred();
+  const gateway = await createMockGateway({
+    onCompletionRequest: () => completionStarted.resolve()
+  });
+
+  try {
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key"
+    };
+
+    const { swarmId } = await startMagpieSwarm(
+      {
+        title: "Mid-Turn Stop Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: true,
+        workers: [{ name: "worker-mid", task: "Edit file A", isolatedWorktree: true }]
+      },
+      env
+    );
+
+    await completionStarted.promise;
+    const runningSnap = await getMagpieSwarmSnapshot(swarmId, env);
+    const wtPath = runningSnap.workers[0].worktreePath;
+    assert.ok(wtPath && fs.existsSync(wtPath));
+
+    const stopped = await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: true });
+
+    assert.equal(stopped.status, "stopped");
+    assert.equal(stopped.worktreesCleanedUp, true);
+    assert.deepEqual(stopped.worktreeCleanupErrors, []);
+    assert.equal(stopped.workers[0].worktreePath, null);
+    assert.equal(fs.existsSync(wtPath), false);
+    assert.deepEqual(listSwarmBranches(repoDir), []);
+    assert.equal(listWorktreePaths(repoDir).length, 1);
+  } finally {
+    await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("drain timeout returns worktreesCleanedUp=false with descriptive error and late worker cleans up its own worktree on exit", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-stop-drain-timeout-");
+  const fastCompletionStarted = createDeferred();
+  const slowWorktreeCreated = createDeferred();
+  const releaseSlowWorktree = createDeferred();
+  let slowWorktreePath = null;
+  let fastWorktreePath = null;
+
+  const gateway = await createMockGateway({
+    onCompletionRequest: () => fastCompletionStarted.resolve()
+  });
+
+  try {
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key"
+    };
+
+    const { swarmId } = await startMagpieSwarm(
+      {
+        title: "Drain Timeout Recovery Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: true,
+        workers: [
+          { name: "worker_fast", task: "Edit file A", isolatedWorktree: true },
+          { name: "worker_slow", task: "Edit file B", isolatedWorktree: true }
+        ],
+        _createWorkerWorktree: async (args) => {
+          const wt = await createWorkerWorktree(args);
+          if (args.workerName === "worker_fast") {
+            fastWorktreePath = wt.worktreePath;
+            return wt;
+          }
+          slowWorktreePath = wt.worktreePath;
+          slowWorktreeCreated.resolve();
+          await releaseSlowWorktree.promise;
+          return wt;
+        }
+      },
+      env
+    );
+
+    await Promise.all([fastCompletionStarted.promise, slowWorktreeCreated.promise]);
+    assert.ok(fastWorktreePath && fs.existsSync(fastWorktreePath));
+    assert.ok(slowWorktreePath && fs.existsSync(slowWorktreePath));
+
+    const stopped = await stopMagpieSwarm(swarmId, env, {
+      cleanupWorktrees: true,
+      drainTimeoutMs: 250
+    });
+
+    assert.equal(stopped.status, "stopped");
+    assert.equal(stopped.worktreesCleanedUp, false);
+    assert.ok(
+      stopped.worktreeCleanupErrors.some(
+        (e) => e.includes("@worker_slow") && e.includes("drain timeout")
+      ),
+      `Expected descriptive drain timeout error, got: ${JSON.stringify(stopped.worktreeCleanupErrors)}`
+    );
+    // Idle worker_fast worktree was cleaned up, while active worker_slow was not raced
+    assert.equal(stopped.workers.find((w) => w.name === "worker_fast")?.worktreePath, null);
+    assert.equal(fs.existsSync(fastWorktreePath), false);
+    assert.equal(fs.existsSync(slowWorktreePath), true);
+
+    // Unblock worker_slow and verify it cleans up its own worktree and branch upon exit
+    releaseSlowWorktree.resolve();
+
+    const recovered = await waitForCondition(async () => {
+      const snap = await getMagpieSwarmSnapshot(swarmId, env);
+      return snap && snap.worktreesCleanedUp === true ? snap : null;
+    }, 10_000, "late worker self-cleanup");
+
+    assert.equal(recovered.worktreesCleanedUp, true);
+    assert.deepEqual(recovered.worktreeCleanupErrors, []);
+    assert.equal(recovered.workers.find((w) => w.name === "worker_slow")?.worktreePath, null);
+    assert.equal(fs.existsSync(slowWorktreePath), false);
+    assert.equal(fs.existsSync(path.join(dataDir, "worktrees", swarmId)), false);
+    assert.deepEqual(listSwarmBranches(repoDir), []);
+    assert.equal(listWorktreePaths(repoDir).length, 1);
+
+    // Verify persisted disk snapshot reflects full recovery
+    const diskSnap = await waitForCondition(async () => {
+      const raw = await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8");
+      const parsed = JSON.parse(raw);
+      return parsed.worktreesCleanedUp === true ? parsed : null;
+    }, 10_000, "persisted recovery snapshot");
+    assert.deepEqual(diskSnap.worktreeCleanupErrors, []);
+    assert.equal(diskSnap.workers.find((w) => w.name === "worker_slow")?.worktreePath, null);
+  } finally {
+    releaseSlowWorktree.resolve();
+    await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
 });

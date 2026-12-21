@@ -15,7 +15,8 @@ import {
 import {
   _swarmPersistInternals,
   mergeMagpieSwarmWorktrees,
-  startMagpieSwarm
+  startMagpieSwarm,
+  stopMagpieSwarm
 } from "./swarm-engine.mjs";
 
 function runGitSync(args, cwd) {
@@ -611,5 +612,423 @@ test("snapshotWorkerWorktree and createWorkerWorktree block symlinks and preserv
     await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(outsideDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("staged linear DAG separates baseCommit from mainBaseCommit and protects concurrently updated main files", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-stage-main-drift-linear-");
+  const stepCounts = new Map();
+  let mainAdvanced = false;
+  let worktreesToCleanup = [];
+
+  try {
+    await fsp.writeFile(path.join(repoDir, "shared.txt"), "main-v0\n", "utf8");
+    await fsp.writeFile(path.join(repoDir, "unrelated.txt"), "unrelated-v0\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "baseline files"], repoDir);
+    const initialMainHead = runGitSync(["rev-parse", "HEAD"], repoDir);
+
+    const gateway = await startScriptedGateway(async ({ workerName }) => {
+      const step = (stepCounts.get(workerName) || 0) + 1;
+      stepCounts.set(workerName, step);
+
+      if (workerName === "producer") {
+        if (step === 1) {
+          return makeToolCallResponse([
+            { name: "write_file", arguments: { path: "shared.txt", content: "producer-v1\n" } },
+            { name: "write_file", arguments: { path: "artifact.txt", content: "from-producer\n" } }
+          ]);
+        }
+        return makeToolCallResponse([
+          { name: "finish_task", arguments: { summary: "Producer done" } }
+        ]);
+      }
+
+      if (workerName === "editor") {
+        if (step === 1) {
+          // Advance main concurrently while the staged downstream worker is running
+          if (!mainAdvanced) {
+            mainAdvanced = true;
+            await fsp.writeFile(path.join(repoDir, "shared.txt"), "main-v1-concurrent\n", "utf8");
+            await fsp.writeFile(path.join(repoDir, "unrelated.txt"), "unrelated-v1-main\n", "utf8");
+            runGitSync(["add", "shared.txt", "unrelated.txt"], repoDir);
+            runGitSync(["commit", "-m", "concurrent main update"], repoDir);
+          }
+          return makeToolCallResponse([
+            { name: "write_file", arguments: { path: "shared.txt", content: "editor-v2\n" } },
+            { name: "write_file", arguments: { path: "downstream.txt", content: "from-editor\n" } }
+          ]);
+        }
+        return makeToolCallResponse([
+          { name: "finish_task", arguments: { summary: "Editor done" } }
+        ]);
+      }
+
+      return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Done" } }]);
+    });
+
+    try {
+      const baseEnv = { ...process.env, PLUGIN_DATA: dataDir };
+      const res = await startMagpieSwarm(
+        {
+          title: "Staged Linear Main Drift",
+          model: "mock/test-model",
+          endpoint: "chat",
+          workspaceRoot: repoDir,
+          isolatedWorktree: true,
+          autoMergeWorktrees: false,
+          configOverrides: { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" },
+          workers: [
+            { name: "producer", role: "author", allowWrite: true, task: "Edit shared.txt and create artifact.txt" },
+            { name: "editor", role: "author", allowWrite: true, dependsOn: ["producer"], task: "Edit shared.txt and create downstream.txt" }
+          ]
+        },
+        baseEnv
+      );
+
+      assert.equal(res.snapshot.status, "completed");
+      const producerSnap = res.snapshot.workers.find((w) => w.name === "producer");
+      const editorSnap = res.snapshot.workers.find((w) => w.name === "editor");
+      worktreesToCleanup = res.snapshot.workers
+        .filter((w) => w.worktreePath)
+        .map((w) => ({ worktreePath: w.worktreePath, branch: w.branch }));
+
+      // Staged downstream worker distinguishes its staged start commit (baseCommit) from main's original baseline (mainBaseCommit)
+      assert.equal(producerSnap.baseCommit, initialMainHead);
+      assert.equal(producerSnap.mainBaseCommit, initialMainHead);
+      assert.notEqual(producerSnap.snapshotCommit, initialMainHead);
+      assert.equal(editorSnap.baseCommit, producerSnap.snapshotCommit);
+      assert.equal(editorSnap.mainBaseCommit, initialMainHead);
+
+      // Simulate cold-start merge from persisted disk snapshot
+      _swarmPersistInternals.activeSwarms.delete(res.swarmId);
+      const { mergeResult } = await mergeMagpieSwarmWorktrees(res.swarmId, baseEnv);
+
+      assert.equal(mergeResult.ok, false);
+      assert.deepEqual(mergeResult.conflicts, [
+        { file: "shared.txt", reason: "main-advanced", workers: ["editor"] }
+      ]);
+      assert.deepEqual(mergeResult.filesApplied, ["artifact.txt", "downstream.txt"]);
+
+      // Concurrent main updates must NOT be overwritten
+      assert.equal(await fsp.readFile(path.join(repoDir, "shared.txt"), "utf8"), "main-v1-concurrent\n");
+      assert.equal(await fsp.readFile(path.join(repoDir, "unrelated.txt"), "utf8"), "unrelated-v1-main\n");
+      // Non-conflicting staged files are applied cleanly
+      assert.equal(await fsp.readFile(path.join(repoDir, "artifact.txt"), "utf8"), "from-producer\n");
+      assert.equal(await fsp.readFile(path.join(repoDir, "downstream.txt"), "utf8"), "from-editor\n");
+      // Conflicted worktrees remain intact on disk
+      assert.equal(fs.existsSync(editorSnap.worktreePath), true);
+    } finally {
+      await gateway.close();
+    }
+  } finally {
+    if (worktreesToCleanup.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees: worktreesToCleanup }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("staged fan-in DAG roots on common upstream mainBaseCommit and protects files updated on main before fan-in starts", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-stage-main-drift-fanin-");
+  const worktrees = [];
+
+  try {
+    await fsp.writeFile(path.join(repoDir, "shared.txt"), "main-v0\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "baseline"], repoDir);
+    const initialMainHead = runGitSync(["rev-parse", "HEAD"], repoDir);
+
+    const wtLeft = await createWorkerWorktree({
+      swarmId: "swarm-fanin-drift",
+      workerName: "left",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    worktrees.push(wtLeft);
+    const wtRight = await createWorkerWorktree({
+      swarmId: "swarm-fanin-drift",
+      workerName: "right",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    worktrees.push(wtRight);
+
+    await fsp.writeFile(path.join(wtLeft.worktreePath, "left.txt"), "left-ok\n", "utf8");
+    await fsp.writeFile(path.join(wtLeft.worktreePath, "shared.txt"), "left-v1\n", "utf8");
+    await fsp.writeFile(path.join(wtRight.worktreePath, "right.txt"), "right-ok\n", "utf8");
+
+    const snapLeft = await snapshotWorkerWorktree({
+      worktreePath: wtLeft.worktreePath,
+      baseCommit: wtLeft.baseCommit,
+      workerName: "left"
+    });
+    const snapRight = await snapshotWorkerWorktree({
+      worktreePath: wtRight.worktreePath,
+      baseCommit: wtRight.baseCommit,
+      workerName: "right"
+    });
+
+    // Advance main on shared.txt BEFORE the fan-in worker is even created
+    await fsp.writeFile(path.join(repoDir, "shared.txt"), "main-v1-before-fanin\n", "utf8");
+    runGitSync(["add", "shared.txt"], repoDir);
+    runGitSync(["commit", "-m", "main advanced shared.txt"], repoDir);
+    const advancedMainHead = runGitSync(["rev-parse", "HEAD"], repoDir);
+    assert.notEqual(advancedMainHead, initialMainHead);
+
+    const wtFanIn = await createWorkerWorktree({
+      swarmId: "swarm-fanin-drift",
+      workerName: "integrator",
+      workspaceRoot: repoDir,
+      dataDir,
+      upstreamWorktrees: [
+        {
+          name: "left",
+          worktreePath: wtLeft.worktreePath,
+          baseCommit: wtLeft.baseCommit,
+          mainBaseCommit: wtLeft.mainBaseCommit,
+          snapshotCommit: snapLeft.snapshotCommit,
+          dependsOn: []
+        },
+        {
+          name: "right",
+          worktreePath: wtRight.worktreePath,
+          baseCommit: wtRight.baseCommit,
+          mainBaseCommit: wtRight.mainBaseCommit,
+          snapshotCommit: snapRight.snapshotCommit,
+          dependsOn: []
+        }
+      ]
+    });
+    worktrees.push(wtFanIn);
+
+    // Fan-in baseCommit is the combined staged commit, while mainBaseCommit remains initialMainHead (NOT advancedMainHead)
+    assert.notEqual(wtFanIn.baseCommit, initialMainHead);
+    assert.notEqual(wtFanIn.baseCommit, advancedMainHead);
+    assert.equal(wtFanIn.mainBaseCommit, initialMainHead);
+
+    await fsp.writeFile(path.join(wtFanIn.worktreePath, "shared.txt"), "integrator-v2\n", "utf8");
+    await fsp.writeFile(path.join(wtFanIn.worktreePath, "summary.txt"), "integrated\n", "utf8");
+    await snapshotWorkerWorktree({
+      worktreePath: wtFanIn.worktreePath,
+      baseCommit: wtFanIn.baseCommit,
+      workerName: "integrator"
+    });
+
+    const mergeRes = await mergeSwarmWorktrees({
+      workspaceRoot: repoDir,
+      workers: [
+        {
+          name: "left",
+          worktreePath: wtLeft.worktreePath,
+          branch: wtLeft.branch,
+          baseCommit: wtLeft.baseCommit,
+          mainBaseCommit: wtLeft.mainBaseCommit,
+          dependsOn: []
+        },
+        {
+          name: "right",
+          worktreePath: wtRight.worktreePath,
+          branch: wtRight.branch,
+          baseCommit: wtRight.baseCommit,
+          mainBaseCommit: wtRight.mainBaseCommit,
+          dependsOn: []
+        },
+        {
+          name: "integrator",
+          worktreePath: wtFanIn.worktreePath,
+          branch: wtFanIn.branch,
+          baseCommit: wtFanIn.baseCommit,
+          mainBaseCommit: wtFanIn.mainBaseCommit,
+          dependsOn: ["left", "right"]
+        }
+      ]
+    });
+
+    assert.equal(mergeRes.ok, false);
+    assert.deepEqual(mergeRes.conflicts, [
+      { file: "shared.txt", reason: "main-advanced", workers: ["integrator"] }
+    ]);
+    assert.deepEqual(mergeRes.mergedWorkers, ["right"]);
+    assert.deepEqual(mergeRes.filesApplied, ["left.txt", "right.txt", "summary.txt"]);
+    assert.equal(await fsp.readFile(path.join(repoDir, "shared.txt"), "utf8"), "main-v1-before-fanin\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "summary.txt"), "utf8"), "integrated\n");
+  } finally {
+    if (worktrees.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("staged DAG merges cleanly with zero false main-advanced conflicts when main advances on an unrelated file", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-stage-main-unrelated-");
+  const stepCounts = new Map();
+  let mainAdvanced = false;
+
+  try {
+    await fsp.writeFile(path.join(repoDir, "unrelated.txt"), "u0\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "baseline"], repoDir);
+
+    const gateway = await startScriptedGateway(async ({ workerName }) => {
+      const step = (stepCounts.get(workerName) || 0) + 1;
+      stepCounts.set(workerName, step);
+
+      if (workerName === "producer") {
+        if (step === 1) {
+          return makeToolCallResponse([
+            { name: "write_file", arguments: { path: "doc.txt", content: "v1\n" } }
+          ]);
+        }
+        return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "v1 done" } }]);
+      }
+
+      if (workerName === "editor") {
+        if (step === 1) {
+          if (!mainAdvanced) {
+            mainAdvanced = true;
+            await fsp.writeFile(path.join(repoDir, "unrelated.txt"), "u1-from-main\n", "utf8");
+            runGitSync(["add", "unrelated.txt"], repoDir);
+            runGitSync(["commit", "-m", "unrelated main update"], repoDir);
+          }
+          return makeToolCallResponse([
+            { name: "write_file", arguments: { path: "doc.txt", content: "v2\n" } }
+          ]);
+        }
+        return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "v2 done" } }]);
+      }
+
+      return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Done" } }]);
+    });
+
+    try {
+      const res = await startMagpieSwarm(
+        {
+          title: "Unrelated Main Advance",
+          model: "mock/test-model",
+          endpoint: "chat",
+          workspaceRoot: repoDir,
+          isolatedWorktree: true,
+          autoMergeWorktrees: true,
+          configOverrides: { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" },
+          workers: [
+            { name: "producer", role: "author", allowWrite: true, task: "Create doc.txt" },
+            { name: "editor", role: "author", allowWrite: true, dependsOn: ["producer"], task: "Edit doc.txt" }
+          ]
+        },
+        { ...process.env, PLUGIN_DATA: dataDir }
+      );
+
+      assert.equal(res.snapshot.status, "completed");
+      assert.equal(res.snapshot.worktreeMergeSummary?.ok, true);
+      assert.deepEqual(res.snapshot.worktreeMergeSummary?.conflicts, []);
+      assert.deepEqual(res.snapshot.worktreeMergeSummary?.filesApplied, ["doc.txt"]);
+      assert.equal(await fsp.readFile(path.join(repoDir, "doc.txt"), "utf8"), "v2\n");
+      assert.equal(await fsp.readFile(path.join(repoDir, "unrelated.txt"), "utf8"), "u1-from-main\n");
+      assert.equal(runGitSync(["branch", "--list", "magpie-swarm/*"], repoDir), "");
+    } finally {
+      await gateway.close();
+    }
+  } finally {
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("stopMagpieSwarm prevents downstream staging and cleans up all worktrees and branches", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-stage-stop-");
+  const createCalls = [];
+  let consumerActorCalls = 0;
+  let resolveConsumerEnteringStaging;
+  const consumerEnteringStaging = new Promise((resolve) => {
+    resolveConsumerEnteringStaging = resolve;
+  });
+  let releaseConsumerStaging;
+  const consumerStagingGate = new Promise((resolve) => {
+    releaseConsumerStaging = resolve;
+  });
+
+  const stepCounts = new Map();
+  const gateway = await startScriptedGateway(async ({ workerName }) => {
+    const step = (stepCounts.get(workerName) || 0) + 1;
+    stepCounts.set(workerName, step);
+
+    if (workerName === "producer") {
+      if (step === 1) {
+        return makeToolCallResponse([
+          { name: "write_file", arguments: { path: "artifact.txt", content: "staged-before-stop\n" } }
+        ]);
+      }
+      return makeToolCallResponse([
+        { name: "finish_task", arguments: { summary: "Producer done" } }
+      ]);
+    }
+
+    if (workerName === "consumer") {
+      consumerActorCalls++;
+      return makeToolCallResponse([
+        { name: "finish_task", arguments: { summary: "Should never run" } }
+      ]);
+    }
+
+    return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Done" } }]);
+  });
+
+  try {
+    const baseEnv = { ...process.env, PLUGIN_DATA: dataDir };
+    const { swarmId } = await startMagpieSwarm(
+      {
+        title: "Stop During Staging",
+        model: "mock/test-model",
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        isolatedWorktree: true,
+        autoMergeWorktrees: false,
+        background: true,
+        configOverrides: { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" },
+        workers: [
+          { name: "producer", role: "author", allowWrite: true, task: "Create artifact.txt" },
+          { name: "consumer", role: "verifier", allowWrite: false, dependsOn: ["producer"], task: "Read artifact.txt" }
+        ],
+        _createWorkerWorktree: async (args) => {
+          createCalls.push({ workerName: args.workerName, upstreamCount: (args.upstreamWorktrees || []).length });
+          if (args.workerName === "consumer") {
+            resolveConsumerEnteringStaging();
+            await consumerStagingGate;
+          }
+          return createWorkerWorktree(args);
+        }
+      },
+      baseEnv
+    );
+
+    await consumerEnteringStaging;
+
+    // Trigger stop while consumer is about to stage upstream changes, then release the gate
+    const stopPromise = stopMagpieSwarm(swarmId, baseEnv, { cleanupWorktrees: true });
+    releaseConsumerStaging();
+    const stopped = await stopPromise;
+
+    assert.equal(stopped.status, "stopped");
+    assert.equal(stopped.worktreesCleanedUp, true);
+    assert.deepEqual(stopped.worktreeCleanupErrors, []);
+    assert.equal(consumerActorCalls, 0, "Stopped downstream worker must never start its actor");
+
+    const consumerSnap = stopped.workers.find((w) => w.name === "consumer");
+    assert.equal(consumerSnap?.status, "stopped");
+    assert.equal(consumerSnap?.worktreePath, null, "Aborted staging must not leave consumer worktreePath");
+
+    // Zero worktrees and zero magpie-swarm/* branches remain on disk
+    assert.equal(fs.existsSync(path.join(dataDir, "worktrees", swarmId)), false);
+    assert.equal(runGitSync(["branch", "--list", "magpie-swarm/*"], repoDir), "");
+    assert.equal(createCalls.some((c) => c.workerName === "consumer" && c.upstreamCount === 1), true);
+  } finally {
+    releaseConsumerStaging();
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
   }
 });

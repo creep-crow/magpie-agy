@@ -13,6 +13,7 @@ import {
   getMagpieSwarmSnapshot,
   listMagpieSwarms,
   postToMagpieSwarm,
+  retryFailedWorkers,
   isProcessAlive,
   getActiveSwarmCount,
   getActiveSwarmIds
@@ -213,8 +214,19 @@ test("isProcessAlive follows process.kill(pid, 0) semantics (EPERM alive, ESRCH 
   );
 });
 
+const SUPPORTS_POSIX_SIGNALS = process.platform !== "win32";
+
 for (const trigger of ["SIGTERM", "SIGINT", "stdin:end"]) {
-  test(`MagpieMcpServer graceful shutdown on ${trigger} stops active swarms and preserves worktrees`, async () => {
+  const isPosixSignalTrigger = trigger !== "stdin:end";
+  test(
+    `MagpieMcpServer graceful shutdown on ${trigger} stops active swarms and preserves worktrees`,
+    {
+      skip:
+        isPosixSignalTrigger && !SUPPORTS_POSIX_SIGNALS
+          ? `Windows child.kill(${trigger}) terminates the process without invoking JS signal handlers`
+          : false
+    },
+    async () => {
     const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-graceful-shutdown-"));
     const gateway = await createMockGateway({ mode: "hang" });
     let client = null;
@@ -878,6 +890,122 @@ test("safe-stop drain timeout persists late worker worktreePath before eviction 
   } finally {
     releaseSlowWorktree.resolve();
     await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("evicted failed swarm remains recoverable via retryFailedWorkers and re-evicts cleanly after completion", async () => {
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-evict-retry-"));
+  const repoDir = path.join(tmpRoot, "repo");
+  const dataDir = path.join(tmpRoot, "data");
+  await fsp.mkdir(repoDir, { recursive: true });
+  await fsp.mkdir(dataDir, { recursive: true });
+  await fsp.writeFile(path.join(repoDir, "README.md"), "# retry evict test\n", "utf8");
+
+  let shouldFail = true;
+  const retryRequestStarted = createDeferred();
+  const releaseRetryResponse = createDeferred();
+  const server = http.createServer((req, res) => {
+    if (req.url && req.url.includes("/v1/models")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "codex/gpt-6.2-astra",
+              owned_by: "codex",
+              display_name: "GPT-6.2 Astra",
+              tool_call: true
+            }
+          ]
+        })
+      );
+      return;
+    }
+
+    if (shouldFail) {
+      res.writeHead(500, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Simulated transient failure" } }));
+      return;
+    }
+
+    retryRequestStarted.resolve();
+    releaseRetryResponse.promise.then(() => {
+      if (!res.writableEnded) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { role: "assistant", content: "Recovered cleanly." }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 10, completion_tokens: 5 }
+          })
+        );
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: baseUrl,
+      MAGPIE_API_KEY: "test-key"
+    };
+
+    const failed = await startMagpieSwarm(
+      {
+        title: "Evicted Failed Retry Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        background: false,
+        workers: [{ name: "author", task: "Attempt work" }]
+      },
+      env
+    );
+
+    assert.equal(failed.snapshot.status, "failed");
+    assert.equal(failed.snapshot.ownerPid, null);
+    assert.equal(getActiveSwarmIds().includes(failed.swarmId), false);
+    assert.equal(getActiveSwarmCount(), 0);
+
+    // Gateway recovers; explicit retry must succeed even though failed runtime was evicted from activeSwarms
+    shouldFail = false;
+    const retried = await retryFailedWorkers(
+      failed.swarmId,
+      { text: "Gateway restored, retry now." },
+      env
+    );
+    await retryRequestStarted.promise;
+    assert.equal(retried.status, "running");
+    assert.equal(retried.ownerPid, process.pid);
+    assert.equal(getActiveSwarmIds().includes(failed.swarmId), true);
+
+    // Release the retried turn and wait for completion and subsequent eviction back out of activeSwarms
+    releaseRetryResponse.resolve();
+    const completed = await waitForCondition(
+      async () => {
+        const snap = await getMagpieSwarmSnapshot(failed.swarmId, env);
+        return snap?.status === "completed" && !getActiveSwarmIds().includes(failed.swarmId)
+          ? snap
+          : null;
+      },
+      10_000,
+      "retried swarm completion and re-eviction"
+    );
+
+    assert.equal(completed.status, "completed");
+    assert.equal(completed.ownerPid, null);
+    assert.equal(completed.workers[0].status, "done");
+    assert.equal(getActiveSwarmCount(), 0);
+  } finally {
+    releaseRetryResponse.resolve();
+    await new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections?.();
+    }).catch(() => {});
     await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });

@@ -9,6 +9,7 @@ import test from "node:test";
 import {
   cleanupSwarmWorktrees,
   createWorkerWorktree,
+  getWorktreeSummary,
   mergeSwarmWorktrees
 } from "./worktree-manager.mjs";
 import { startMagpieSwarm } from "./swarm-engine.mjs";
@@ -718,5 +719,173 @@ test("isolated worktree workers load committed rules from their own worktree ins
     await gateway.close();
     await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("mergeSwarmWorktrees rejects source and destination symlinks escaping worktree and repo roots", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-symlink-");
+  const outsideDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-wt-outside-"));
+  let wt = null;
+
+  try {
+    const outsideSecretFile = path.join(outsideDir, "secret.txt");
+    const outsideTargetFile = path.join(outsideDir, "target.txt");
+    await fsp.writeFile(outsideSecretFile, "CANARY_OUTSIDE_CONTENT", "utf8");
+    await fsp.writeFile(outsideTargetFile, "CANARY_ORIGINAL_OUTSIDE", "utf8");
+
+    await fsp.writeFile(path.join(repoDir, "README.md"), "baseline\n", "utf8");
+    await fsp.symlink(outsideTargetFile, path.join(repoDir, "dest_link.txt"));
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial with dest symlink"], repoDir);
+
+    wt = await createWorkerWorktree({
+      swarmId: "swarm-symlink-escape",
+      workerName: "worker-escape",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+
+    // Worker adds a source symlink pointing outside the worktree and replaces committed dest_link.txt
+    // with a regular file in the worktree.
+    await fsp.symlink(outsideSecretFile, path.join(wt.worktreePath, "canary_copy.txt"));
+    await fsp.rm(path.join(wt.worktreePath, "dest_link.txt"));
+    await fsp.writeFile(
+      path.join(wt.worktreePath, "dest_link.txt"),
+      "CANARY_OVERWRITTEN_BY_MERGE",
+      "utf8"
+    );
+
+    const summary = await getWorktreeSummary(wt.worktreePath, wt.baseCommit);
+    assert.equal(
+      summary.modifiedFiles.includes("canary_copy.txt"),
+      false,
+      "getWorktreeSummary must not accept symlinked source files"
+    );
+
+    const worker = {
+      name: "worker-escape",
+      worktreePath: wt.worktreePath,
+      branch: wt.branch,
+      baseCommit: wt.baseCommit
+    };
+    const mergeResult = await mergeSwarmWorktrees({ workspaceRoot: repoDir, workers: [worker] });
+
+    assert.equal(mergeResult.ok, false);
+    assert.deepEqual(mergeResult.mergedWorkers, []);
+    assert.deepEqual(mergeResult.filesApplied, []);
+    assert.equal(fs.existsSync(path.join(repoDir, "canary_copy.txt")), false);
+    assert.equal(await fsp.readFile(outsideTargetFile, "utf8"), "CANARY_ORIGINAL_OUTSIDE");
+
+    const conflictMap = new Map(mergeResult.conflicts.map((c) => [c.file, c]));
+    assert.equal(conflictMap.get("canary_copy.txt")?.reason, "symlink-blocked");
+    assert.equal(conflictMap.get("dest_link.txt")?.reason, "symlink-blocked");
+  } finally {
+    if (wt) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees: [wt] }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(outsideDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("mergeSwarmWorktrees blocks dangling symlinks and symlinked parent directories during upsert and delete", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-symlink-edge-");
+  const outsideDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-wt-outside-edge-"));
+  const worktrees = [];
+
+  try {
+    const outsideNonExistentSrc = path.join(outsideDir, "does-not-exist-src.txt");
+    const outsideNonExistentDest = path.join(outsideDir, "does-not-exist-dest.txt");
+    const outsideUpsertDir = path.join(outsideDir, "upsert-dir");
+    const outsideDeleteDir = path.join(outsideDir, "delete-dir");
+    await fsp.mkdir(outsideUpsertDir, { recursive: true });
+    await fsp.mkdir(outsideDeleteDir, { recursive: true });
+    await fsp.writeFile(path.join(outsideDeleteDir, "victim.txt"), "DO_NOT_DELETE", "utf8");
+
+    // Commit baseline files, a dangling destination symlink, and a regular directory whose file will be deleted.
+    await fsp.writeFile(path.join(repoDir, ".gitignore"), "linked_upsert\n", "utf8");
+    await fsp.writeFile(path.join(repoDir, "safe.txt"), "v1\n", "utf8");
+    await fsp.symlink(outsideNonExistentDest, path.join(repoDir, "dangling_dest.txt"));
+    await fsp.mkdir(path.join(repoDir, "linked_del"), { recursive: true });
+    await fsp.writeFile(path.join(repoDir, "linked_del", "victim.txt"), "repo-copy\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial edge setup"], repoDir);
+
+    const wt = await createWorkerWorktree({
+      swarmId: "swarm-symlink-edge",
+      workerName: "worker-edge",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    worktrees.push(wt);
+
+    // 1. Dangling source symlink in worktree
+    await fsp.symlink(outsideNonExistentSrc, path.join(wt.worktreePath, "dangling_src.txt"));
+
+    // 2. Replace dangling_dest.txt with a regular file in worktree
+    await fsp.rm(path.join(wt.worktreePath, "dangling_dest.txt"));
+    await fsp.writeFile(path.join(wt.worktreePath, "dangling_dest.txt"), "SHOULD_NOT_CREATE_OUTSIDE", "utf8");
+
+    // 3. Upsert into a nested path whose parent in repoRoot is a symlinked directory
+    await fsp.mkdir(path.join(wt.worktreePath, "linked_upsert", "nested"), { recursive: true });
+    await fsp.writeFile(
+      path.join(wt.worktreePath, "linked_upsert", "nested", "payload.txt"),
+      "OUTSIDE_WRITE",
+      "utf8"
+    );
+    // Force-add so git tracks it despite .gitignore in worktree
+    runGitSync(["add", "-f", "linked_upsert/nested/payload.txt"], wt.worktreePath);
+
+    // 4. Delete linked_del/victim.txt in worktree
+    await fsp.rm(path.join(wt.worktreePath, "linked_del", "victim.txt"));
+
+    // 5. Legitimate regular file edit in the same worker
+    await fsp.writeFile(path.join(wt.worktreePath, "safe.txt"), "v2\n", "utf8");
+
+    // In repoRoot, place symlinked parent directories before merge:
+    // - linked_upsert is gitignored so main status stays clean for upsert testing.
+    // - linked_del is replaced and committed in main so main status stays clean for delete testing.
+    await fsp.symlink(outsideUpsertDir, path.join(repoDir, "linked_upsert"), "dir");
+    await fsp.rm(path.join(repoDir, "linked_del"), { recursive: true, force: true });
+    await fsp.symlink(outsideDeleteDir, path.join(repoDir, "linked_del"), "dir");
+    runGitSync(["add", "-A", "linked_del"], repoDir);
+    runGitSync(["commit", "-m", "replace linked_del with symlink in main"], repoDir);
+
+    const mergeResult = await mergeSwarmWorktrees({
+      workspaceRoot: repoDir,
+      workers: [
+        {
+          name: "worker-edge",
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          baseCommit: wt.baseCommit
+        }
+      ]
+    });
+
+    assert.equal(mergeResult.ok, false);
+    assert.deepEqual(mergeResult.mergedWorkers, []);
+    assert.deepEqual(mergeResult.filesApplied, ["safe.txt"]);
+    assert.equal(await fsp.readFile(path.join(repoDir, "safe.txt"), "utf8"), "v2\n");
+
+    // Verify no symlink escape succeeded
+    assert.equal(fs.existsSync(path.join(repoDir, "dangling_src.txt")), false);
+    assert.equal(fs.existsSync(outsideNonExistentDest), false);
+    assert.equal(fs.existsSync(path.join(outsideUpsertDir, "nested")), false);
+    assert.equal(await fsp.readFile(path.join(outsideDeleteDir, "victim.txt"), "utf8"), "DO_NOT_DELETE");
+
+    const conflictMap = new Map(mergeResult.conflicts.map((c) => [c.file, c]));
+    assert.equal(conflictMap.get("dangling_src.txt")?.reason, "symlink-blocked");
+    assert.equal(conflictMap.get("dangling_dest.txt")?.reason, "symlink-blocked");
+    assert.equal(conflictMap.get("linked_upsert/nested/payload.txt")?.reason, "symlink-blocked");
+    assert.equal(conflictMap.get("linked_del/victim.txt")?.reason, "symlink-blocked");
+  } finally {
+    if (worktrees.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(outsideDir, { recursive: true, force: true }).catch(() => {});
   }
 });

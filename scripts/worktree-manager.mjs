@@ -42,6 +42,85 @@ function normalizePosixRel(relPath) {
     .replace(/\/+$/, "");
 }
 
+/**
+ * Validates that a POSIX relative path stays strictly inside `canonicalRoot` without traversing
+ * or targeting any symbolic link (including dangling symlinks and symlinked parent directories).
+ */
+async function validateConfinedWorktreePath(canonicalRoot, relPath, { requireRegularFile = false } = {}) {
+  const normalized = normalizePosixRel(relPath);
+  const segments = normalized ? normalized.split("/").filter(Boolean) : [];
+  if (
+    segments.length === 0 ||
+    segments.includes(".") ||
+    segments.includes("..") ||
+    segments.includes(".git")
+  ) {
+    return { ok: false, reason: "path-outside-repo", absPath: canonicalRoot };
+  }
+
+  const absPath = path.join(canonicalRoot, ...segments);
+  if (!isSameOrInside(absPath, canonicalRoot)) {
+    return { ok: false, reason: "path-outside-repo", absPath };
+  }
+
+  let current = canonicalRoot;
+  let deepestExisting = canonicalRoot;
+  let targetStat = null;
+
+  for (let i = 0; i < segments.length; i++) {
+    const isLast = i === segments.length - 1;
+    current = path.join(current, segments[i]);
+    try {
+      const st = await fsp.lstat(current);
+      if (st.isSymbolicLink()) {
+        return { ok: false, reason: "symlink-blocked", absPath };
+      }
+      deepestExisting = current;
+      if (isLast) {
+        targetStat = st;
+      }
+    } catch (err) {
+      if (err && (err.code === "ENOENT" || err.code === "ENOTDIR")) {
+        break;
+      }
+      return { ok: false, reason: "path-outside-repo", absPath };
+    }
+  }
+
+  let realDeepest;
+  try {
+    realDeepest = await fsp.realpath(deepestExisting);
+  } catch (err) {
+    if (err && err.code === "ENOENT") {
+      return { ok: false, reason: "path-outside-repo", absPath };
+    }
+    realDeepest = canonicalizeExistingPath(deepestExisting);
+  }
+
+  const tail = path.relative(deepestExisting, absPath);
+  const effectivePath = tail ? path.join(realDeepest, tail) : realDeepest;
+  if (!isSameOrInside(effectivePath, canonicalRoot)) {
+    return { ok: false, reason: "path-outside-repo", absPath };
+  }
+
+  if (requireRegularFile) {
+    if (!targetStat) {
+      return { ok: false, reason: "missing", absPath };
+    }
+    if (!targetStat.isFile()) {
+      return { ok: false, reason: "not-regular-file", absPath };
+    }
+  }
+
+  return {
+    ok: true,
+    absPath,
+    canonicalPath: effectivePath,
+    exists: Boolean(targetStat),
+    isFile: Boolean(targetStat && targetStat.isFile())
+  };
+}
+
 function runGit(args, cwd, options = {}) {
   return new Promise((resolve, reject) => {
     execFile(
@@ -211,30 +290,35 @@ async function collectWorktreeChanges(worktreePath, baseCommit = null) {
     }
   }
 
-  // Verify existence consistency against worktree disk state
+  // Verify existence consistency and canonical confinement against worktree disk state
   const entries = Array.from(effectiveChanges.entries());
   const checked = await mapWithConcurrency(entries, DEFAULT_WORKTREE_CONCURRENCY, async ([rel, action]) => {
-    const absFile = path.join(absWorktree, ...rel.split("/"));
-    if (!isSameOrInside(absFile, absWorktree)) return null;
-    if (action === "deleted") {
-      return [rel, "deleted"];
-    }
-    try {
-      const st = await fsp.lstat(absFile);
-      if (st.isFile() || st.isSymbolicLink()) {
-        return [rel, action];
+    const check = await validateConfinedWorktreePath(absWorktree, rel, {
+      requireRegularFile: action !== "deleted"
+    });
+    if (!check.ok) {
+      if (check.reason === "symlink-blocked" || check.reason === "path-outside-repo") {
+        return { kind: "blocked", rel, reason: check.reason };
+      }
+      if (check.reason === "missing") {
+        return { kind: "change", rel, action: "deleted" };
       }
       return null;
-    } catch {
-      return [rel, "deleted"];
     }
+    return { kind: "change", rel, action: action === "deleted" ? "deleted" : action };
   });
 
-  const normalized = new Map();
+  const changes = new Map();
+  const blocked = [];
   for (const item of checked) {
-    if (item) normalized.set(item[0], item[1]);
+    if (!item) continue;
+    if (item.kind === "blocked") {
+      blocked.push({ file: item.rel, reason: item.reason });
+    } else {
+      changes.set(item.rel, item.action);
+    }
   }
-  return normalized;
+  return { changes, blocked };
 }
 
 /**
@@ -303,7 +387,7 @@ export async function getWorktreeSummary(worktreePath, baseCommit = null) {
     return { modifiedFiles: [], diffStat: "" };
   }
 
-  const changes = await collectWorktreeChanges(absWorktree, baseCommit);
+  const { changes } = await collectWorktreeChanges(absWorktree, baseCommit);
   const modifiedFiles = Array.from(changes.keys()).sort((a, b) => a.localeCompare(b));
 
   let diffStat = "";
@@ -376,12 +460,13 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
       return null;
     }
     const workerName = String(w.name || path.basename(absWt));
-    const changes = await collectWorktreeChanges(absWt, w.baseCommit || null);
+    const { changes, blocked } = await collectWorktreeChanges(absWt, w.baseCommit || null);
     return {
       name: workerName,
       worktreePath: absWt,
       branch: w.branch || null,
-      changes
+      changes,
+      blocked
     };
   });
 
@@ -425,29 +510,52 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
 
   for (const entry of workerEntries) {
     let workerHadConflict = false;
+
+    for (const blockedItem of entry.blocked || []) {
+      workerHadConflict = true;
+      conflicts.push({
+        file: blockedItem.file,
+        reason: blockedItem.reason,
+        workers: [entry.name]
+      });
+    }
+
     for (const [rel, action] of entry.changes.entries()) {
       if (conflictedFiles.has(rel)) {
         workerHadConflict = true;
         continue;
       }
 
-      const destAbs = path.join(repoRoot, ...rel.split("/"));
-      if (!isSameOrInside(destAbs, repoRoot)) {
+      const destCheck = await validateConfinedWorktreePath(repoRoot, rel, {
+        requireRegularFile: false
+      });
+      if (!destCheck.ok) {
         workerHadConflict = true;
         conflicts.push({
           file: rel,
-          reason: "path-outside-repo",
+          reason: destCheck.reason,
           workers: [entry.name]
         });
         continue;
       }
 
       if (action === "deleted") {
-        await fsp.rm(destAbs, { force: true });
+        await fsp.rm(destCheck.absPath, { force: true });
       } else {
-        const srcAbs = path.join(entry.worktreePath, ...rel.split("/"));
-        await fsp.mkdir(path.dirname(destAbs), { recursive: true });
-        await fsp.copyFile(srcAbs, destAbs);
+        const srcCheck = await validateConfinedWorktreePath(entry.worktreePath, rel, {
+          requireRegularFile: true
+        });
+        if (!srcCheck.ok) {
+          workerHadConflict = true;
+          conflicts.push({
+            file: rel,
+            reason: srcCheck.reason,
+            workers: [entry.name]
+          });
+          continue;
+        }
+        await fsp.mkdir(path.dirname(destCheck.absPath), { recursive: true });
+        await fsp.copyFile(srcCheck.absPath, destCheck.absPath);
       }
       filesApplied.push(rel);
     }

@@ -33,6 +33,9 @@ export const DEFAULT_CONFIG = {
   stream: true,
   autoFallback: true,
   timeoutMs: 180000,
+  maxContextBytes: 180_000,
+  maxSessionHistoryBytes: 256 * 1024,
+  maxAgentHistoryBytes: 512 * 1024,
   tosBlockedProviders: DEFAULT_TOS_BLOCKED_PROVIDERS,
   aliases: DEFAULT_ALIASES
 };
@@ -262,6 +265,40 @@ export function resolveRuntimeConfig(overrides = {}, env = process.env) {
     resolvedApiKey = DEFAULT_CONFIG.apiKey;
   }
 
+  const resolvePositiveIntBudget = (overrideVal, envKey, storedVal, fallback, minVal = 1024) => {
+    const raw =
+      overrideVal !== undefined
+        ? Number(overrideVal)
+        : env[envKey] !== undefined && String(env[envKey]).trim() !== ""
+          ? Number(env[envKey])
+          : storedVal !== undefined
+            ? Number(storedVal)
+            : fallback;
+    return Number.isFinite(raw) && raw > 0 ? Math.max(minVal, Math.round(raw)) : fallback;
+  };
+
+  const maxContextBytes = resolvePositiveIntBudget(
+    overrides.maxContextBytes,
+    "MAGPIE_MAX_CONTEXT_BYTES",
+    stored.maxContextBytes,
+    DEFAULT_CONFIG.maxContextBytes,
+    2048
+  );
+  const maxSessionHistoryBytes = resolvePositiveIntBudget(
+    overrides.maxSessionHistoryBytes,
+    "MAGPIE_MAX_SESSION_HISTORY_BYTES",
+    stored.maxSessionHistoryBytes,
+    DEFAULT_CONFIG.maxSessionHistoryBytes,
+    1024
+  );
+  const maxAgentHistoryBytes = resolvePositiveIntBudget(
+    overrides.maxAgentHistoryBytes,
+    "MAGPIE_MAX_AGENT_HISTORY_BYTES",
+    stored.maxAgentHistoryBytes,
+    DEFAULT_CONFIG.maxAgentHistoryBytes,
+    1024
+  );
+
   return {
     baseUrl,
     apiKey: resolvedApiKey,
@@ -273,6 +310,9 @@ export function resolveRuntimeConfig(overrides = {}, env = process.env) {
     stream: overrides.stream ?? stored.stream ?? DEFAULT_CONFIG.stream,
     autoFallback: overrides.autoFallback ?? stored.autoFallback ?? DEFAULT_CONFIG.autoFallback,
     timeoutMs,
+    maxContextBytes,
+    maxSessionHistoryBytes,
+    maxAgentHistoryBytes,
     tosBlockedProviders: mergedBlocked,
     aliases: mergedAliases,
     configPath: getConfigFilePath(env),

@@ -12,6 +12,9 @@ import {
   preloadRawContextSpecs
 } from "./context-loader.mjs";
 import {
+  enforcePersistedHistoryBudget
+} from "./history-budget.mjs";
+import {
   parseChatCompletionResponse,
   requestJson,
   streamChatCompletion
@@ -466,20 +469,44 @@ function extractSessionSummary(raw, fileName) {
 
 const sessionIndex = createMetadataIndex({ extractSummary: extractSessionSummary });
 
-export async function saveSessionHistory(sessionId, modelId, messages, env = process.env) {
+export async function saveSessionHistory(sessionId, modelId, messages, env = process.env, options = {}) {
   const safeId = sanitizeSessionId(sessionId);
   const dir = getSessionsDir(env);
   await fsp.mkdir(dir, { recursive: true });
-  const compactMessages = messages.slice(-40).map((m) => ({
-    role: m.role,
-    content: stripHeavyMediaForStorage(m.content)
-  }));
+  const cfg = resolveRuntimeConfig(options.configOverrides || {}, env);
+  const maxBytes =
+    Number.isFinite(Number(options.maxBytes)) && Number(options.maxBytes) > 0
+      ? Math.max(1024, Math.round(Number(options.maxBytes)))
+      : cfg.maxSessionHistoryBytes;
+  const maxMessages =
+    Number.isFinite(Number(options.maxMessages)) && Number(options.maxMessages) > 0
+      ? Math.max(1, Math.round(Number(options.maxMessages)))
+      : 40;
+
+  const normalizedMessages = (Array.isArray(messages) ? messages : [])
+    .filter((m) => m && typeof m === "object")
+    .map((m) => {
+      const clean = {
+        role: m.role,
+        content: stripHeavyMediaForStorage(m.content)
+      };
+      if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        clean.tool_calls = m.tool_calls;
+      }
+      if (m.role === "tool" && m.tool_call_id) {
+        clean.tool_call_id = m.tool_call_id;
+      }
+      return clean;
+    });
+
   const payload = {
     sessionId: safeId,
     lastModel: modelId,
     updatedAt: new Date().toISOString(),
-    messages: compactMessages
+    messages: normalizedMessages
   };
+  enforcePersistedHistoryBudget(payload, maxBytes, { maxMessageCount: maxMessages });
+
   const fileName = `${safeId}.json`;
   await fsp.writeFile(path.join(dir, fileName), `${JSON.stringify(payload, null, 2)}\n`, "utf8");
   await sessionIndex.upsert(dir, fileName, extractSessionSummary(payload, fileName));
@@ -805,7 +832,12 @@ export async function askMagpieModel(params = {}, env = process.env) {
       { role: "user", content: userContent },
       { role: "assistant", content: result.content }
     ];
-    postWrites.push(saveSessionHistory(params.sessionId, resolved.modelId, updatedMessages, env));
+    postWrites.push(
+      saveSessionHistory(params.sessionId, resolved.modelId, updatedMessages, env, {
+        configOverrides: params.configOverrides,
+        maxBytes: params.maxSessionHistoryBytes
+      })
+    );
   }
 
   if (savedFilePath) {

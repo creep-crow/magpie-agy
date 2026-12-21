@@ -430,9 +430,13 @@ test("Two-stage writer chain: downstream edits and deletions supersede upstream 
       if (step === 2) {
         const lastTool = [...messages].reverse().find((m) => m.role === "tool");
         refinerSawV1 = String(lastTool?.content || "").includes("v1-generated");
+        const removeEphemeralCmd =
+          process.platform === "win32"
+            ? "Remove-Item -LiteralPath ./ephemeral.txt -Force"
+            : "rm -f ephemeral.txt";
         return makeToolCallResponse([
           { name: "write_file", arguments: { path: "doc.txt", content: "v2-refined\n" } },
-          { name: "run_command", arguments: { command: "rm -f ephemeral.txt" } }
+          { name: "run_command", arguments: { command: removeEphemeralCmd } }
         ]);
       }
       return makeToolCallResponse([
@@ -1136,7 +1140,7 @@ test("failed upstream verifyCommand blocks downstream and merge, then explicit r
   try {
     const baseEnv = { ...process.env, PLUGIN_DATA: dataDir };
     const verifyCommand = buildNodeVerifyCommand(
-      'const fs = require("fs"); const v = fs.existsSync("artifact.txt") ? fs.readFileSync("artifact.txt", "utf8").trim() : ""; process.exit(v === "VERIFIED_V2" ? 0 : 1);'
+      "const fs = require('node:fs'); const v = fs.existsSync('artifact.txt') ? fs.readFileSync('artifact.txt', 'utf8').trim() : ''; process.exit(v === 'VERIFIED_V2' ? 0 : 1);"
     );
 
     const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(

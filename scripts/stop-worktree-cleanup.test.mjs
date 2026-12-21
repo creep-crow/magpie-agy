@@ -81,7 +81,7 @@ async function initTempGitRepo(prefix) {
   return { tmpRoot, repoDir, dataDir };
 }
 
-async function createMockGateway({ onCompletionRequest } = {}) {
+async function createMockGateway({ onCompletionRequest, shouldCompleteWorker } = {}) {
   const server = http.createServer((req, res) => {
     if (req.url && req.url.includes("/v1/models")) {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -101,6 +101,47 @@ async function createMockGateway({ onCompletionRequest } = {}) {
     }
     if (typeof onCompletionRequest === "function") {
       onCompletionRequest(req);
+    }
+    if (typeof shouldCompleteWorker === "function") {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        let workerName = "unknown";
+        try {
+          const parsed = JSON.parse(body);
+          const sysContent = String((parsed.messages || []).find((m) => m.role === "system")?.content || "");
+          const match = sysContent.match(/You are worker @([^\s,.\n]+)/);
+          if (match) workerName = match[1];
+        } catch {
+          // ignore malformed body
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (shouldCompleteWorker(workerName)) {
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 }
+            })
+          );
+          return;
+        }
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.end(
+              JSON.stringify({
+                choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "stop" }],
+                usage: { prompt_tokens: 10, completion_tokens: 5 }
+              })
+            );
+          }
+        }, 30_000);
+        timer.unref?.();
+        req.on("close", () => clearTimeout(timer));
+      });
+      return;
     }
     // Keep completion requests open until aborted by stopMagpieSwarm
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -739,7 +780,9 @@ test("drain timeout returns worktreesCleanedUp=false with descriptive error and 
 
 test("persisted checkpoints include branch and baseCommit and post-restart mergeMagpieSwarmWorktrees applies committed edits", async () => {
   const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-checkpoint-basecommit-");
-  const gateway = await createMockGateway();
+  const gateway = await createMockGateway({
+    shouldCompleteWorker: (workerName) => workerName !== "interrupted"
+  });
 
   try {
     const baseHead = runGit(["rev-parse", "HEAD"], repoDir).trim();
@@ -761,26 +804,50 @@ test("persisted checkpoints include branch and baseCommit and post-restart merge
         background: true,
         workers: [
           { name: "author", role: "author", task: "Commit feature", isolatedWorktree: true, allowWrite: true },
+          { name: "interrupted", role: "author", task: "In-progress work", isolatedWorktree: true, allowWrite: true },
           { name: "reader", role: "researcher", task: "Read only", isolatedWorktree: false, allowWrite: false }
         ]
       },
       env
     );
 
-    const runningSnap = await waitForWorktrees(swarmId, env, 1);
+    const runningSnap = await waitForCondition(async () => {
+      const snap = await getMagpieSwarmSnapshot(swarmId, env);
+      const author = snap?.workers?.find((w) => w.name === "author");
+      const interrupted = snap?.workers?.find((w) => w.name === "interrupted");
+      const reader = snap?.workers?.find((w) => w.name === "reader");
+      if (
+        author?.status === "done" &&
+        reader?.status === "done" &&
+        author?.worktreePath &&
+        interrupted?.worktreePath &&
+        interrupted?.status === "working"
+      ) {
+        return snap;
+      }
+      return null;
+    }, 10_000, "author/reader completion and interrupted worktree creation");
+
     const runningAuthor = runningSnap.workers.find((w) => w.name === "author");
+    const runningInterrupted = runningSnap.workers.find((w) => w.name === "interrupted");
     const runningReader = runningSnap.workers.find((w) => w.name === "reader");
     assert.ok(runningAuthor?.worktreePath && fs.existsSync(runningAuthor.worktreePath));
     assert.match(String(runningAuthor.branch || ""), /^magpie-swarm\//);
     assert.equal(runningAuthor.baseCommit, baseHead);
+    assert.ok(runningInterrupted?.worktreePath && fs.existsSync(runningInterrupted.worktreePath));
+    assert.match(String(runningInterrupted.branch || ""), /^magpie-swarm\//);
+    assert.equal(runningInterrupted.baseCommit, baseHead);
     assert.equal(runningReader?.branch, null);
     assert.equal(runningReader?.baseCommit, null);
 
     const deltaPayload = getMagpieSwarmDeltaSnapshot(swarmId, 0, env);
     const deltaAuthor = deltaPayload?.delta?.workers?.find((w) => w.name === "author");
+    const deltaInterrupted = deltaPayload?.delta?.workers?.find((w) => w.name === "interrupted");
     const deltaReader = deltaPayload?.delta?.workers?.find((w) => w.name === "reader");
     assert.equal(deltaAuthor?.branch, runningAuthor.branch);
     assert.equal(deltaAuthor?.baseCommit, baseHead);
+    assert.equal(deltaInterrupted?.branch, runningInterrupted.branch);
+    assert.equal(deltaInterrupted?.baseCommit, baseHead);
     assert.equal(deltaReader?.branch, null);
     assert.equal(deltaReader?.baseCommit, null);
 
@@ -789,18 +856,29 @@ test("persisted checkpoints include branch and baseCommit and post-restart merge
     const diskPath = path.join(dataDir, "swarms", `${swarmId}.json`);
     const diskSnap = JSON.parse(await fsp.readFile(diskPath, "utf8"));
     const diskAuthor = diskSnap.workers.find((w) => w.name === "author");
+    const diskInterrupted = diskSnap.workers.find((w) => w.name === "interrupted");
     const diskReader = diskSnap.workers.find((w) => w.name === "reader");
+    assert.equal(diskAuthor?.status, "done");
     assert.equal(diskAuthor?.branch, runningAuthor.branch);
     assert.equal(diskAuthor?.baseCommit, baseHead);
+    assert.equal(diskInterrupted?.status, "stopped");
+    assert.equal(diskInterrupted?.branch, runningInterrupted.branch);
+    assert.equal(diskInterrupted?.baseCommit, baseHead);
     assert.equal(diskReader?.branch, null);
     assert.equal(diskReader?.baseCommit, null);
 
-    // Commit a file inside the isolated worktree so git status --porcelain is completely clean
+    // Commit a file inside the completed worker's isolated worktree so git status --porcelain is clean
     const wtPath = runningAuthor.worktreePath;
     await fsp.writeFile(path.join(wtPath, "feature.txt"), "committed from isolated worktree\n", "utf8");
     runGit(["add", "feature.txt"], wtPath);
     runGit(["commit", "-m", "add feature"], wtPath);
     assert.equal(runGit(["status", "--porcelain"], wtPath).trim(), "");
+
+    // Also commit a file inside the stopped worker's worktree to verify stopped workers are skipped
+    const stoppedWtPath = runningInterrupted.worktreePath;
+    await fsp.writeFile(path.join(stoppedWtPath, "stopped-partial.txt"), "unfinished work\n", "utf8");
+    runGit(["add", "stopped-partial.txt"], stoppedWtPath);
+    runGit(["commit", "-m", "add unfinished work"], stoppedWtPath);
 
     // Merge from a fresh Node process (empty activeSwarms) using the persisted disk checkpoint
     const childScript = `
@@ -819,11 +897,16 @@ test("persisted checkpoints include branch and baseCommit and post-restart merge
     assert.deepEqual(mergeResult.mergedWorkers, ["author"]);
     assert.deepEqual(mergeResult.conflicts, []);
     assert.deepEqual(mergeResult.filesApplied, ["feature.txt"]);
+    assert.equal(mergeResult.skippedWorkers.length, 1);
+    assert.equal(mergeResult.skippedWorkers[0].name, "interrupted");
+    assert.equal(mergeResult.skippedWorkers[0].status, "stopped");
     assert.equal(
       await fsp.readFile(path.join(repoDir, "feature.txt"), "utf8"),
       "committed from isolated worktree\n"
     );
+    assert.equal(fs.existsSync(path.join(repoDir, "stopped-partial.txt")), false);
     assert.equal(fs.existsSync(wtPath), false);
+    assert.equal(fs.existsSync(stoppedWtPath), true);
   } finally {
     await gateway.close().catch(() => {});
     await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
@@ -832,7 +915,9 @@ test("persisted checkpoints include branch and baseCommit and post-restart merge
 
 test("legacy disk checkpoints without baseCommit still merge committed edits via git merge-base fallback", async () => {
   const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-legacy-checkpoint-merge-");
-  const gateway = await createMockGateway();
+  const gateway = await createMockGateway({
+    shouldCompleteWorker: () => true
+  });
 
   try {
     const env = {
@@ -842,22 +927,23 @@ test("legacy disk checkpoints without baseCommit still merge committed edits via
       MAGPIE_API_KEY: "test-key"
     };
 
-    const { swarmId } = await startMagpieSwarm(
+    const { swarmId, snapshot: finalSnap } = await startMagpieSwarm(
       {
         title: "Legacy Checkpoint Merge-Base Fallback Test",
         workspaceRoot: repoDir,
         model: "codex/gpt-6.2-astra",
         allowWrite: true,
         isolatedWorktree: true,
-        background: true,
+        background: false,
         workers: [{ name: "author", role: "author", task: "Commit legacy feature", isolatedWorktree: true }]
       },
       env
     );
 
-    const runningSnap = await waitForWorktrees(swarmId, env, 1);
-    const wtPath = runningSnap.workers[0].worktreePath;
-    await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: false });
+    const author = finalSnap.workers.find((w) => w.name === "author");
+    assert.equal(author?.status, "done");
+    const wtPath = author.worktreePath;
+    assert.ok(wtPath && fs.existsSync(wtPath));
 
     // Commit work in the isolated worktree and also advance main repo HEAD
     await fsp.writeFile(path.join(wtPath, "legacy-feature.txt"), "legacy committed content\n", "utf8");
@@ -894,6 +980,7 @@ test("legacy disk checkpoints without baseCommit still merge committed edits via
     assert.deepEqual(mergeResult.mergedWorkers, ["author"]);
     assert.deepEqual(mergeResult.conflicts, []);
     assert.deepEqual(mergeResult.filesApplied, ["legacy-feature.txt"]);
+    assert.deepEqual(mergeResult.skippedWorkers, []);
     assert.equal(
       await fsp.readFile(path.join(repoDir, "legacy-feature.txt"), "utf8"),
       "legacy committed content\n"

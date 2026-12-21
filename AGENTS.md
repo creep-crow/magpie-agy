@@ -37,7 +37,12 @@ These commands match `.github/workflows/ci.yml` and require no running local Mag
    node scripts/self-test.mjs --offline
    ```
 
-4. **Verify Swarm UI bundle has no drift** (builds in memory with pinned dependencies and compares byte-for-byte against `assets/swarm-ui.html` without writing to disk):
+4. **Run Node.js unit test suites** (offline `node:test` suites in `scripts/*.test.mjs`):
+   ```bash
+   node --test scripts/*.test.mjs
+   ```
+
+5. **Verify Swarm UI bundle has no drift** (builds in memory with pinned dependencies and compares byte-for-byte against `assets/swarm-ui.html` without writing to disk):
    ```bash
    node scripts/build-ui.mjs --check
    ```

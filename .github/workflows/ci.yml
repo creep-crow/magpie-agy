@@ -45,5 +45,8 @@ jobs:
       - name: Run offline self-test suite
         run: node scripts/self-test.mjs --offline
 
+      - name: Run Node.js unit test suites
+        run: node --test scripts/*.test.mjs
+
       - name: Verify Swarm UI bundle has no drift
         run: node scripts/build-ui.mjs --check

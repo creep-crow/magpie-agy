@@ -30,6 +30,7 @@ import {
   getMagpieSwarmDeltaSnapshot,
   listMagpieSwarms,
   postToMagpieSwarm,
+  retryFailedWorkers,
   stopMagpieSwarm,
   mergeMagpieSwarmWorktrees
 } from "./swarm-engine.mjs";
@@ -874,14 +875,14 @@ const TOOL_DEFINITIONS = [
     name: "magpie_swarm_control",
     title: "Magpie Swarm Control",
     description:
-      "Inspect status, read the message board, send @mention messages to wake workers, list persistent swarms, stop a running swarm, or merge isolated git worktrees.",
+      "Inspect status, read the message board, send @mention messages to wake workers, retry failed workers, list persistent swarms, stop a running swarm, or merge isolated git worktrees.",
     _meta: SWARM_UI_META,
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["status", "board", "send", "list", "stop", "merge"],
+          enum: ["status", "board", "send", "retry", "list", "stop", "merge"],
           description: "Control action to execute."
         },
         swarmId: { type: "string", description: "Target swarm ID (defaults to the most recent swarm if omitted)." },
@@ -891,7 +892,12 @@ const TOOL_DEFINITIONS = [
           enum: ["message", "handoff", "review", "fix_request", "system"],
           description: "Board message kind for action='send' (default 'message')."
         },
-        text: { type: "string", description: "Message text for action='send'." },
+        text: { type: "string", description: "Message text for action='send', or optional board note for action='retry'." },
+        workers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of failed worker names to retry for action='retry' (defaults to all failed workers)."
+        },
         sinceSeq: { type: "integer", description: "Return board messages with seq > sinceSeq for action='board'." }
       },
       required: ["action"]
@@ -1384,10 +1390,35 @@ class MagpieMcpServer {
           { from: "coordinator", to, kind, text },
           process.env
         );
+        const isFailedAllBroadcast =
+          snapshot.status === "failed" &&
+          to.some((recipient) => recipient.toLowerCase() === "@all");
+        const headerNote = isFailedAllBroadcast
+          ? `Posted \`${kind}\` to ${to.join(", ")}. Broadcast \`@all\` does not wake completed workers on a failed swarm; use \`magpie_swarm_control\` with \`action: "retry"\` to recover failed workers (or mention \`@workerName\` explicitly).`
+          : `Posted \`${kind}\` to ${to.join(", ")}.`;
         return {
-          text: formatSwarmSnapshotMarkdown(snapshot, {
-            headerNote: `Posted \`${kind}\` to ${to.join(", ")}.`
-          }),
+          text: formatSwarmSnapshotMarkdown(snapshot, { headerNote }),
+          structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
+        };
+      }
+      if (action === "retry") {
+        const swarmId = await this.resolveSwarmId(args.swarmId);
+        const workers =
+          args.workers !== undefined && args.workers !== null
+            ? normalizeStringArrayArg(args.workers)
+            : undefined;
+        const text = typeof args.text === "string" && args.text.trim() ? args.text.trim() : undefined;
+        const snapshot = await retryFailedWorkers(
+          swarmId,
+          { workers, text },
+          process.env
+        );
+        const headerNote =
+          workers && workers.length > 0
+            ? `Retried failed worker(s): ${workers.map((w) => `@${w.replace(/^@/, "")}`).join(", ")}.`
+            : "Retried failed worker(s).";
+        return {
+          text: formatSwarmSnapshotMarkdown(snapshot, { headerNote }),
           structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
         };
       }
@@ -1573,8 +1604,13 @@ class MagpieMcpServer {
         { from: "user", to, kind, text },
         process.env
       );
+      const isFailedAllBroadcast =
+        swarm.status === "failed" &&
+        to.some((recipient) => recipient.toLowerCase() === "@all");
       return {
-        text: `Posted ${kind} to ${to.join(", ")} in ${swarmId}.`,
+        text: isFailedAllBroadcast
+          ? `Posted ${kind} to ${to.join(", ")} in ${swarmId}. Broadcast @all does not wake completed workers on a failed swarm; use action="retry" to recover failed workers.`
+          : `Posted ${kind} to ${to.join(", ")} in ${swarmId}.`,
         structuredContent: { swarm: trimSnapshotForPayload(swarm) }
       };
     }
@@ -1981,7 +2017,7 @@ class MagpieMcpServer {
           capabilities: { tools: {}, resources: {} },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
           instructions:
-            "Use magpie_swarm (DAG phases, inter-worker @mention board, optional isolatedWorktree, MCP App UI), magpie_swarm_control (status/board/send/list/stop/merge), open_magpie_swarm (interactive Swarm Board UI), or magpie_agent_task directly on Turn 1 without reading SKILL.md or schema files. Omit reasoningEffort and serviceTier unless explicitly requested."
+            "Use magpie_swarm (DAG phases, inter-worker @mention board, optional isolatedWorktree, MCP App UI), magpie_swarm_control (status/board/send/retry/list/stop/merge), open_magpie_swarm (interactive Swarm Board UI), or magpie_agent_task directly on Turn 1 without reading SKILL.md or schema files. Omit reasoningEffort and serviceTier unless explicitly requested."
         });
         return;
       }

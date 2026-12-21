@@ -579,10 +579,18 @@ function enqueueWorkerExecution(runtime, worker, reason) {
 }
 
 function routeBoardMessageToTargets(runtime, message, options = {}) {
-  if (isSwarmStopped(runtime)) return { awakened: [], skippedMaxWakeups: [], skippedPending: [] };
+  if (isSwarmStopped(runtime)) {
+    return {
+      awakened: [],
+      skippedMaxWakeups: [],
+      skippedPending: [],
+      skippedFailedBroadcastDone: []
+    };
+  }
   const fromName = message.from;
   const allowExtraWakeup = Boolean(options.allowExtraWakeup);
   const targetNames = new Set();
+  const explicitTargetNames = new Set();
 
   for (const rawMention of message.to || []) {
     const clean = String(rawMention || "").replace(/^@/, "").trim();
@@ -592,6 +600,7 @@ function routeBoardMessageToTargets(runtime, message, options = {}) {
         if (w.name !== fromName) targetNames.add(w.name);
       }
     } else if (runtime.workerMap.has(clean) && clean !== fromName) {
+      explicitTargetNames.add(clean);
       targetNames.add(clean);
     }
   }
@@ -599,11 +608,22 @@ function routeBoardMessageToTargets(runtime, message, options = {}) {
   const awakened = [];
   const skippedMaxWakeups = [];
   const skippedPending = [];
+  const skippedFailedBroadcastDone = [];
 
   for (const targetName of targetNames) {
     const target = runtime.workerMap.get(targetName);
     if (!target) continue;
     if (target.status === "stopped" || target.status === "failed") continue;
+
+    // Guard broadcast @all on a failed swarm: do not wake done workers unless explicitly mentioned
+    if (
+      runtime.status === "failed" &&
+      target.status === "done" &&
+      !explicitTargetNames.has(targetName)
+    ) {
+      skippedFailedBroadcastDone.push(target.name);
+      continue;
+    }
 
     // Never wake a pending worker whose upstream DAG dependencies are not all done
     if (target.status === "pending") {
@@ -631,7 +651,15 @@ function routeBoardMessageToTargets(runtime, message, options = {}) {
     awakened.push(target.name);
   }
 
-  return { awakened, skippedMaxWakeups, skippedPending };
+  return { awakened, skippedMaxWakeups, skippedPending, skippedFailedBroadcastDone };
+}
+
+function isCascadeFailedWorker(worker) {
+  return (
+    Boolean(worker?.failedByUpstreamCascade) ||
+    (typeof worker?.error === "string" &&
+      worker.error.startsWith("Skipped because upstream dependency "))
+  );
 }
 
 function cascadeFailedDependencies(runtime) {
@@ -643,6 +671,7 @@ function cascadeFailedDependencies(runtime) {
       const failedDep = w.dependsOn.find((d) => runtime.workerMap.get(d)?.status === "failed");
       if (failedDep) {
         w.status = "failed";
+        w.failedByUpstreamCascade = true;
         w.error = `Skipped because upstream dependency "${failedDep}" failed.`;
         appendBoardMessage(runtime, {
           from: "system",
@@ -824,6 +853,7 @@ async function executeWorkerJob(runtime, worker, reason) {
   worker.status = "working";
   worker.waitingOnPeer = null;
   worker.error = null;
+  worker.failedByUpstreamCascade = false;
   schedulePersist(runtime);
 
   try {
@@ -831,17 +861,21 @@ async function executeWorkerJob(runtime, worker, reason) {
     let effectiveWorkspace = worker.customWorkspaceRoot || runtime.workspaceRoot;
     if (!worker.actor) {
       if (worker.isolatedWorktree) {
-        const wt = await createWorkerWorktree({
-          swarmId: runtime.swarmId,
-          workerName: worker.name,
-          workspaceRoot: runtime.workspaceRoot,
-          dataDir: runtime.cfg.dataDir
-        });
-        worker.worktreePath = wt.worktreePath;
-        worker.branch = wt.branch;
-        worker.baseCommit = wt.baseCommit;
-        effectiveWorkspace = wt.effectiveWorkdir || wt.worktreePath;
-        schedulePersist(runtime);
+        if (worker.worktreePath && fs.existsSync(worker.worktreePath)) {
+          effectiveWorkspace = worker.worktreePath;
+        } else {
+          const wt = await createWorkerWorktree({
+            swarmId: runtime.swarmId,
+            workerName: worker.name,
+            workspaceRoot: runtime.workspaceRoot,
+            dataDir: runtime.cfg.dataDir
+          });
+          worker.worktreePath = wt.worktreePath;
+          worker.branch = wt.branch;
+          worker.baseCommit = wt.baseCommit;
+          effectiveWorkspace = wt.effectiveWorkdir || wt.worktreePath;
+          schedulePersist(runtime);
+        }
       }
 
       const peerNames = runtime.workers.filter((w) => w.name !== worker.name).map((w) => w.name);
@@ -1327,7 +1361,8 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       isRunningTurn: false,
       queuedInScheduler: false,
       waitingOnPeer: null,
-      reworkRequester: null
+      reworkRequester: null,
+      failedByUpstreamCascade: false
     };
   });
 
@@ -1674,6 +1709,219 @@ export async function postToMagpieSwarm(
   diskSnap.updatedAt = new Date().toISOString();
   await persistSwarmSnapshot(getSwarmFilePath(safeId, env), diskSnap);
   return diskSnap;
+}
+
+function normalizeRetryWorkerNames(rawWorkers) {
+  if (rawWorkers === undefined || rawWorkers === null) return null;
+  const list = [];
+  if (Array.isArray(rawWorkers)) {
+    for (const item of rawWorkers) {
+      const clean = String(item || "").replace(/^@/, "").trim();
+      if (clean) list.push(clean);
+    }
+  } else if (typeof rawWorkers === "string") {
+    for (const part of rawWorkers.split(/[\r\n,]+/)) {
+      const clean = part.replace(/^@/, "").trim();
+      if (clean) list.push(clean);
+    }
+  } else {
+    throw new Error("'workers' must be an array of worker names or a comma-separated string.");
+  }
+  const deduped = Array.from(new Set(list));
+  return deduped.length > 0 ? deduped : null;
+}
+
+/**
+ * Recovers a live swarm in `failed` state by retrying failed workers (all by default or an explicit
+ * subset via `options.workers`), resetting blocked cascade-failed downstream DAG dependents to
+ * `pending`, reopening the swarm to `running`, and pumping the scheduler without re-running `done` workers.
+ */
+export async function retryFailedWorkers(swarmId, options = {}, env = process.env) {
+  const safeId = sanitizeSwarmId(swarmId);
+  const dataDir = resolveDataDir(env);
+  const live = activeSwarms.get(safeId);
+
+  if (!live || live.dataDir !== dataDir) {
+    const diskSnap = await readSnapshotFromDisk(safeId, env);
+    if (diskSnap) {
+      throw new Error(
+        `Swarm "${safeId}" exists only on disk without a live runtime; live retry requires an active swarm runtime.`
+      );
+    }
+    throw new Error(`Swarm "${safeId}" not found.`);
+  }
+
+  if (isSwarmStopped(live)) {
+    throw new Error(`Cannot retry stopped swarm "${safeId}".`);
+  }
+
+  if (live.status !== "failed") {
+    throw new Error(
+      `Swarm "${safeId}" is in "${live.status}" state; retryFailedWorkers only recovers failed swarms.`
+    );
+  }
+
+  const requestedNames = normalizeRetryWorkerNames(options?.workers);
+  const candidateWorkers = [];
+
+  if (requestedNames) {
+    for (const name of requestedNames) {
+      const w = live.workerMap.get(name);
+      if (!w) {
+        throw new Error(`Unknown worker "${name}" in swarm "${safeId}".`);
+      }
+      if (w.status !== "failed") {
+        throw new Error(
+          `Worker "@${w.name}" is in "${w.status}" state and cannot be retried; only failed workers can be retried.`
+        );
+      }
+      candidateWorkers.push(w);
+    }
+  } else {
+    for (const w of live.workers) {
+      if (w.status === "failed") {
+        candidateWorkers.push(w);
+      }
+    }
+  }
+
+  if (candidateWorkers.length === 0) {
+    throw new Error(`Swarm "${safeId}" has no failed workers to retry.`);
+  }
+
+  const candidateNameSet = new Set(candidateWorkers.map((w) => w.name));
+  const retriedWorkers = [];
+  const retriedNameSet = new Set();
+
+  // Only enqueue workers whose upstream DAG dependencies are already all `done`
+  for (const w of candidateWorkers) {
+    const allDepsDone = w.dependsOn.every((depName) => {
+      const dep = live.workerMap.get(depName);
+      return dep && dep.status === "done";
+    });
+    if (allDepsDone) {
+      retriedWorkers.push(w);
+      retriedNameSet.add(w.name);
+    }
+  }
+
+  // Iteratively identify downstream failed workers that should be reset to `pending`
+  // so `scheduleReadyDagWorkers` unlocks them only after upstream dependencies reach `done`.
+  const resetDownstreamWorkers = [];
+  const resetDownstreamNameSet = new Set();
+  const willBecomeReady = (depName) => {
+    const dep = live.workerMap.get(depName);
+    if (!dep) return false;
+    return dep.status === "done" || retriedNameSet.has(depName) || resetDownstreamNameSet.has(depName);
+  };
+
+  let changed = true;
+  while (changed) {
+    changed = false;
+    for (const w of live.workers) {
+      if (w.status !== "failed") continue;
+      if (retriedNameSet.has(w.name) || resetDownstreamNameSet.has(w.name)) continue;
+      if (w.dependsOn.length === 0) continue;
+
+      const eligible = isCascadeFailedWorker(w) || candidateNameSet.has(w.name);
+      if (!eligible) continue;
+
+      const dependsOnRecoveredUpstream = w.dependsOn.some(
+        (depName) => retriedNameSet.has(depName) || resetDownstreamNameSet.has(depName)
+      );
+      if (!dependsOnRecoveredUpstream) continue;
+
+      if (w.dependsOn.every(willBecomeReady)) {
+        resetDownstreamWorkers.push(w);
+        resetDownstreamNameSet.add(w.name);
+        changed = true;
+      }
+    }
+  }
+
+  // Reject if an explicitly requested worker still has an unretried non-done upstream dependency
+  if (requestedNames) {
+    for (const w of candidateWorkers) {
+      if (!retriedNameSet.has(w.name) && !resetDownstreamNameSet.has(w.name)) {
+        const blockingDepName = w.dependsOn.find((depName) => !willBecomeReady(depName));
+        const blockingDep = blockingDepName ? live.workerMap.get(blockingDepName) : null;
+        throw new Error(
+          `Cannot retry worker "@${w.name}" while upstream dependency "@${blockingDepName || "unknown"}" is "${blockingDep?.status || "unknown"}". Retry the failed upstream worker first or include it in workers.`
+        );
+      }
+    }
+  }
+
+  if (retriedWorkers.length === 0) {
+    throw new Error(
+      `No failed workers in swarm "${safeId}" have satisfied upstream dependencies ready to retry.`
+    );
+  }
+
+  const retriedMentions = retriedWorkers.map((w) => `@${w.name}`);
+  const retryBoardEntries = [];
+  const cleanNote = typeof options?.text === "string" ? options.text.trim() : "";
+  if (cleanNote) {
+    retryBoardEntries.push(
+      appendBoardMessage(live, {
+        from: "coordinator",
+        to: retriedMentions,
+        kind: "message",
+        text: cleanNote
+      })
+    );
+  }
+
+  const resetMentions = resetDownstreamWorkers.map((w) => `@${w.name}`);
+  const systemText =
+    resetMentions.length > 0
+      ? `Retrying failed worker(s): ${retriedMentions.join(", ")}. Reset downstream dependent(s) to pending: ${resetMentions.join(", ")}.`
+      : `Retrying failed worker(s): ${retriedMentions.join(", ")}.`;
+  retryBoardEntries.push(
+    appendBoardMessage(live, {
+      from: "system",
+      to: retriedMentions,
+      kind: "system",
+      text: systemText
+    })
+  );
+
+  // Reset cascade-failed downstream dependents back to `pending`
+  for (const w of resetDownstreamWorkers) {
+    w.status = "pending";
+    w.error = null;
+    w.failedByUpstreamCascade = false;
+    w.waitingOnPeer = null;
+    w.inbox = [];
+  }
+
+  // Prepare retried workers (preserving `done` workers untouched)
+  for (const w of retriedWorkers) {
+    w.status = "pending";
+    w.error = null;
+    w.failedByUpstreamCascade = false;
+    w.waitingOnPeer = null;
+    if (w.actor !== null) {
+      if (w.wakeups >= w.maxWakeups) {
+        w.maxWakeups = w.wakeups + 1;
+      }
+      w.inbox.push(...retryBoardEntries);
+    } else {
+      w.inbox = [];
+    }
+  }
+
+  live.status = "running";
+  live.finalWallTimeMs = null;
+  ensureCompletionDeferred(live);
+
+  for (const w of retriedWorkers) {
+    enqueueWorkerExecution(live, w, w.actor !== null ? "wakeup" : "initial");
+  }
+  pumpScheduler(live);
+
+  await schedulePersist(live);
+  return buildSnapshot(live);
 }
 
 async function applyWorktreeCleanupOnStop({

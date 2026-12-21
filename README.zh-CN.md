@@ -367,6 +367,8 @@ node ./scripts/build-ui.mjs --clean
     ├── mcp-server.mjs         # 双模 Stdio MCP 服务、MCP App 资源与 --cli 入口
     ├── swarm-engine.mjs       # 持久化 DAG 调度与 @mention 留言板核心引擎
     ├── worktree-manager.mjs   # 独立 Git Worktree 创建、冲突检测与安全合并
+    ├── swarm-runner.mjs       # [已弃用] 兼容封装层（底层由 swarm-engine.mjs 驱动）
+    ├── swarm-runner.test.mjs  # swarm-runner.mjs 兼容入口导出与返回结构的离线单元测试
     ├── agent-loop.mjs         # 可续跑自主编码循环、多模态看图与智能上下文压缩
     ├── workspace-rules.mjs    # 工作区 AGENTS.md / GEMINI.md 与 glob 规则加载器
     ├── code-intel.mjs         # Ripgrep 搜索、多语言符号大纲、git_diff 与即时语法自检
@@ -379,6 +381,22 @@ node ./scripts/build-ui.mjs --clean
     └── self-test.mjs          # 端到端自动化验证套件
 ```
 
+> **弃用提示（`scripts/swarm-runner.mjs`）**：`scripts/swarm-runner.mjs` 目前仅作为薄兼容封装保留并已**标注弃用**（计划在后续破坏性变更版本中移除）。仓库内部已直接使用 `scripts/swarm-engine.mjs`，外部调用方请尽快从 `runMagpieSwarm` 迁移至 `startMagpieSwarm`：
+>
+> ```js
+> // 迁移前（已弃用）
+> import { runMagpieSwarm } from "./scripts/swarm-runner.mjs";
+> const { swarmId, results, succeeded, totalWorkers } = await runMagpieSwarm(params);
+>
+> // 迁移后（推荐）
+> import { startMagpieSwarm } from "./scripts/swarm-engine.mjs";
+> const { swarmId, snapshot, timedOutWaiting } = await startMagpieSwarm({
+>   ...params,
+>   background: false
+> });
+> const succeeded = (snapshot.workers || []).filter((w) => w.status === "done").length;
+> ```
+
 ---
 
 ## 校验与自测
@@ -389,6 +407,9 @@ agy plugin validate --strict .
 
 # 重建并验证单文件 MCP App UI 产物
 node ./scripts/build-ui.mjs
+
+# 运行 swarm-runner.mjs 兼容入口离线单元测试
+node --test ./scripts/swarm-runner.test.mjs
 
 # 运行端到端验证套件（原生协议、规则继承、代码情报、多模态看图、多轮续跑、DAG 与 Worktree）
 node ./scripts/self-test.mjs

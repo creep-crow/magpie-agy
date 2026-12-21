@@ -39,6 +39,25 @@ export function makeHttpError(status, message, url) {
   return err;
 }
 
+function makeAbortError(signal) {
+  const reason = signal?.reason;
+  const message =
+    reason instanceof Error
+      ? reason.message
+      : typeof reason === "string" && reason
+        ? reason
+        : "The operation was aborted";
+  const err = new Error(message);
+  err.name = "AbortError";
+  err.code = "ABORT_ERR";
+  err.retryable = false;
+  err.receivedAnyPayload = false;
+  if (reason !== undefined) {
+    err.cause = reason;
+  }
+  return err;
+}
+
 /**
  * Fast pooled HTTP/HTTPS JSON request with TCP_NODELAY and keep-alive reuse.
  */
@@ -48,6 +67,10 @@ export function requestJson(rawUrl, options = {}) {
     parsedUrl = validateGatewayUrl(rawUrl, options.env || process.env);
   } catch (err) {
     return Promise.reject(err);
+  }
+  const signal = options.signal || null;
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError(signal));
   }
   const { mod, agent } = pickTransport(parsedUrl);
   const method = options.method || "GET";
@@ -69,20 +92,33 @@ export function requestJson(rawUrl, options = {}) {
 
   return new Promise((resolve, reject) => {
     let settled = false;
+    let activeRes = null;
+    let onAbort = null;
+    let timer = null;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+        onAbort = null;
+      }
+    };
+
     const finishErr = (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      cleanup();
       reject(err);
     };
 
     const req = mod.request(parsedUrl, { method, headers, agent }, (res) => {
+      activeRes = res;
       const chunks = [];
       res.on("data", (c) => chunks.push(c));
       res.on("end", () => {
         if (settled) return;
         settled = true;
-        clearTimeout(timer);
+        cleanup();
         const text = Buffer.concat(chunks).toString("utf8");
         if (res.statusCode < 200 || res.statusCode >= 300) {
           reject(makeHttpError(res.statusCode, text, rawUrl));
@@ -99,12 +135,19 @@ export function requestJson(rawUrl, options = {}) {
 
     req.on("socket", tuneSocket);
     req.on("error", (err) => {
+      if (err?.name === "AbortError" || signal?.aborted) {
+        const abortErr = err?.name === "AbortError" ? err : makeAbortError(signal);
+        abortErr.retryable = false;
+        abortErr.receivedAnyPayload = false;
+        finishErr(abortErr);
+        return;
+      }
       err.retryable = true;
       err.receivedAnyPayload = false;
       finishErr(err);
     });
 
-    const timer = setTimeout(() => {
+    timer = setTimeout(() => {
       const err = new Error(`Request timed out after ${timeoutMs}ms (${rawUrl})`);
       err.retryable = true;
       err.receivedAnyPayload = false;
@@ -112,6 +155,24 @@ export function requestJson(rawUrl, options = {}) {
       finishErr(err);
     }, timeoutMs);
     timer.unref?.();
+
+    if (signal) {
+      onAbort = () => {
+        const err = makeAbortError(signal);
+        finishErr(err);
+        if (activeRes && !activeRes.destroyed) {
+          activeRes.destroy();
+        }
+        if (!req.destroyed) {
+          req.destroy();
+        }
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     if (payloadBuf) req.write(payloadBuf);
     req.end();
@@ -129,6 +190,10 @@ export function streamSseRequest(rawUrl, options = {}) {
     parsedUrl = validateGatewayUrl(rawUrl, options.env || process.env);
   } catch (err) {
     return Promise.reject(err);
+  }
+  const signal = options.signal || null;
+  if (signal?.aborted) {
+    return Promise.reject(makeAbortError(signal));
   }
   const { mod, agent } = pickTransport(parsedUrl);
   const method = options.method || "POST";
@@ -158,6 +223,19 @@ export function streamSseRequest(rawUrl, options = {}) {
     let streamedContent = false;
     let firstByteAt = null;
     let firstContentAt = null;
+    let activeRes = null;
+    let onAbort = null;
+    let firstByteTimer = null;
+    let overallTimer = null;
+
+    const cleanup = () => {
+      clearTimeout(overallTimer);
+      clearTimeout(firstByteTimer);
+      if (signal && onAbort) {
+        signal.removeEventListener("abort", onAbort);
+        onAbort = null;
+      }
+    };
 
     const markFirstContent = () => {
       streamedContent = true;
@@ -167,8 +245,7 @@ export function streamSseRequest(rawUrl, options = {}) {
     const finishErr = (err) => {
       if (settled) return;
       settled = true;
-      clearTimeout(overallTimer);
-      clearTimeout(firstByteTimer);
+      cleanup();
       if (err && typeof err === "object" && err.receivedAnyPayload === undefined) {
         err.receivedAnyPayload = streamedContent;
       }
@@ -176,6 +253,7 @@ export function streamSseRequest(rawUrl, options = {}) {
     };
 
     const req = mod.request(parsedUrl, { method, headers, agent }, (res) => {
+      activeRes = res;
       if (res.statusCode < 200 || res.statusCode >= 300) {
         const errChunks = [];
         res.on("data", (c) => errChunks.push(c));
@@ -203,8 +281,7 @@ export function streamSseRequest(rawUrl, options = {}) {
         res.on("end", () => {
           if (settled) return;
           settled = true;
-          clearTimeout(overallTimer);
-          clearTimeout(firstByteTimer);
+          cleanup();
           const now = Date.now();
           const rawText = Buffer.concat(rawChunks).toString("utf8");
           try {
@@ -223,6 +300,13 @@ export function streamSseRequest(rawUrl, options = {}) {
           }
         });
         res.on("error", (err) => {
+          if (err?.name === "AbortError" || signal?.aborted) {
+            const abortErr = err?.name === "AbortError" ? err : makeAbortError(signal);
+            abortErr.retryable = false;
+            abortErr.receivedAnyPayload = receivedAnyBytes;
+            finishErr(abortErr);
+            return;
+          }
           err.retryable = !receivedAnyBytes;
           err.receivedAnyPayload = receivedAnyBytes;
           finishErr(err);
@@ -337,8 +421,7 @@ export function streamSseRequest(rawUrl, options = {}) {
         if (settled) return;
 
         settled = true;
-        clearTimeout(overallTimer);
-        clearTimeout(firstByteTimer);
+        cleanup();
         const now = Date.now();
         const effectiveFirst = firstContentAt || firstByteAt || now;
         resolve({
@@ -353,6 +436,13 @@ export function streamSseRequest(rawUrl, options = {}) {
       });
 
       res.on("error", (err) => {
+        if (err?.name === "AbortError" || signal?.aborted) {
+          const abortErr = err?.name === "AbortError" ? err : makeAbortError(signal);
+          abortErr.retryable = false;
+          abortErr.receivedAnyPayload = streamedContent;
+          finishErr(abortErr);
+          return;
+        }
         err.retryable = !streamedContent;
         err.receivedAnyPayload = streamedContent;
         finishErr(err);
@@ -361,12 +451,19 @@ export function streamSseRequest(rawUrl, options = {}) {
 
     req.on("socket", tuneSocket);
     req.on("error", (err) => {
+      if (err?.name === "AbortError" || signal?.aborted) {
+        const abortErr = err?.name === "AbortError" ? err : makeAbortError(signal);
+        abortErr.retryable = false;
+        abortErr.receivedAnyPayload = streamedContent;
+        finishErr(abortErr);
+        return;
+      }
       err.retryable = !streamedContent;
       err.receivedAnyPayload = streamedContent;
       finishErr(err);
     });
 
-    const firstByteTimer = setTimeout(() => {
+    firstByteTimer = setTimeout(() => {
       if (!receivedAnyBytes) {
         const err = new Error(`No response bytes within ${firstByteTimeoutMs}ms (${rawUrl})`);
         err.retryable = true;
@@ -377,7 +474,7 @@ export function streamSseRequest(rawUrl, options = {}) {
     }, firstByteTimeoutMs);
     firstByteTimer.unref?.();
 
-    const overallTimer = setTimeout(() => {
+    overallTimer = setTimeout(() => {
       const err = new Error(`Stream timed out after ${timeoutMs}ms (${rawUrl})`);
       err.retryable = !streamedContent;
       err.receivedAnyPayload = streamedContent;
@@ -385,6 +482,25 @@ export function streamSseRequest(rawUrl, options = {}) {
       finishErr(err);
     }, timeoutMs);
     overallTimer.unref?.();
+
+    if (signal) {
+      onAbort = () => {
+        const err = makeAbortError(signal);
+        err.receivedAnyPayload = streamedContent;
+        finishErr(err);
+        if (activeRes && !activeRes.destroyed) {
+          activeRes.destroy();
+        }
+        if (!req.destroyed) {
+          req.destroy();
+        }
+      };
+      if (signal.aborted) {
+        onAbort();
+        return;
+      }
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
 
     if (payloadBuf) req.write(payloadBuf);
     req.end();
@@ -459,6 +575,7 @@ export async function streamChatCompletion(rawUrl, options = {}) {
     startedAt,
     timeoutMs,
     firstByteTimeoutMs,
+    signal: options.signal,
     onEvent: ({ data: evt, done, markFirstContent }) => {
       if (done || !evt || typeof evt !== "object") return;
 

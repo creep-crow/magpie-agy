@@ -1,5 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -11,6 +13,7 @@ import {
   retryFailedWorkers,
   stopMagpieSwarm
 } from "./swarm-engine.mjs";
+import { createWorkerWorktree } from "./worktree-manager.mjs";
 import { MagpieMcpServer } from "./mcp-server.mjs";
 
 const TEST_MODEL_ID = "openai/mock-retry-model";
@@ -668,5 +671,127 @@ test("Subset retry via options.workers only runs targeted failed workers and lea
   } finally {
     await gateway.close();
     await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("stopMagpieSwarm right as a retried worker creates its worktree drains and cleans up worktree and branch", async () => {
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-retry-stop-wt-"));
+  const repoDir = path.join(tmpRoot, "repo");
+  const dataDir = path.join(tmpRoot, "data");
+  await fsp.mkdir(repoDir, { recursive: true });
+  await fsp.mkdir(dataDir, { recursive: true });
+
+  const runGit = (args) =>
+    execFileSync("git", args, {
+      cwd: repoDir,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "pipe"]
+    }).trim();
+
+  runGit(["init"]);
+  runGit(["config", "user.email", "test@magpie.local"]);
+  runGit(["config", "user.name", "Magpie Test"]);
+  runGit(["config", "core.autocrlf", "false"]);
+  await fsp.writeFile(path.join(repoDir, "README.md"), "# retry stop test\n", "utf8");
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "init"]);
+
+  const createDeferred = () => {
+    let resolve;
+    const promise = new Promise((res) => {
+      resolve = res;
+    });
+    return { promise, resolve };
+  };
+
+  let worktreeAttempts = 0;
+  let createdWorktreePath = null;
+  const worktreeCreatedOnRetry = createDeferred();
+  const releaseRetryWorktree = createDeferred();
+
+  const gateway = await createMockSwarmGateway(({ workerName }) => `Completed @${workerName}.`);
+  const env = { ...process.env, PLUGIN_DATA: dataDir };
+
+  try {
+    const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
+      {
+        title: "Retry Immediate Stop Worktree Cleanup Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "done_w", role: "author", task: "Complete normally.", allowWrite: false, isolatedWorktree: false },
+          { name: "retry_wt", role: "author", task: "Create worktree on retry.", allowWrite: true, isolatedWorktree: true }
+        ],
+        _createWorkerWorktree: async (args) => {
+          worktreeAttempts++;
+          if (worktreeAttempts === 1) {
+            throw new Error("Transient worktree creation failure");
+          }
+          const wt = await createWorkerWorktree(args);
+          createdWorktreePath = wt.worktreePath;
+          worktreeCreatedOnRetry.resolve();
+          await releaseRetryWorktree.promise;
+          return wt;
+        }
+      },
+      env
+    );
+
+    assert.equal(failedSnap.status, "failed");
+    assert.equal(worktreeAttempts, 1);
+    assert.equal(gateway.getCalls("done_w"), 1);
+    assert.equal(gateway.getCalls("retry_wt"), 0);
+    assert.equal(failedSnap.workers.find((w) => w.name === "retry_wt").worktreePath, null);
+
+    // Trigger retry -> worker creates its worktree on attempt 2
+    await retryFailedWorkers(swarmId, { workers: ["retry_wt"] }, env);
+    await worktreeCreatedOnRetry.promise;
+    assert.ok(createdWorktreePath && fs.existsSync(createdWorktreePath));
+
+    // Immediately stop while retry_wt is finishing worktree creation, then release the hook
+    const stopPromise = stopMagpieSwarm(swarmId, env, { cleanupWorktrees: true });
+    releaseRetryWorktree.resolve();
+    const stopped = await stopPromise;
+
+    assert.equal(stopped.status, "stopped");
+    assert.equal(stopped.worktreesCleanedUp, true);
+    assert.deepEqual(stopped.worktreeCleanupErrors, []);
+    assert.equal(stopped.workers.find((w) => w.name === "done_w").status, "done");
+    assert.equal(stopped.workers.find((w) => w.name === "retry_wt").status, "stopped");
+    assert.equal(stopped.workers.find((w) => w.name === "retry_wt").worktreePath, null);
+    assert.equal(gateway.getCalls("done_w"), 1);
+    assert.equal(gateway.getCalls("retry_wt"), 0);
+
+    // Verify worktree directory, parent folder, git worktree list, and swarm branches are all cleaned up
+    assert.equal(fs.existsSync(createdWorktreePath), false);
+    assert.equal(fs.existsSync(path.join(dataDir, "worktrees", swarmId)), false);
+    const remainingBranches = runGit(["branch", "--list", "magpie-swarm/*"])
+      .split(/\r?\n/)
+      .map((line) => line.replace(/^\*?\s+/, "").trim())
+      .filter(Boolean);
+    assert.deepEqual(remainingBranches, []);
+    const remainingWorktrees = runGit(["worktree", "list", "--porcelain"])
+      .split(/\r?\n/)
+      .filter((line) => line.startsWith("worktree "));
+    assert.equal(remainingWorktrees.length, 1);
+
+    // Verify persisted snapshot on disk matches
+    const diskSnap = JSON.parse(
+      await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8")
+    );
+    assert.equal(diskSnap.status, "stopped");
+    assert.equal(diskSnap.worktreesCleanedUp, true);
+    assert.deepEqual(diskSnap.worktreeCleanupErrors, []);
+    assert.equal(diskSnap.workers.find((w) => w.name === "retry_wt").worktreePath, null);
+  } finally {
+    releaseRetryWorktree.resolve();
+    await gateway.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });

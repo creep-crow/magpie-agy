@@ -10,6 +10,7 @@ import {
   isSensitiveRelPath,
   resolveConfinedPath
 } from "./workspace-paths.mjs";
+import { compileGlobMatcher, splitGlobPatterns } from "./workspace-rules.mjs";
 
 const MAX_SEARCH_LINE_CHARS = 240;
 const MAX_OUTLINE_TOTAL_BYTES = 16 * 1024; // ~16 KiB total outline budget
@@ -87,142 +88,6 @@ function execFileAsync(cmd, args, options = {}) {
     // Close piped stdin immediately so CLI tools like `rg` never block waiting on stdin in non-TTY/MCP mode
     child.stdin?.end();
   });
-}
-
-// ---------------------------------------------------------------------------
-// Self-contained Glob Helper (for fileGlob filtering across git-grep & JS)
-// ---------------------------------------------------------------------------
-
-function splitFileGlobs(rawGlob) {
-  if (!rawGlob) return [];
-  const text = String(rawGlob).trim();
-  if (!text) return [];
-  const parts = [];
-  let cur = "";
-  let depth = 0;
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if (ch === "{") depth++;
-    else if (ch === "}" && depth > 0) depth--;
-    else if (ch === "," && depth === 0) {
-      const t = cur.trim().replace(/^['"]|['"]$/g, "");
-      if (t) parts.push(t);
-      cur = "";
-      continue;
-    }
-    cur += ch;
-  }
-  const tail = cur.trim().replace(/^['"]|['"]$/g, "");
-  if (tail) parts.push(tail);
-  return parts;
-}
-
-function expandGlobBraces(pattern, max = 32) {
-  let open = -1;
-  let close = -1;
-  let depth = 0;
-  let hasComma = false;
-  for (let i = 0; i < pattern.length; i++) {
-    const ch = pattern[i];
-    if (ch === "{") {
-      if (depth === 0) open = i;
-      depth++;
-    } else if (ch === "}" && depth > 0) {
-      depth--;
-      if (depth === 0) {
-        close = i;
-        break;
-      }
-    } else if (ch === "," && depth === 1) {
-      hasComma = true;
-    }
-  }
-  if (open === -1 || close === -1 || !hasComma) return [pattern];
-  const prefix = pattern.slice(0, open);
-  const suffix = pattern.slice(close + 1);
-  const inner = pattern.slice(open + 1, close);
-  const opts = [];
-  let start = 0;
-  let d = 0;
-  for (let i = 0; i < inner.length; i++) {
-    if (inner[i] === "{") d++;
-    else if (inner[i] === "}") d--;
-    else if (inner[i] === "," && d === 0) {
-      opts.push(inner.slice(start, i));
-      start = i + 1;
-    }
-  }
-  opts.push(inner.slice(start));
-  const out = [];
-  for (const o of opts) {
-    for (const sub of expandGlobBraces(`${prefix}${o}${suffix}`, max)) {
-      out.push(sub);
-      if (out.length >= max) return out;
-    }
-  }
-  return out;
-}
-
-function compileFileGlobPredicate(rawFileGlob) {
-  const globs = splitFileGlobs(rawFileGlob);
-  if (globs.length === 0) return null;
-
-  const regexes = [];
-  for (const raw of globs) {
-    for (const exp of expandGlobBraces(raw)) {
-      let pat = exp.replace(/\\/g, "/").replace(/^(?:\.\/)+/, "").replace(/^\/+/, "");
-      if (!pat) continue;
-      // Like `rg --glob *.mjs`, a pattern with no `/` matches against basename OR path
-      const matchBasenameToo = !pat.includes("/");
-      if (matchBasenameToo) {
-        pat = `**/${pat}`;
-      }
-
-      let src = "^";
-      let i = 0;
-      while (i < pat.length) {
-        if (i === 0 && pat.startsWith("**/")) {
-          src += "(?:.+/)?";
-          i += 3;
-          continue;
-        }
-        if (pat.startsWith("/**/", i)) {
-          src += "(?:/.+/|/)";
-          i += 4;
-          continue;
-        }
-        if (pat.slice(i) === "/**") {
-          src += "(?:/.*)?";
-          i += 3;
-          continue;
-        }
-        const ch = pat[i];
-        if (ch === "*") {
-          if (pat[i + 1] === "*") {
-            src += ".*";
-            i += 2;
-          } else {
-            src += "[^/]*";
-            i++;
-          }
-        } else if (ch === "?") {
-          src += "[^/]";
-          i++;
-        } else if (/[.+^$()|\\{}[\]]/.test(ch)) {
-          src += `\\${ch}`;
-          i++;
-        } else {
-          src += ch;
-          i++;
-        }
-      }
-      src += "$";
-      regexes.push(new RegExp(src, process.platform === "win32" ? "i" : ""));
-    }
-  }
-
-  if (regexes.length === 0) return null;
-  return (relPosix) => regexes.some((re) => re.test(relPosix));
 }
 
 // ---------------------------------------------------------------------------
@@ -358,8 +223,21 @@ export async function searchWorkspaceText({
   }
 
   const relSubDir = toPosixRel(absWorkspace, targetAbs);
-  const globsList = splitFileGlobs(fileGlob);
-  const fileGlobMatch = compileFileGlobPredicate(fileGlob);
+  const globsList = splitGlobPatterns(fileGlob);
+  const hasEffectiveGlob = globsList.some(
+    (g) =>
+      String(g || "")
+        .replace(/\\/g, "/")
+        .replace(/^(?:\.\/)+/, "")
+        .replace(/^\/+/, "")
+        .replace(/\/+$/, "").length > 0
+  );
+  const fileGlobMatch = hasEffectiveGlob
+    ? compileGlobMatcher(globsList, {
+        caseInsensitive: process.platform === "win32",
+        matchBasename: true
+      })
+    : null;
 
   // Engine 1: ripgrep (`rg`)
   const allowRg = !_forceEngine || _forceEngine === "rg";

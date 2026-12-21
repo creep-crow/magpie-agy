@@ -1165,17 +1165,15 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env) {
     }))
   });
 
-  // Clean up only the worktrees that merged cleanly (keep conflicted ones intact so no work is lost!)
-  const mergedSet = new Set(mergeResult.mergedWorkers);
-  const toCleanup = existingWorktrees
-    .filter((w) => mergeResult.ok || mergedSet.has(w.name))
-    .map((w) => ({
+  // Clean up worker worktrees only when the entire merge succeeded (keep all worktrees intact on conflict for retry).
+  if (mergeResult.ok) {
+    const toCleanup = existingWorktrees.map((w) => ({
       worktreePath: w.worktreePath,
       branch: w.branch || getWorkerWorktreeBranch(runtimeOrSnapshot.swarmId, w.name)
     }));
-
-  if (toCleanup.length > 0) {
-    await cleanupSwarmWorktrees({ workspaceRoot, worktrees: toCleanup });
+    if (toCleanup.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot, worktrees: toCleanup });
+    }
   }
 
   const summaryObj = {
@@ -1191,7 +1189,7 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env) {
       kind: "system",
       text: mergeResult.ok
         ? `Merged isolated worktrees cleanly: ${mergeResult.filesApplied.length} file(s) applied from [${mergeResult.mergedWorkers.join(", ")}].`
-        : `Merged worktrees with ${mergeResult.conflicts.length} conflict(s); ${mergeResult.filesApplied.length} non-conflicting file(s) applied.`
+        : `Worktree merge aborted with ${mergeResult.conflicts.length} conflict(s); no files were applied and all worktrees were preserved for retry.`
     });
     await schedulePersist(runtimeOrSnapshot);
   } else {
@@ -1208,7 +1206,7 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env) {
       kind: "system",
       text: mergeResult.ok
         ? `Merged isolated worktrees cleanly: ${mergeResult.filesApplied.length} file(s) applied from [${mergeResult.mergedWorkers.join(", ")}].`
-        : `Merged worktrees with ${mergeResult.conflicts.length} conflict(s); ${mergeResult.filesApplied.length} non-conflicting file(s) applied.`
+        : `Worktree merge aborted with ${mergeResult.conflicts.length} conflict(s); no files were applied and all worktrees were preserved for retry.`
     });
     await persistSwarmSnapshot(getSwarmFilePath(runtimeOrSnapshot.swarmId, env), runtimeOrSnapshot);
   }

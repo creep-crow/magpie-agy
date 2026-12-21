@@ -12,7 +12,7 @@ import {
   getWorktreeSummary,
   mergeSwarmWorktrees
 } from "./worktree-manager.mjs";
-import { startMagpieSwarm } from "./swarm-engine.mjs";
+import { mergeMagpieSwarmWorktrees, startMagpieSwarm } from "./swarm-engine.mjs";
 import { loadWorkspaceRules } from "./workspace-rules.mjs";
 
 function runGitSync(args, cwd) {
@@ -314,15 +314,15 @@ test("mergeSwarmWorktrees preserves deterministic conflict ordering for worker-o
 
     const res = await mergeSwarmWorktrees({ workspaceRoot: repoDir, workers });
     assert.equal(res.ok, false);
-    assert.deepEqual(res.mergedWorkers, ["w-clean"]);
-    assert.deepEqual(res.filesApplied, ["clean.js"]);
+    assert.deepEqual(res.mergedWorkers, []);
+    assert.deepEqual(res.filesApplied, []);
     assert.deepEqual(res.conflicts, [
       { file: "shared.js", reason: "worker-overlap", workers: ["w-c", "w-a", "w-b"] },
       { file: "dirty.js", reason: "dirty-main", workers: ["w-dirty"] }
     ]);
 
-    // Verify main repo files: clean applied, conflicted untouched
-    assert.equal(await fsp.readFile(path.join(repoDir, "clean.js"), "utf8"), 'export const c = "clean";\n');
+    // Atomic all-or-nothing: zero files written to main repo when conflicts exist
+    assert.equal(await fsp.readFile(path.join(repoDir, "clean.js"), "utf8"), "export const c = 0;\n");
     assert.equal(await fsp.readFile(path.join(repoDir, "shared.js"), "utf8"), "export const s = 0;\n");
     assert.equal(await fsp.readFile(path.join(repoDir, "dirty.js"), "utf8"), 'export const d = "main-dirty";\n');
 
@@ -866,8 +866,8 @@ test("mergeSwarmWorktrees blocks dangling symlinks and symlinked parent director
 
     assert.equal(mergeResult.ok, false);
     assert.deepEqual(mergeResult.mergedWorkers, []);
-    assert.deepEqual(mergeResult.filesApplied, ["safe.txt"]);
-    assert.equal(await fsp.readFile(path.join(repoDir, "safe.txt"), "utf8"), "v2\n");
+    assert.deepEqual(mergeResult.filesApplied, []);
+    assert.equal(await fsp.readFile(path.join(repoDir, "safe.txt"), "utf8"), "v1\n");
 
     // Verify no symlink escape succeeded
     assert.equal(fs.existsSync(path.join(repoDir, "dangling_src.txt")), false);
@@ -887,5 +887,233 @@ test("mergeSwarmWorktrees blocks dangling symlinks and symlinked parent director
     await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(outsideDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("mergeSwarmWorktrees detects HEAD drift (main-diverged) and aborts atomically without partial writes (Probe P3)", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-drift-p3-");
+  const worktrees = [];
+  try {
+    await fsp.writeFile(path.join(repoDir, "user.txt"), "initial-user\n", "utf8");
+    await fsp.writeFile(path.join(repoDir, "shared.txt"), "initial-shared\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial"], repoDir);
+
+    const wt1 = await createWorkerWorktree({
+      swarmId: "swarm-p3",
+      workerName: "w1",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    const wt2 = await createWorkerWorktree({
+      swarmId: "swarm-p3",
+      workerName: "w2",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    worktrees.push(wt1, wt2);
+
+    // Worker 1 edits user.txt, shared.txt, and adds w1-only.txt
+    await fsp.writeFile(path.join(wt1.worktreePath, "user.txt"), "worker1-edit\n", "utf8");
+    await fsp.writeFile(path.join(wt1.worktreePath, "shared.txt"), "worker1-shared\n", "utf8");
+    await fsp.writeFile(path.join(wt1.worktreePath, "w1-only.txt"), "w1-only-content\n", "utf8");
+
+    // Worker 2 edits shared.txt and adds w2-only.txt
+    await fsp.writeFile(path.join(wt2.worktreePath, "shared.txt"), "worker2-shared\n", "utf8");
+    await fsp.writeFile(path.join(wt2.worktreePath, "w2-only.txt"), "w2-only-content\n", "utf8");
+
+    // User edits and commits user.txt on main HEAD while workers are running
+    await fsp.writeFile(path.join(repoDir, "user.txt"), "user-committed-edit\n", "utf8");
+    runGitSync(["add", "user.txt"], repoDir);
+    runGitSync(["commit", "-m", "user updates user.txt"], repoDir);
+
+    const workers = [
+      { name: "w1", worktreePath: wt1.worktreePath, branch: wt1.branch, baseCommit: wt1.baseCommit },
+      { name: "w2", worktreePath: wt2.worktreePath, branch: wt2.branch, baseCommit: wt2.baseCommit }
+    ];
+
+    const res = await mergeSwarmWorktrees({ workspaceRoot: repoDir, workers });
+    assert.equal(res.ok, false);
+    assert.deepEqual(res.mergedWorkers, []);
+    assert.deepEqual(res.filesApplied, []);
+    assert.deepEqual(res.conflicts, [
+      { file: "shared.txt", reason: "worker-overlap", workers: ["w1", "w2"] },
+      { file: "user.txt", reason: "main-diverged", workers: ["w1"] }
+    ]);
+
+    // Committed user.txt must remain intact, and disjoint files must NOT be written
+    assert.equal(await fsp.readFile(path.join(repoDir, "user.txt"), "utf8"), "user-committed-edit\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "shared.txt"), "utf8"), "initial-shared\n");
+    assert.equal(fs.existsSync(path.join(repoDir, "w1-only.txt")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, "w2-only.txt")), false);
+  } finally {
+    if (worktrees.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("mergeSwarmWorktrees flags all modified files as main-diverged when baseCommit is missing or invalid", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-badbase-");
+  const worktrees = [];
+  try {
+    await fsp.writeFile(path.join(repoDir, "a.txt"), "base-a\n", "utf8");
+    await fsp.writeFile(path.join(repoDir, "b.txt"), "base-b\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial"], repoDir);
+
+    const wtMissing = await createWorkerWorktree({
+      swarmId: "swarm-badbase",
+      workerName: "w-missing",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    const wtInvalid = await createWorkerWorktree({
+      swarmId: "swarm-badbase",
+      workerName: "w-invalid",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    worktrees.push(wtMissing, wtInvalid);
+
+    await fsp.writeFile(path.join(wtMissing.worktreePath, "a.txt"), "worker-a\n", "utf8");
+    await fsp.writeFile(path.join(wtInvalid.worktreePath, "b.txt"), "worker-b\n", "utf8");
+
+    const res = await mergeSwarmWorktrees({
+      workspaceRoot: repoDir,
+      workers: [
+        { name: "w-missing", worktreePath: wtMissing.worktreePath, branch: wtMissing.branch, baseCommit: null },
+        {
+          name: "w-invalid",
+          worktreePath: wtInvalid.worktreePath,
+          branch: wtInvalid.branch,
+          baseCommit: "0000000000000000000000000000000000000000"
+        }
+      ]
+    });
+
+    assert.equal(res.ok, false);
+    assert.deepEqual(res.mergedWorkers, []);
+    assert.deepEqual(res.filesApplied, []);
+    assert.deepEqual(res.conflicts, [
+      { file: "a.txt", reason: "main-diverged", workers: ["w-missing"] },
+      { file: "b.txt", reason: "main-diverged", workers: ["w-invalid"] }
+    ]);
+    assert.equal(await fsp.readFile(path.join(repoDir, "a.txt"), "utf8"), "base-a\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "b.txt"), "utf8"), "base-b\n");
+  } finally {
+    if (worktrees.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("mergeMagpieSwarmWorktrees preserves all worktrees on conflict and succeeds cleanly on retry without spurious dirty-main errors", async () => {
+  const gateway = await startMockGateway();
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-retry-");
+  const worktreesToCleanup = [];
+  try {
+    await fsp.writeFile(path.join(repoDir, "shared.txt"), "initial-shared\n", "utf8");
+    await fsp.writeFile(path.join(repoDir, "user.txt"), "initial-user\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial"], repoDir);
+
+    const baseEnv = { ...process.env, PLUGIN_DATA: dataDir };
+    const cfgOverrides = { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" };
+
+    const started = await startMagpieSwarm(
+      {
+        title: "Retry Merge Idempotency",
+        model: "mock/test-model",
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        allowWrite: true,
+        isolatedWorktree: true,
+        autoMergeWorktrees: false,
+        concurrency: 3,
+        configOverrides: cfgOverrides,
+        workers: [
+          { name: "w1", task: "Edit shared and user" },
+          { name: "w2", task: "Edit shared and w2-only" },
+          { name: "w3", task: "Edit w3-clean" }
+        ]
+      },
+      baseEnv
+    );
+
+    const byName = new Map(started.snapshot.workers.map((w) => [w.name, w]));
+    const w1 = byName.get("w1");
+    const w2 = byName.get("w2");
+    const w3 = byName.get("w3");
+    worktreesToCleanup.push(w1.worktreePath, w2.worktreePath, w3.worktreePath);
+
+    // Populate edits in each worker's isolated worktree
+    await fsp.writeFile(path.join(w1.worktreePath, "shared.txt"), "w1-shared\n", "utf8");
+    await fsp.writeFile(path.join(w1.worktreePath, "user.txt"), "w1-user\n", "utf8");
+    await fsp.writeFile(path.join(w1.worktreePath, "w1-only.txt"), "w1-only\n", "utf8");
+
+    await fsp.writeFile(path.join(w2.worktreePath, "shared.txt"), "w2-shared\n", "utf8");
+    await fsp.writeFile(path.join(w2.worktreePath, "w2-only.txt"), "w2-only\n", "utf8");
+
+    await fsp.writeFile(path.join(w3.worktreePath, "w3-clean.txt"), "w3-clean\n", "utf8");
+
+    // Commit a user edit to user.txt on main HEAD
+    await fsp.writeFile(path.join(repoDir, "user.txt"), "user-committed\n", "utf8");
+    runGitSync(["add", "user.txt"], repoDir);
+    runGitSync(["commit", "-m", "user edit on HEAD"], repoDir);
+
+    // First merge attempt: must fail atomically, write nothing, and keep ALL worktrees (including w3)
+    const first = await mergeMagpieSwarmWorktrees(started.swarmId, baseEnv);
+    assert.equal(first.mergeResult.ok, false);
+    assert.deepEqual(first.mergeResult.mergedWorkers, []);
+    assert.deepEqual(first.mergeResult.filesApplied, []);
+    assert.deepEqual(first.mergeResult.conflicts, [
+      { file: "shared.txt", reason: "worker-overlap", workers: ["w1", "w2"] },
+      { file: "user.txt", reason: "main-diverged", workers: ["w1"] }
+    ]);
+
+    assert.equal(await fsp.readFile(path.join(repoDir, "user.txt"), "utf8"), "user-committed\n");
+    assert.equal(fs.existsSync(path.join(repoDir, "w1-only.txt")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, "w2-only.txt")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, "w3-clean.txt")), false);
+    assert.equal(fs.existsSync(w1.worktreePath), true, "w1 worktree must remain on disk after conflict");
+    assert.equal(fs.existsSync(w2.worktreePath), true, "w2 worktree must remain on disk after conflict");
+    assert.equal(fs.existsSync(w3.worktreePath), true, "w3 worktree must remain on disk after conflict");
+
+    // Resolve conflicts: revert w2's edit to shared.txt and revert w1's edit to user.txt
+    runGitSync(["checkout", "--", "shared.txt"], w2.worktreePath);
+    runGitSync(["checkout", "--", "user.txt"], w1.worktreePath);
+
+    // Retry merge: must succeed cleanly with zero dirty-main errors and clean up all worktrees
+    const retry = await mergeMagpieSwarmWorktrees(started.swarmId, baseEnv);
+    assert.equal(retry.mergeResult.ok, true);
+    assert.deepEqual(retry.mergeResult.conflicts, []);
+    assert.deepEqual(retry.mergeResult.mergedWorkers, ["w1", "w2", "w3"]);
+    assert.deepEqual(retry.mergeResult.filesApplied, [
+      "shared.txt",
+      "w1-only.txt",
+      "w2-only.txt",
+      "w3-clean.txt"
+    ]);
+
+    assert.equal(await fsp.readFile(path.join(repoDir, "user.txt"), "utf8"), "user-committed\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "shared.txt"), "utf8"), "w1-shared\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "w1-only.txt"), "utf8"), "w1-only\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "w2-only.txt"), "utf8"), "w2-only\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "w3-clean.txt"), "utf8"), "w3-clean\n");
+    assert.equal(fs.existsSync(w1.worktreePath), false, "w1 worktree should be cleaned up after clean merge");
+    assert.equal(fs.existsSync(w2.worktreePath), false, "w2 worktree should be cleaned up after clean merge");
+    assert.equal(fs.existsSync(w3.worktreePath), false, "w3 worktree should be cleaned up after clean merge");
+  } finally {
+    if (worktreesToCleanup.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees: worktreesToCleanup }).catch(() => {});
+    }
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
   }
 });

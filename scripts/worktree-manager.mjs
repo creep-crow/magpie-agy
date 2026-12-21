@@ -224,6 +224,20 @@ function parsePorcelainZ(stdout) {
 }
 
 /**
+ * Parses `git -c core.quotepath=false diff --name-only -z <baseCommit> HEAD` output into a Set<relPath>.
+ */
+function parseDiffNameOnlyZ(stdout) {
+  const files = new Set();
+  if (!stdout) return files;
+  for (const token of stdout.split("\0")) {
+    const rel = normalizePosixRel(token);
+    if (!rel || rel === ".git" || rel.startsWith(".git/")) continue;
+    files.add(rel);
+  }
+  return files;
+}
+
+/**
  * Parses `git -c core.quotepath=false diff --name-status -z <baseCommit>` output.
  */
 function parseDiffNameStatusZ(stdout) {
@@ -429,9 +443,10 @@ export async function getWorktreeSummary(worktreePath, baseCommit = null) {
 
 /**
  * Inspects all worker worktrees for modified/added/deleted/untracked files, checks for
- * cross-worker overlaps and dirty main working tree conflicts BEFORE modifying workspaceRoot,
- * cleanly applies non-conflicting file edits/additions/deletions into workspaceRoot, and reports:
- *   { ok, mergedWorkers, conflicts, filesApplied }
+ * cross-worker overlaps, dirty main working tree conflicts, HEAD drift since each worker's
+ * baseCommit, and path/symlink confinement BEFORE modifying workspaceRoot.
+ * Applies changes atomically (all-or-nothing): when any conflict exists, zero files are
+ * written to repoRoot and `{ ok: false, mergedWorkers: [], conflicts, filesApplied: [] }` is returned.
  */
 export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
   const gitInfo = await detectGitRepo(workspaceRoot);
@@ -442,7 +457,15 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
   }
   const repoRoot = gitInfo.repoRoot;
 
-  // 1. Detect dirty files in main repo working tree BEFORE touching anything
+  // 1. Resolve current HEAD and detect dirty files in main repo working tree BEFORE touching anything
+  let currentHead = null;
+  try {
+    const headRes = await runGit(["rev-parse", "HEAD"], repoRoot);
+    currentHead = headRes.stdout.trim() || null;
+  } catch {
+    currentHead = null;
+  }
+
   const mainStatusRes = await runGit(
     ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
     repoRoot
@@ -460,117 +483,199 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
       return null;
     }
     const workerName = String(w.name || path.basename(absWt));
-    const { changes, blocked } = await collectWorktreeChanges(absWt, w.baseCommit || null);
+    const baseCommit = typeof w.baseCommit === "string" ? w.baseCommit.trim() : "";
+    const { changes, blocked } = await collectWorktreeChanges(absWt, baseCommit || null);
     return {
       name: workerName,
       worktreePath: absWt,
       branch: w.branch || null,
+      baseCommit,
       changes,
       blocked
     };
   });
 
   const workerEntries = [];
-  const fileToWorkers = new Map();
+  const fileToEntries = new Map();
+  const distinctBaseCommits = [];
+  const seenBaseCommits = new Set();
 
   for (const entry of collected) {
     if (!entry) continue;
     workerEntries.push(entry);
+    if (entry.baseCommit && !seenBaseCommits.has(entry.baseCommit)) {
+      seenBaseCommits.add(entry.baseCommit);
+      distinctBaseCommits.push(entry.baseCommit);
+    }
     for (const rel of entry.changes.keys()) {
-      if (!fileToWorkers.has(rel)) fileToWorkers.set(rel, []);
-      fileToWorkers.get(rel).push(entry.name);
+      if (!fileToEntries.has(rel)) fileToEntries.set(rel, []);
+      fileToEntries.get(rel).push(entry);
     }
   }
 
-  // 3. Detect ALL conflicts upfront before modifying workspaceRoot
-  const conflicts = [];
-  const conflictedFiles = new Set();
+  // 3. Compare each distinct worker baseCommit against current HEAD
+  // Map<baseCommit, Set<string> | null> where null indicates invalid/unresolvable baseCommit
+  const baseCommitToDivergedFiles = new Map();
+  const divergedResults = await mapWithConcurrency(
+    distinctBaseCommits,
+    DEFAULT_WORKTREE_CONCURRENCY,
+    async (baseCommit) => {
+      if (!currentHead || baseCommit.startsWith("-")) {
+        return { baseCommit, divergedFiles: null };
+      }
+      if (baseCommit === currentHead) {
+        return { baseCommit, divergedFiles: new Set() };
+      }
+      try {
+        const { stdout } = await runGit(
+          ["-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "-z", baseCommit, "HEAD", "--"],
+          repoRoot
+        );
+        return { baseCommit, divergedFiles: parseDiffNameOnlyZ(stdout) };
+      } catch {
+        return { baseCommit, divergedFiles: null };
+      }
+    }
+  );
+  for (const item of divergedResults) {
+    baseCommitToDivergedFiles.set(item.baseCommit, item.divergedFiles);
+  }
 
-  for (const [rel, touchingWorkers] of fileToWorkers.entries()) {
-    if (touchingWorkers.length > 1) {
-      conflictedFiles.add(rel);
-      conflicts.push({
+  // 4. Preflight ALL conflicts and confinement checks upfront before mutating repoRoot
+  const overlapConflicts = [];
+  const dirtyMainConflicts = [];
+  const mainDivergedConflicts = [];
+  const confinementConflicts = [];
+  const singleWorkerCandidates = [];
+
+  for (const [rel, touchingEntries] of fileToEntries.entries()) {
+    const touchingWorkers = touchingEntries.map((e) => e.name);
+    if (touchingEntries.length > 1) {
+      overlapConflicts.push({
         file: rel,
         reason: "worker-overlap",
         workers: touchingWorkers
       });
     } else if (mainDirtyFiles.has(rel)) {
-      conflictedFiles.add(rel);
-      conflicts.push({
+      dirtyMainConflicts.push({
         file: rel,
         reason: "dirty-main",
         workers: touchingWorkers
       });
+    } else {
+      const entry = touchingEntries[0];
+      singleWorkerCandidates.push({
+        rel,
+        entry,
+        action: entry.changes.get(rel)
+      });
     }
   }
 
-  // 4. Cleanly apply all non-conflicting file edits/additions/deletions into repoRoot
-  const filesApplied = [];
-  const mergedWorkers = [];
+  const candidateChecks = await mapWithConcurrency(
+    singleWorkerCandidates,
+    DEFAULT_WORKTREE_CONCURRENCY,
+    async ({ rel, entry, action }) => {
+      const destCheck = await validateConfinedWorktreePath(repoRoot, rel, {
+        requireRegularFile: false
+      });
+      if (!destCheck.ok) {
+        return {
+          kind: "confinement",
+          conflict: { file: rel, reason: destCheck.reason, workers: [entry.name] }
+        };
+      }
+
+      let srcPath = null;
+      if (action !== "deleted") {
+        const srcCheck = await validateConfinedWorktreePath(entry.worktreePath, rel, {
+          requireRegularFile: true
+        });
+        if (!srcCheck.ok) {
+          return {
+            kind: "confinement",
+            conflict: { file: rel, reason: srcCheck.reason, workers: [entry.name] }
+          };
+        }
+        srcPath = srcCheck.absPath;
+      }
+
+      const divergedFiles = entry.baseCommit
+        ? baseCommitToDivergedFiles.get(entry.baseCommit)
+        : null;
+      if (divergedFiles === null || divergedFiles === undefined || divergedFiles.has(rel)) {
+        return {
+          kind: "main-diverged",
+          conflict: { file: rel, reason: "main-diverged", workers: [entry.name] }
+        };
+      }
+
+      return {
+        kind: "apply",
+        rel,
+        action,
+        srcPath,
+        destPath: destCheck.absPath
+      };
+    }
+  );
+
+  const plannedOperations = [];
+  for (const res of candidateChecks) {
+    if (res.kind === "main-diverged") {
+      mainDivergedConflicts.push(res.conflict);
+    } else if (res.kind === "confinement") {
+      confinementConflicts.push(res.conflict);
+    } else if (res.kind === "apply") {
+      plannedOperations.push(res);
+    }
+  }
 
   for (const entry of workerEntries) {
-    let workerHadConflict = false;
-
     for (const blockedItem of entry.blocked || []) {
-      workerHadConflict = true;
-      conflicts.push({
+      confinementConflicts.push({
         file: blockedItem.file,
         reason: blockedItem.reason,
         workers: [entry.name]
       });
     }
+  }
 
-    for (const [rel, action] of entry.changes.entries()) {
-      if (conflictedFiles.has(rel)) {
-        workerHadConflict = true;
-        continue;
-      }
+  const conflicts = [
+    ...overlapConflicts,
+    ...dirtyMainConflicts,
+    ...mainDivergedConflicts,
+    ...confinementConflicts
+  ];
 
-      const destCheck = await validateConfinedWorktreePath(repoRoot, rel, {
-        requireRegularFile: false
-      });
-      if (!destCheck.ok) {
-        workerHadConflict = true;
-        conflicts.push({
-          file: rel,
-          reason: destCheck.reason,
-          workers: [entry.name]
-        });
-        continue;
-      }
+  // 5. Atomic all-or-nothing gate: abort without mutating repoRoot if any conflict exists
+  if (conflicts.length > 0) {
+    return {
+      ok: false,
+      mergedWorkers: [],
+      conflicts,
+      filesApplied: []
+    };
+  }
 
-      if (action === "deleted") {
-        await fsp.rm(destCheck.absPath, { force: true });
-      } else {
-        const srcCheck = await validateConfinedWorktreePath(entry.worktreePath, rel, {
-          requireRegularFile: true
-        });
-        if (!srcCheck.ok) {
-          workerHadConflict = true;
-          conflicts.push({
-            file: rel,
-            reason: srcCheck.reason,
-            workers: [entry.name]
-          });
-          continue;
-        }
-        await fsp.mkdir(path.dirname(destCheck.absPath), { recursive: true });
-        await fsp.copyFile(srcCheck.absPath, destCheck.absPath);
-      }
-      filesApplied.push(rel);
+  // 6. Apply all validated operations into repoRoot
+  const filesApplied = [];
+  for (const op of plannedOperations) {
+    if (op.action === "deleted") {
+      await fsp.rm(op.destPath, { force: true });
+    } else {
+      await fsp.mkdir(path.dirname(op.destPath), { recursive: true });
+      await fsp.copyFile(op.srcPath, op.destPath);
     }
-
-    if (!workerHadConflict) {
-      mergedWorkers.push(entry.name);
-    }
+    filesApplied.push(op.rel);
   }
 
   filesApplied.sort((a, b) => a.localeCompare(b));
 
   return {
-    ok: conflicts.length === 0,
-    mergedWorkers,
-    conflicts,
+    ok: true,
+    mergedWorkers: workerEntries.map((entry) => entry.name),
+    conflicts: [],
     filesApplied
   };
 }

@@ -3707,8 +3707,8 @@ function renderMergeConflictBannerHtml(sw, mergeObj) {
   const retrying = state.busyAction === "merge";
   const appliedNote =
     applied.length > 0
-      ? "（其余 " + applied.length + " 个无冲突文件已应用，冲突工作树已保留在磁盘上）"
-      : "（冲突工作树已保留在磁盘上，解决后可重试合并）";
+      ? "（其余 " + applied.length + " 个无冲突文件已应用，工作树已保留在磁盘上）"
+      : "（本次未应用任何文件，所有工作树已保留在磁盘上，解决冲突后可重试合并）";
 
   const itemsHtml = conflicts
     .map((c) => {
@@ -3734,6 +3734,10 @@ function renderMergeConflictBannerHtml(sw, mergeObj) {
         reasonLabel = "主工作区存在未提交改动";
         guidance =
           "主工作区中的该文件包含未提交的本地修改，与工作树改动冲突。请先提交、暂存或还原主工作区改动，再点击「重试合并」。";
+      } else if (reason === "main-diverged") {
+        reasonLabel = "主分支已产生新提交";
+        guidance =
+          "自工作树创建后，主分支 HEAD 已提交对该文件的修改（或缺少有效基准提交）。请先对比主工作区与工作树中的改动并手动合并，完成后点击「重试合并」。";
       } else if (reason) {
         reasonLabel = reason;
       }

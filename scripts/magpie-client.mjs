@@ -12,6 +12,7 @@ import {
   preloadRawContextSpecs
 } from "./context-loader.mjs";
 import { requestJson, streamChatCompletion } from "./http-transport.mjs";
+import { createMetadataIndex } from "./metadata-index.mjs";
 import {
   invokeAnthropicMessagesEndpoint,
   invokeResponsesEndpoint,
@@ -448,6 +449,18 @@ function stripHeavyMediaForStorage(content) {
     .join("\n");
 }
 
+function extractSessionSummary(raw, fileName) {
+  if (!raw || typeof raw !== "object") return null;
+  return {
+    sessionId: raw.sessionId || fileName.slice(0, -5),
+    lastModel: raw.lastModel || "unknown",
+    turns: Array.isArray(raw.messages) ? Math.floor(raw.messages.length / 2) : 0,
+    updatedAt: raw.updatedAt || null
+  };
+}
+
+const sessionIndex = createMetadataIndex({ extractSummary: extractSessionSummary });
+
 export async function saveSessionHistory(sessionId, modelId, messages, env = process.env) {
   const safeId = sanitizeSessionId(sessionId);
   const dir = getSessionsDir(env);
@@ -462,42 +475,30 @@ export async function saveSessionHistory(sessionId, modelId, messages, env = pro
     updatedAt: new Date().toISOString(),
     messages: compactMessages
   };
-  await fsp.writeFile(path.join(dir, `${safeId}.json`), `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  const fileName = `${safeId}.json`;
+  await fsp.writeFile(path.join(dir, fileName), `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  await sessionIndex.upsert(dir, fileName, extractSessionSummary(payload, fileName));
 }
 
 export async function listStoredSessions(env = process.env) {
   const dir = getSessionsDir(env);
-  try {
-    const entries = await fsp.readdir(dir);
-    const out = [];
-    for (const name of entries) {
-      if (!name.endsWith(".json")) continue;
-      try {
-        const raw = JSON.parse(await fsp.readFile(path.join(dir, name), "utf8"));
-        out.push({
-          sessionId: raw.sessionId || name.slice(0, -5),
-          lastModel: raw.lastModel || "unknown",
-          turns: Array.isArray(raw.messages) ? Math.floor(raw.messages.length / 2) : 0,
-          updatedAt: raw.updatedAt || null
-        });
-      } catch {
-        // ignore malformed file
-      }
-    }
-    return out.sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
-  } catch {
-    return [];
-  }
+  const indexed = await sessionIndex.list(dir);
+  return indexed
+    .map((entry) => ({ ...entry }))
+    .sort((a, b) => String(b.updatedAt || "").localeCompare(String(a.updatedAt || "")));
 }
 
 export async function clearStoredSession(sessionId, env = process.env) {
   const dir = getSessionsDir(env);
   if (sessionId === "*" || sessionId === "all") {
     await fsp.rm(dir, { recursive: true, force: true });
+    await sessionIndex.clear(dir);
     return { cleared: "all" };
   }
   const safeId = sanitizeSessionId(sessionId);
-  await fsp.rm(path.join(dir, `${safeId}.json`), { force: true });
+  const fileName = `${safeId}.json`;
+  await fsp.rm(path.join(dir, fileName), { force: true });
+  await sessionIndex.remove(dir, fileName);
   return { cleared: safeId };
 }
 

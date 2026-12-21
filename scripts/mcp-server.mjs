@@ -168,7 +168,14 @@ function trimSnapshotForPayload(snapshot, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYT
         verifyResult: trimVerifyResult(w?.verifyResult, s.verifyChars),
         lastSummary: typeof w?.lastSummary === "string" ? truncateText(w.lastSummary, s.summaryChars) : w?.lastSummary,
         error: typeof w?.error === "string" ? truncateText(w.error, s.summaryChars) : w?.error
-      }))
+      })),
+      ...(Array.isArray(snapshot.worktreeCleanupErrors)
+        ? {
+            worktreeCleanupErrors: snapshot.worktreeCleanupErrors.map((e) =>
+              truncateText(String(e ?? ""), s.summaryChars)
+            )
+          }
+        : {})
     };
 
     if (Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes) {
@@ -506,6 +513,16 @@ function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
     const conflicts = Array.isArray(m.conflicts) ? m.conflicts.length : 0;
     lines.push(
       `- **Worktree Merge**: ${statusLabel} (${applied} file(s) applied${conflicts ? `, ${conflicts} conflict(s)` : ""})`
+    );
+  }
+  if (Array.isArray(snapshot.worktreeCleanupErrors) && snapshot.worktreeCleanupErrors.length > 0 && !snapshot.worktreesCleanedUp) {
+    const remaining = workers
+      .filter((w) => w && w.worktreePath)
+      .map((w) => `\`@${w.name}\`: \`${w.worktreePath}\``);
+    lines.push(
+      `> ⚠️ **Worktree cleanup incomplete**: ${snapshot.worktreeCleanupErrors.join("; ")}${
+        remaining.length > 0 ? ` | Remaining: ${remaining.join(", ")}` : ""
+      }`
     );
   }
   lines.push("");
@@ -1099,7 +1116,7 @@ class MagpieMcpServer {
     if (typeof explicitId === "string" && explicitId.trim()) {
       return explicitId.trim();
     }
-    const swarms = await listMagpieSwarms(process.env);
+    const swarms = await listMagpieSwarms(process.env, { limit: 1 });
     if (swarms.length > 0 && swarms[0]?.swarmId) {
       return swarms[0].swarmId;
     }
@@ -1158,7 +1175,7 @@ class MagpieMcpServer {
     if (name === "magpie_swarm_control") {
       const action = String(args.action || "status").trim().toLowerCase();
       if (action === "list") {
-        const swarms = await listMagpieSwarms(process.env);
+        const swarms = await listMagpieSwarms(process.env, { limit: MAX_SWARM_LIST_ITEMS });
         return {
           text: formatSwarmListMarkdown(swarms),
           structuredContent: { swarms: swarms.slice(0, MAX_SWARM_LIST_ITEMS) }
@@ -1205,12 +1222,17 @@ class MagpieMcpServer {
         const swarmId = await this.resolveSwarmId(args.swarmId);
         const cleanupWorktrees = args.cleanupWorktrees !== undefined ? Boolean(args.cleanupWorktrees) : true;
         const snapshot = await stopMagpieSwarm(swarmId, process.env, { cleanupWorktrees });
+        const cleanupErrors = Array.isArray(snapshot.worktreeCleanupErrors)
+          ? snapshot.worktreeCleanupErrors
+          : [];
+        const remainingCount = (snapshot.workers || []).filter((w) => w && w.worktreePath).length;
+        const headerNote = !cleanupWorktrees
+          ? "Swarm stop requested (isolated worktrees preserved)."
+          : cleanupErrors.length > 0 || (remainingCount > 0 && !snapshot.worktreesCleanedUp)
+            ? `Swarm stop requested, but ${remainingCount} worktree(s) could not be removed.`
+            : "Swarm stop requested.";
         return {
-          text: formatSwarmSnapshotMarkdown(snapshot, {
-            headerNote: cleanupWorktrees
-              ? "Swarm stop requested."
-              : "Swarm stop requested (isolated worktrees preserved)."
-          }),
+          text: formatSwarmSnapshotMarkdown(snapshot, { headerNote }),
           structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
         };
       }
@@ -1230,7 +1252,7 @@ class MagpieMcpServer {
 
     if (name === "open_magpie_swarm") {
       const [swarms, gateway] = await Promise.all([
-        listMagpieSwarms(process.env),
+        listMagpieSwarms(process.env, { limit: MAX_SWARM_LIST_ITEMS }),
         buildGatewaySummary()
       ]);
       const requestedId = typeof args.swarmId === "string" && args.swarmId.trim()
@@ -1268,7 +1290,7 @@ class MagpieMcpServer {
     // App-only UI tools
     if (name === "magpie_ui_list_swarms") {
       const [swarms, gateway] = await Promise.all([
-        listMagpieSwarms(process.env),
+        listMagpieSwarms(process.env, { limit: MAX_SWARM_LIST_ITEMS }),
         buildGatewaySummary()
       ]);
       const trimmedSwarms = swarms.slice(0, MAX_SWARM_LIST_ITEMS);
@@ -1315,10 +1337,18 @@ class MagpieMcpServer {
       if (!swarmId) throw new Error("'swarmId' is required.");
       const cleanupWorktrees = args.cleanupWorktrees !== undefined ? Boolean(args.cleanupWorktrees) : true;
       const swarm = await stopMagpieSwarm(swarmId, process.env, { cleanupWorktrees });
+      const cleanupErrors = Array.isArray(swarm.worktreeCleanupErrors) ? swarm.worktreeCleanupErrors : [];
+      const remainingCount = (swarm.workers || []).filter((w) => w && w.worktreePath).length;
+      let text;
+      if (!cleanupWorktrees) {
+        text = `Stopped swarm ${swarm.swarmId} (isolated worktrees preserved).`;
+      } else if (cleanupErrors.length > 0 || (remainingCount > 0 && !swarm.worktreesCleanedUp)) {
+        text = `Stopped swarm ${swarm.swarmId}, but ${remainingCount} worktree(s) could not be removed: ${cleanupErrors.join("; ")}`;
+      } else {
+        text = `Stopped swarm ${swarm.swarmId} and cleaned up temporary worktrees.`;
+      }
       return {
-        text: cleanupWorktrees
-          ? `Stopped swarm ${swarm.swarmId} and cleaned up temporary worktrees.`
-          : `Stopped swarm ${swarm.swarmId} (isolated worktrees preserved).`,
+        text,
         structuredContent: { swarm: trimSnapshotForPayload(swarm) }
       };
     }

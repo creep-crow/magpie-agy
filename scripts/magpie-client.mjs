@@ -11,7 +11,11 @@ import {
   materializeContextForModel,
   preloadRawContextSpecs
 } from "./context-loader.mjs";
-import { requestJson, streamChatCompletion } from "./http-transport.mjs";
+import {
+  parseChatCompletionResponse,
+  requestJson,
+  streamChatCompletion
+} from "./http-transport.mjs";
 import { createMetadataIndex } from "./metadata-index.mjs";
 import {
   invokeAnthropicMessagesEndpoint,
@@ -502,6 +506,29 @@ export async function clearStoredSession(sessionId, env = process.env) {
   return { cleared: safeId };
 }
 
+function buildProtocolAttemptResult(
+  res,
+  { modelId, provider, protocolUsed, modelMeta, effort, resolvedTier, baseNotes }
+) {
+  return {
+    model: res.model || modelId,
+    provider,
+    protocolUsed,
+    content: res.content,
+    reasoning: res.reasoning,
+    assistantMessage: res.assistantMessage,
+    toolCalls: res.toolCalls,
+    finishReason: res.finishReason,
+    usage: res.usage,
+    estimatedCostUsd: estimateUsageCostUsd(res.usage, modelMeta?.pricing),
+    ttftMs: res.ttftMs,
+    latencyMs: res.latencyMs,
+    appliedEffort: effort,
+    appliedServiceTier: resolvedTier,
+    notes: [...baseNotes]
+  };
+}
+
 async function executeProtocolAttempt({
   cfg,
   protocol,
@@ -519,6 +546,14 @@ async function executeProtocolAttempt({
 }) {
   const startedAt = Date.now();
   const provider = modelMeta?.owned_by || String(modelId || "").split("/")[0] || "unknown";
+  const resultContext = {
+    modelId,
+    provider,
+    modelMeta,
+    effort,
+    resolvedTier,
+    baseNotes
+  };
 
   if (protocol === "responses") {
     const res = await invokeResponsesEndpoint({
@@ -534,23 +569,7 @@ async function executeProtocolAttempt({
       responseFormat,
       startedAt
     });
-    return {
-      model: res.model || modelId,
-      provider,
-      protocolUsed: "responses",
-      content: res.content,
-      reasoning: res.reasoning,
-      assistantMessage: res.assistantMessage,
-      toolCalls: res.toolCalls,
-      finishReason: res.finishReason,
-      usage: res.usage,
-      estimatedCostUsd: estimateUsageCostUsd(res.usage, modelMeta?.pricing),
-      ttftMs: res.ttftMs,
-      latencyMs: res.latencyMs,
-      appliedEffort: effort,
-      appliedServiceTier: resolvedTier,
-      notes: [...baseNotes]
-    };
+    return buildProtocolAttemptResult(res, { ...resultContext, protocolUsed: "responses" });
   }
 
   if (protocol === "messages") {
@@ -567,23 +586,7 @@ async function executeProtocolAttempt({
       responseFormat,
       startedAt
     });
-    return {
-      model: res.model || modelId,
-      provider,
-      protocolUsed: "messages",
-      content: res.content,
-      reasoning: res.reasoning,
-      assistantMessage: res.assistantMessage,
-      toolCalls: res.toolCalls,
-      finishReason: res.finishReason,
-      usage: res.usage,
-      estimatedCostUsd: estimateUsageCostUsd(res.usage, modelMeta?.pricing),
-      ttftMs: res.ttftMs,
-      latencyMs: res.latencyMs,
-      appliedEffort: effort,
-      appliedServiceTier: resolvedTier,
-      notes: [...baseNotes]
-    };
+    return buildProtocolAttemptResult(res, { ...resultContext, protocolUsed: "messages" });
   }
 
   // Default / explicit "chat" (/v1/chat/completions)
@@ -611,23 +614,7 @@ async function executeProtocolAttempt({
       firstByteTimeoutMs
     });
 
-    return {
-      model: streamed.model || modelId,
-      provider,
-      protocolUsed: "chat",
-      content: streamed.content,
-      reasoning: streamed.reasoning,
-      assistantMessage: streamed.assistantMessage,
-      toolCalls: streamed.toolCalls,
-      finishReason: streamed.finishReason,
-      usage: streamed.usage,
-      estimatedCostUsd: estimateUsageCostUsd(streamed.usage, modelMeta?.pricing),
-      ttftMs: streamed.ttftMs,
-      latencyMs: streamed.latencyMs,
-      appliedEffort: effort,
-      appliedServiceTier: resolvedTier,
-      notes: [...baseNotes]
-    };
+    return buildProtocolAttemptResult(streamed, { ...resultContext, protocolUsed: "chat" });
   }
 
   const data = await requestJson(`${cfg.baseUrl}/v1/chat/completions`, {
@@ -636,41 +623,18 @@ async function executeProtocolAttempt({
     body,
     timeoutMs: cfg.timeoutMs
   });
-  const choice = Array.isArray(data?.choices) ? data.choices[0] : null;
-  const msg = choice?.message || {};
-  const content =
-    typeof msg.content === "string"
-      ? msg.content
-      : Array.isArray(msg.content)
-        ? msg.content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("")
-        : "";
-  const reasoningRaw = msg.reasoning_content || msg.reasoning || null;
-  const reasoning = typeof reasoningRaw === "string" && reasoningRaw ? reasoningRaw : null;
-  const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error(
+      `Invalid JSON chat completion payload from ${cfg.baseUrl}/v1/chat/completions: expected an object.`
+    );
+  }
   const latencyMs = Date.now() - startedAt;
-
-  return {
-    model: data.model || modelId,
-    provider,
-    protocolUsed: "chat",
-    content,
-    reasoning,
-    assistantMessage: {
-      role: "assistant",
-      content: content || (toolCalls.length > 0 ? null : ""),
-      ...(reasoning ? { reasoning_content: reasoning } : {}),
-      ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {})
-    },
-    toolCalls,
-    finishReason: choice?.finish_reason || "stop",
-    usage: data.usage || null,
-    estimatedCostUsd: estimateUsageCostUsd(data.usage, modelMeta?.pricing),
+  const parsed = parseChatCompletionResponse(data, modelId, {
     ttftMs: latencyMs,
-    latencyMs,
-    appliedEffort: effort,
-    appliedServiceTier: resolvedTier,
-    notes: [...baseNotes]
-  };
+    latencyMs
+  });
+
+  return buildProtocolAttemptResult(parsed, { ...resultContext, protocolUsed: "chat" });
 }
 
 async function executeSingleAttempt({

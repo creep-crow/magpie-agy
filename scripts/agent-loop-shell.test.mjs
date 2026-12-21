@@ -41,8 +41,19 @@ async function waitForPidExit(pid, timeoutMs = 2_000) {
   return !isPidAlive(pid);
 }
 
-function buildGrandchildCommand(pidFile, { ignoreSigterm = false, sleepMs = 30_000 } = {}) {
-  const nodeExe = JSON.stringify(process.execPath);
+function quotePowerShellArg(value) {
+  return `'${String(value).replace(/'/g, "''")}'`;
+}
+
+function quotePosixArg(value) {
+  return `'${String(value).replace(/'/g, "'\\''")}'`;
+}
+
+async function buildGrandchildCommand(
+  tmpDir,
+  pidFile,
+  { ignoreSigterm = false, sleepMs = 30_000 } = {}
+) {
   const escapedPidFile = JSON.stringify(pidFile);
   const childScript = [
     'const fs = require("node:fs");',
@@ -52,12 +63,15 @@ function buildGrandchildCommand(pidFile, { ignoreSigterm = false, sleepMs = 30_0
     `setTimeout(() => {}, ${sleepMs});`
   ]
     .filter(Boolean)
-    .join(" ");
+    .join("\n");
+
+  const scriptFile = path.join(tmpDir, "grandchild.cjs");
+  await fsp.writeFile(scriptFile, `${childScript}\n`, "utf8");
 
   if (process.platform === "win32") {
-    return `& ${nodeExe} -e ${JSON.stringify(childScript)}`;
+    return `& ${quotePowerShellArg(process.execPath)} ${quotePowerShellArg(scriptFile)}`;
   }
-  return `${nodeExe} -e ${JSON.stringify(childScript)} & wait`;
+  return `${quotePosixArg(process.execPath)} ${quotePosixArg(scriptFile)} & wait`;
 }
 
 test("runBoundedShellCommand terminates full process tree on abort without hanging", async () => {
@@ -67,7 +81,7 @@ test("runBoundedShellCommand terminates full process tree on abort without hangi
   let grandchildPid = null;
 
   try {
-    const cmd = buildGrandchildCommand(pidFile, { sleepMs: 30_000 });
+    const cmd = await buildGrandchildCommand(tmpDir, pidFile, { sleepMs: 30_000 });
     const runPromise = runBoundedShellCommand(cmd, tmpDir, 30, controller.signal);
 
     grandchildPid = await waitForPidFile(pidFile);
@@ -107,7 +121,10 @@ test("runBoundedShellCommand escalates to SIGKILL when grandchild ignores SIGTER
   let grandchildPid = null;
 
   try {
-    const cmd = buildGrandchildCommand(pidFile, { ignoreSigterm: true, sleepMs: 30_000 });
+    const cmd = await buildGrandchildCommand(tmpDir, pidFile, {
+      ignoreSigterm: true,
+      sleepMs: 30_000
+    });
     const runPromise = runBoundedShellCommand(cmd, tmpDir, 30, controller.signal);
 
     grandchildPid = await waitForPidFile(pidFile);
@@ -146,7 +163,7 @@ test("runBoundedShellCommand terminates full process tree on timeout without han
   let grandchildPid = null;
 
   try {
-    const cmd = buildGrandchildCommand(pidFile, { sleepMs: 30_000 });
+    const cmd = await buildGrandchildCommand(tmpDir, pidFile, { sleepMs: 30_000 });
     const runPromise = runBoundedShellCommand(cmd, tmpDir, 2);
 
     grandchildPid = await waitForPidFile(pidFile);
@@ -179,18 +196,38 @@ test("runBoundedShellCommand terminates full process tree on timeout without han
 test("runBoundedShellCommand captures full stdout and stderr for normal piped commands", async () => {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-shell-normal-"));
   try {
-    const nodeExe = JSON.stringify(process.execPath);
+    const producerFile = path.join(tmpDir, "producer.cjs");
+    const consumerFile = path.join(tmpDir, "consumer.cjs");
+    await fsp.writeFile(
+      producerFile,
+      [
+        'process.stdout.write("alpha\\nbeta\\n");',
+        'process.stderr.write("err-line-1\\n");'
+      ].join("\n") + "\n",
+      "utf8"
+    );
+    await fsp.writeFile(
+      consumerFile,
+      [
+        'const fs = require("node:fs");',
+        'const input = fs.readFileSync(0, "utf8");',
+        "process.stdout.write(input.toUpperCase());",
+        'process.stderr.write("err-line-2\\n");'
+      ].join("\n") + "\n",
+      "utf8"
+    );
+
     const cmd =
       process.platform === "win32"
-        ? `& ${nodeExe} -e "process.stdout.write('alpha\\nbeta\\n'); process.stderr.write('err-line-1\\n')" | & ${nodeExe} -e "const fs=require('node:fs'); const input=fs.readFileSync(0,'utf8'); process.stdout.write(input.toUpperCase()); process.stderr.write('err-line-2\\n')"`
-        : `${nodeExe} -e "process.stdout.write('alpha\\nbeta\\n'); process.stderr.write('err-line-1\\n')" | ${nodeExe} -e "const fs=require('node:fs'); const input=fs.readFileSync(0,'utf8'); process.stdout.write(input.toUpperCase()); process.stderr.write('err-line-2\\n')"`;
+        ? `& ${quotePowerShellArg(process.execPath)} ${quotePowerShellArg(producerFile)} | & ${quotePowerShellArg(process.execPath)} ${quotePowerShellArg(consumerFile)}`
+        : `${quotePosixArg(process.execPath)} ${quotePosixArg(producerFile)} | ${quotePosixArg(process.execPath)} ${quotePosixArg(consumerFile)}`;
 
     const res = await runBoundedShellCommand(cmd, tmpDir, 15);
 
     assert.equal(res.exitCode, 0);
     assert.equal(res.timedOut, false);
     assert.equal(res.aborted, false);
-    assert.equal(res.stdout, "ALPHA\nBETA");
+    assert.equal(res.stdout.replace(/\r\n/g, "\n"), "ALPHA\nBETA");
     assert.match(res.stderr, /err-line-1/);
     assert.match(res.stderr, /err-line-2/);
   } finally {

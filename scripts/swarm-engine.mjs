@@ -1151,6 +1151,38 @@ async function executeWorkerJob(runtime, worker, reason) {
       }
     }
 
+    if (!turnFlags.postedPeerRequest && !isSwarmStopped(runtime) && worker.verifyCommand) {
+      if (!worker.verifyResult || worker.actor.tracker.dirtySinceVerify) {
+        await worker.actor.runVerification(null, runtime.abortController.signal);
+        syncActorStatsToWorker(worker, worker.actor.getStats());
+        if (isSwarmStopped(runtime)) {
+          worker.status = "stopped";
+          schedulePersist(runtime);
+          return;
+        }
+      }
+
+      if (!worker.verifyResult || worker.verifyResult.exitCode !== 0) {
+        const exitCode = worker.verifyResult?.exitCode;
+        worker.status = "failed";
+        worker.error =
+          exitCode !== undefined && exitCode !== null
+            ? `Verification failed (exit code ${exitCode}) for \`${worker.verifyCommand}\`.`
+            : `Verification failed (no result) for \`${worker.verifyCommand}\`.`;
+        if (turnRes.finalAnswer) {
+          worker.lastSummary = turnRes.finalAnswer;
+        }
+        appendBoardMessage(runtime, {
+          from: "system",
+          to: ["@all"],
+          kind: "system",
+          text: `Worker @${worker.name} failed: ${worker.error}`
+        });
+        schedulePersist(runtime);
+        return;
+      }
+    }
+
     if (turnFlags.finishedViaTool) {
       worker.status = "done";
       // If this worker was doing rework for a waiting verifier and didn't explicitly mention it, wake the verifier back up!

@@ -12,7 +12,8 @@ import {
   getWorktreeSummary,
   mergeSwarmWorktrees
 } from "./worktree-manager.mjs";
-import { startMagpieSwarm } from "./swarm-engine.mjs";
+import { mergeMagpieSwarmWorktrees, startMagpieSwarm } from "./swarm-engine.mjs";
+import { MagpieMcpServer } from "./mcp-server.mjs";
 import { loadWorkspaceRules } from "./workspace-rules.mjs";
 
 function runGitSync(args, cwd) {
@@ -887,5 +888,396 @@ test("mergeSwarmWorktrees blocks dangling symlinks and symlinked parent director
     await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(outsideDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+async function startScriptedMockGateway(onChatCompletion) {
+  const server = http.createServer((req, res) => {
+    if (req.method === "GET" && req.url === "/v1/models") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [{ id: "mock/test-model", tool_call: true }]
+        })
+      );
+      return;
+    }
+
+    if (req.method === "POST" && req.url === "/v1/chat/completions") {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        const parsed = JSON.parse(body);
+        const sysContent = String((parsed.messages || []).find((m) => m.role === "system")?.content || "");
+        const workerMatch = sysContent.match(/You are worker @([^\s,.\n]+)/);
+        const workerName = workerMatch ? workerMatch[1] : "unknown";
+        const toolResultsCount = (parsed.messages || []).filter((m) => m.role === "tool").length;
+        const outcome = onChatCompletion({ workerName, turn: toolResultsCount, parsed });
+        if (outcome.status && outcome.status !== 200) {
+          res.writeHead(outcome.status, { "Content-Type": "application/json" });
+          res.end(JSON.stringify(outcome.body || { error: { message: "Simulated gateway error" } }));
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: `chatcmpl-${workerName}-${toolResultsCount}`,
+            object: "chat.completion",
+            model: "mock/test-model",
+            choices: [
+              {
+                index: 0,
+                message: {
+                  role: "assistant",
+                  content: null,
+                  tool_calls: outcome.toolCalls
+                },
+                finish_reason: "tool_calls"
+              }
+            ],
+            usage: { prompt_tokens: 10, completion_tokens: 5 }
+          })
+        );
+      });
+      return;
+    }
+
+    res.writeHead(404);
+    res.end("Not Found");
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${addr.port}`,
+    close: () =>
+      new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections?.();
+      })
+  };
+}
+
+test("mergeMagpieSwarmWorktrees refuses to merge a failed worker with partial edits and preserves its worktree", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-failed-merge-");
+  const gateway = await startScriptedMockGateway(({ workerName, turn }) => {
+    if (workerName === "crasher" && turn === 0) {
+      return {
+        toolCalls: [
+          {
+            id: "call_write_corrupt",
+            type: "function",
+            function: {
+              name: "write_file",
+              arguments: JSON.stringify({
+                path: "main.txt",
+                content: "corrupted-by-failed-worker\n"
+              })
+            }
+          }
+        ]
+      };
+    }
+    return {
+      status: 500,
+      body: { error: { message: "Simulated HTTP 500 crash" } }
+    };
+  });
+
+  const prevPluginData = process.env.PLUGIN_DATA;
+  try {
+    await fsp.writeFile(path.join(repoDir, "main.txt"), "original-main\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial"], repoDir);
+
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key"
+    };
+
+    const { swarmId, snapshot: finalSnap } = await startMagpieSwarm(
+      {
+        title: "Failed Worker Partial Edit Regression",
+        workspaceRoot: repoDir,
+        model: "mock/test-model",
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: false,
+        workers: [{ name: "crasher", task: "Edit main.txt", isolatedWorktree: true }]
+      },
+      env
+    );
+
+    const crasher = finalSnap.workers.find((w) => w.name === "crasher");
+    assert.equal(crasher?.status, "failed");
+    assert.ok(crasher?.worktreePath && fs.existsSync(crasher.worktreePath));
+    assert.equal(
+      await fsp.readFile(path.join(crasher.worktreePath, "main.txt"), "utf8"),
+      "corrupted-by-failed-worker\n"
+    );
+
+    const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(mergeResult.ok, false);
+    assert.deepEqual(mergeResult.mergedWorkers, []);
+    assert.deepEqual(mergeResult.filesApplied, []);
+    assert.deepEqual(mergeResult.conflicts, []);
+    assert.equal(mergeResult.skippedWorkers.length, 1);
+    assert.equal(mergeResult.skippedWorkers[0].name, "crasher");
+    assert.equal(mergeResult.skippedWorkers[0].status, "failed");
+    assert.match(mergeResult.reason, /crasher/i);
+    assert.match(mergeResult.reason, /failed/i);
+
+    // Main repo must remain untouched and failed worktree must remain on disk for inspection
+    assert.equal(await fsp.readFile(path.join(repoDir, "main.txt"), "utf8"), "original-main\n");
+    assert.equal(fs.existsSync(crasher.worktreePath), true);
+
+    // Summary and board messages must preserve skipped worker metadata
+    assert.equal(snapshot.worktreeMergeSummary?.ok, false);
+    assert.equal(snapshot.worktreeMergeSummary?.skippedWorkers?.length, 1);
+    assert.equal(snapshot.worktreeMergeSummary?.skippedWorkers?.[0]?.name, "crasher");
+    assert.ok(
+      snapshot.board.some((m) => m.from === "system" && m.text.includes("crasher") && m.text.includes("failed")),
+      "Expected system board message to record skipped worker"
+    );
+
+    // Verify MCP merge formatting renders skippedWorkers and reason instead of conflict message
+    process.env.PLUGIN_DATA = dataDir;
+    const server = new MagpieMcpServer();
+    const mcpRes = await server.handleToolCall("magpie_swarm_control", {
+      action: "merge",
+      swarmId
+    });
+    assert.equal(mcpRes.structuredContent?.mergeResult?.ok, false);
+    assert.match(mcpRes.text, /\*\*Skipped Workers \(1\)\*\*: `crasher` \(failed\)/);
+    assert.match(mcpRes.text, /Reason/);
+    assert.doesNotMatch(mcpRes.text, /Merge blocked by conflicts/);
+  } finally {
+    if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPluginData;
+    await gateway.close().catch(() => {});
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("mergeMagpieSwarmWorktrees merges only done workers in a mixed swarm and preserves failed worktree", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-mixed-merge-");
+  const gateway = await startScriptedMockGateway(({ workerName, turn }) => {
+    if (workerName === "good") {
+      if (turn === 0) {
+        return {
+          toolCalls: [
+            {
+              id: "call_write_good",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({
+                  path: "good.txt",
+                  content: "clean-work\n"
+                })
+              }
+            }
+          ]
+        };
+      }
+      return {
+        toolCalls: [
+          {
+            id: "call_finish_good",
+            type: "function",
+            function: {
+              name: "finish_task",
+              arguments: JSON.stringify({ summary: "Wrote good.txt" })
+            }
+          }
+        ]
+      };
+    }
+
+    if (workerName === "crasher" && turn === 0) {
+      return {
+        toolCalls: [
+          {
+            id: "call_write_partial",
+            type: "function",
+            function: {
+              name: "write_file",
+              arguments: JSON.stringify({
+                path: "partial.txt",
+                content: "partial-unmerged-work\n"
+              })
+            }
+          }
+        ]
+      };
+    }
+
+    return {
+      status: 500,
+      body: { error: { message: "Simulated crasher failure" } }
+    };
+  });
+
+  try {
+    await fsp.writeFile(path.join(repoDir, "README.md"), "# mixed\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial"], repoDir);
+
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key"
+    };
+
+    const { swarmId, snapshot: finalSnap } = await startMagpieSwarm(
+      {
+        title: "Mixed Swarm Merge Test",
+        workspaceRoot: repoDir,
+        model: "mock/test-model",
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: false,
+        workers: [
+          { name: "good", task: "Create good.txt", isolatedWorktree: true },
+          { name: "crasher", task: "Create partial.txt", isolatedWorktree: true }
+        ]
+      },
+      env
+    );
+
+    const goodWorker = finalSnap.workers.find((w) => w.name === "good");
+    const crasherWorker = finalSnap.workers.find((w) => w.name === "crasher");
+    assert.equal(goodWorker?.status, "done");
+    assert.equal(crasherWorker?.status, "failed");
+    assert.ok(goodWorker?.worktreePath && fs.existsSync(goodWorker.worktreePath));
+    assert.ok(crasherWorker?.worktreePath && fs.existsSync(crasherWorker.worktreePath));
+
+    const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(mergeResult.ok, true);
+    assert.deepEqual(mergeResult.mergedWorkers, ["good"]);
+    assert.deepEqual(mergeResult.filesApplied, ["good.txt"]);
+    assert.deepEqual(mergeResult.conflicts, []);
+    assert.equal(mergeResult.skippedWorkers.length, 1);
+    assert.equal(mergeResult.skippedWorkers[0].name, "crasher");
+    assert.equal(mergeResult.skippedWorkers[0].status, "failed");
+
+    // Only done worker's file is applied and only done worker's worktree is cleaned up
+    assert.equal(await fsp.readFile(path.join(repoDir, "good.txt"), "utf8"), "clean-work\n");
+    assert.equal(fs.existsSync(path.join(repoDir, "partial.txt")), false);
+    assert.equal(fs.existsSync(goodWorker.worktreePath), false);
+    assert.equal(fs.existsSync(crasherWorker.worktreePath), true);
+
+    assert.equal(snapshot.worktreeMergeSummary?.skippedWorkers?.length, 1);
+    assert.equal(snapshot.worktreeMergeSummary?.skippedWorkers?.[0]?.name, "crasher");
+    assert.ok(
+      snapshot.board.some((m) => m.from === "system" && m.text.includes("Skipped non-completed worker(s): crasher (failed)")),
+      "Expected system board message to mention skipped failed worker"
+    );
+
+    // Re-calling merge hits cached worktreeMergeSummary and still preserves failed worker's worktree
+    const second = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(second.mergeResult.ok, true);
+    assert.deepEqual(second.mergeResult.mergedWorkers, ["good"]);
+    assert.deepEqual(second.mergeResult.filesApplied, ["good.txt"]);
+    assert.equal(second.mergeResult.skippedWorkers.length, 1);
+    assert.equal(second.mergeResult.skippedWorkers[0].name, "crasher");
+    assert.equal(fs.existsSync(crasherWorker.worktreePath), true);
+  } finally {
+    await gateway.close().catch(() => {});
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("mergeMagpieSwarmWorktrees merges and cleans up all workers in an all-done swarm", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-all-done-merge-");
+  const gateway = await startScriptedMockGateway(({ workerName, turn }) => {
+    if (turn === 0) {
+      return {
+        toolCalls: [
+          {
+            id: `call_write_${workerName}`,
+            type: "function",
+            function: {
+              name: "write_file",
+              arguments: JSON.stringify({
+                path: `${workerName}.txt`,
+                content: `from-${workerName}\n`
+              })
+            }
+          }
+        ]
+      };
+    }
+    return {
+      toolCalls: [
+        {
+          id: `call_finish_${workerName}`,
+          type: "function",
+          function: {
+            name: "finish_task",
+            arguments: JSON.stringify({ summary: `Finished ${workerName}` })
+          }
+        }
+      ]
+    };
+  });
+
+  try {
+    await fsp.writeFile(path.join(repoDir, "README.md"), "# all done\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial"], repoDir);
+
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key"
+    };
+
+    const { swarmId, snapshot: finalSnap } = await startMagpieSwarm(
+      {
+        title: "All-Done Swarm Merge Test",
+        workspaceRoot: repoDir,
+        model: "mock/test-model",
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: false,
+        workers: [
+          { name: "alpha", task: "Create alpha.txt", isolatedWorktree: true },
+          { name: "beta", task: "Create beta.txt", isolatedWorktree: true }
+        ]
+      },
+      env
+    );
+
+    const alpha = finalSnap.workers.find((w) => w.name === "alpha");
+    const beta = finalSnap.workers.find((w) => w.name === "beta");
+    assert.equal(alpha?.status, "done");
+    assert.equal(beta?.status, "done");
+
+    const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(mergeResult.ok, true);
+    assert.deepEqual(mergeResult.mergedWorkers, ["alpha", "beta"]);
+    assert.deepEqual(mergeResult.filesApplied, ["alpha.txt", "beta.txt"]);
+    assert.deepEqual(mergeResult.conflicts, []);
+    assert.deepEqual(mergeResult.skippedWorkers, []);
+    assert.deepEqual(snapshot.worktreeMergeSummary?.skippedWorkers, []);
+
+    assert.equal(await fsp.readFile(path.join(repoDir, "alpha.txt"), "utf8"), "from-alpha\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "beta.txt"), "utf8"), "from-beta\n");
+    assert.equal(fs.existsSync(alpha.worktreePath), false);
+    assert.equal(fs.existsSync(beta.worktreePath), false);
+  } finally {
+    await gateway.close().catch(() => {});
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
   }
 });

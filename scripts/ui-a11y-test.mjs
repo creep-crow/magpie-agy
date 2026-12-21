@@ -1,0 +1,1195 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency keyboard accessibility regression test for the compiled
+ * Magpie Swarm MCP App UI (`assets/swarm-ui.html`).
+ *
+ * Verifies:
+ * 1. Polling that reorders workers (within a phase and across phases) preserves
+ *    DOM node identity, keyboard focus, and `.worker-summary` expanded state.
+ * 2. Removing a focused worker cleans up the stale card and moves focus to a
+ *    valid remaining focusable control (falling back to `#swarm-select` when
+ *    all workers disappear).
+ * 3. Opening `#launcher-drawer` moves focus inside with dialog semantics, and
+ *    pressing `Escape` closes the drawer and restores focus to `#btn-new-swarm`.
+ */
+
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import vm from "node:vm";
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+const DEFAULT_HTML_PATH = path.resolve(__dirname, "..", "assets", "swarm-ui.html");
+
+const VOID_TAGS = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
+function decodeEntities(str) {
+  return String(str)
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&middot;/g, "\u00b7")
+    .replace(/&#8635;/g, "\u21bb")
+    .replace(/&amp;/g, "&");
+}
+
+function splitTopLevel(input, delimiter) {
+  const parts = [];
+  let current = "";
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let quote = "";
+  for (let i = 0; i < input.length; i++) {
+    const ch = input[i];
+    if (quote) {
+      current += ch;
+      if (ch === quote && input[i - 1] !== "\\") quote = "";
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      current += ch;
+      continue;
+    }
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+
+    if (parenDepth === 0 && bracketDepth === 0) {
+      if (delimiter === " " && /\s/.test(ch)) {
+        if (current.trim()) {
+          parts.push(current.trim());
+          current = "";
+        }
+        continue;
+      }
+      if (delimiter !== " " && ch === delimiter) {
+        if (current.trim()) parts.push(current.trim());
+        current = "";
+        continue;
+      }
+    }
+    current += ch;
+  }
+  if (current.trim()) parts.push(current.trim());
+  return parts;
+}
+
+function matchesCompoundSelector(el, compound) {
+  if (!el || el.nodeType !== 1) return false;
+  let i = 0;
+  const len = compound.length;
+  while (i < len) {
+    const ch = compound[i];
+    if (ch === "#") {
+      const m = compound.slice(i + 1).match(/^[a-zA-Z0-9_-]+/);
+      if (!m) return false;
+      if (el.id !== m[0]) return false;
+      i += 1 + m[0].length;
+    } else if (ch === ".") {
+      const m = compound.slice(i + 1).match(/^[a-zA-Z0-9_-]+/);
+      if (!m) return false;
+      if (!el.classList.contains(m[0])) return false;
+      i += 1 + m[0].length;
+    } else if (ch === "[") {
+      const end = compound.indexOf("]", i + 1);
+      if (end < 0) return false;
+      const body = compound.slice(i + 1, end).trim();
+      const eq = body.indexOf("=");
+      if (eq < 0) {
+        if (!el.hasAttribute(body)) return false;
+      } else {
+        const attrName = body.slice(0, eq).trim();
+        let expected = body.slice(eq + 1).trim();
+        if (
+          (expected.startsWith('"') && expected.endsWith('"')) ||
+          (expected.startsWith("'") && expected.endsWith("'"))
+        ) {
+          expected = expected.slice(1, -1);
+        }
+        if (el.getAttribute(attrName) !== expected) return false;
+      }
+      i = end + 1;
+    } else if (compound.startsWith(":not(", i)) {
+      let depth = 1;
+      let j = i + 5;
+      while (j < len && depth > 0) {
+        if (compound[j] === "(") depth += 1;
+        else if (compound[j] === ")") depth -= 1;
+        j += 1;
+      }
+      const inner = compound.slice(i + 5, j - 1).trim();
+      if (matchesSelector(el, inner)) return false;
+      i = j;
+    } else if (ch === "*") {
+      i += 1;
+    } else {
+      const m = compound.slice(i).match(/^[a-zA-Z][a-zA-Z0-9-]*/);
+      if (!m) return false;
+      if (el.tagName !== m[0].toUpperCase()) return false;
+      i += m[0].length;
+    }
+  }
+  return true;
+}
+
+function matchesSelector(el, selector) {
+  const groups = splitTopLevel(selector, ",");
+  for (const group of groups) {
+    const parts = splitTopLevel(group, " ");
+    if (parts.length === 0) continue;
+    if (!matchesCompoundSelector(el, parts[parts.length - 1])) continue;
+    let cur = el.parentNode;
+    let idx = parts.length - 2;
+    while (idx >= 0 && cur && cur.nodeType === 1) {
+      if (matchesCompoundSelector(cur, parts[idx])) {
+        idx -= 1;
+      }
+      cur = cur.parentNode;
+    }
+    if (idx < 0) return true;
+  }
+  return false;
+}
+
+class MiniEvent {
+  constructor(type, init = {}) {
+    this.type = type;
+    this.bubbles = Boolean(init.bubbles);
+    this.cancelable = init.cancelable !== false;
+    this.defaultPrevented = false;
+    this.propagationStopped = false;
+    this.target = null;
+    this.currentTarget = null;
+    this.key = init.key ?? "";
+    this.data = init.data;
+    this.source = init.source;
+    this.origin = init.origin ?? "";
+  }
+
+  preventDefault() {
+    if (this.cancelable) this.defaultPrevented = true;
+  }
+
+  stopPropagation() {
+    this.propagationStopped = true;
+  }
+}
+
+class MiniClassList {
+  constructor(el) {
+    this._el = el;
+  }
+
+  _tokens() {
+    const raw = this._el._attrs.get("class") || "";
+    return raw ? raw.trim().split(/\s+/).filter(Boolean) : [];
+  }
+
+  _save(tokens) {
+    if (tokens.length === 0) {
+      this._el._attrs.delete("class");
+    } else {
+      this._el._attrs.set("class", tokens.join(" "));
+    }
+  }
+
+  contains(cls) {
+    return this._tokens().includes(cls);
+  }
+
+  add(...classes) {
+    const set = new Set(this._tokens());
+    for (const c of classes) {
+      if (c) set.add(c);
+    }
+    this._save(Array.from(set));
+  }
+
+  remove(...classes) {
+    const drop = new Set(classes);
+    this._save(this._tokens().filter((c) => !drop.has(c)));
+  }
+
+  toggle(cls, force) {
+    const has = this.contains(cls);
+    const next = force === undefined ? !has : Boolean(force);
+    if (next && !has) this.add(cls);
+    else if (!next && has) this.remove(cls);
+    return next;
+  }
+}
+
+class MiniNode {
+  constructor(ownerDocument, nodeType) {
+    this.ownerDocument = ownerDocument;
+    this.nodeType = nodeType;
+    this.parentNode = null;
+    this.childNodes = [];
+    this._listeners = new Map();
+  }
+
+  get isConnected() {
+    let cur = this;
+    while (cur) {
+      if (cur === this.ownerDocument.documentElement || cur === this.ownerDocument) {
+        return true;
+      }
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  contains(other) {
+    let cur = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  addEventListener(type, fn) {
+    if (typeof fn !== "function") return;
+    if (!this._listeners.has(type)) this._listeners.set(type, new Set());
+    this._listeners.get(type).add(fn);
+  }
+
+  removeEventListener(type, fn) {
+    const set = this._listeners.get(type);
+    if (set) set.delete(fn);
+  }
+
+  dispatchEvent(ev) {
+    if (!ev.target) ev.target = this;
+    const chain = [];
+    let cur = this;
+    while (cur) {
+      chain.push(cur);
+      cur = cur.parentNode;
+    }
+    if (chain[chain.length - 1] !== this.ownerDocument) {
+      chain.push(this.ownerDocument);
+    }
+    if (this.ownerDocument.defaultView) {
+      chain.push(this.ownerDocument.defaultView);
+    }
+    for (const target of chain) {
+      ev.currentTarget = target;
+      const set = target._listeners && target._listeners.get(ev.type);
+      if (set) {
+        for (const fn of Array.from(set)) {
+          fn.call(target, ev);
+        }
+      }
+      if (!ev.bubbles || ev.propagationStopped) break;
+    }
+    return !ev.defaultPrevented;
+  }
+}
+
+class MiniText extends MiniNode {
+  constructor(ownerDocument, text) {
+    super(ownerDocument, 3);
+    this._text = String(text ?? "");
+  }
+
+  get textContent() {
+    return this._text;
+  }
+
+  set textContent(val) {
+    this._text = String(val ?? "");
+  }
+}
+
+class MiniElement extends MiniNode {
+  constructor(ownerDocument, tagName) {
+    super(ownerDocument, 1);
+    this.tagName = String(tagName).toUpperCase();
+    this._attrs = new Map();
+    this.classList = new MiniClassList(this);
+    this._value = null;
+    this._checked = false;
+    this._selected = false;
+    this.scrollTop = 0;
+    this.scrollHeight = 0;
+    this.clientHeight = 0;
+    this.style = {
+      _props: new Map(),
+      setProperty(k, v) {
+        this._props.set(k, String(v));
+      },
+      getPropertyValue(k) {
+        return this._props.get(k) || "";
+      },
+    };
+  }
+
+  get children() {
+    return this.childNodes.filter((n) => n.nodeType === 1);
+  }
+
+  get firstElementChild() {
+    return this.children[0] || null;
+  }
+
+  get lastElementChild() {
+    const ch = this.children;
+    return ch.length > 0 ? ch[ch.length - 1] : null;
+  }
+
+  get id() {
+    return this._attrs.get("id") || "";
+  }
+
+  set id(v) {
+    this.setAttribute("id", v);
+  }
+
+  get className() {
+    return this._attrs.get("class") || "";
+  }
+
+  set className(v) {
+    this.setAttribute("class", v);
+  }
+
+  get type() {
+    return this._attrs.get("type") || "";
+  }
+
+  set type(v) {
+    this.setAttribute("type", v);
+  }
+
+  get title() {
+    return this._attrs.get("title") || "";
+  }
+
+  set title(v) {
+    this.setAttribute("title", v);
+  }
+
+  get placeholder() {
+    return this._attrs.get("placeholder") || "";
+  }
+
+  set placeholder(v) {
+    this.setAttribute("placeholder", v);
+  }
+
+  get disabled() {
+    return this.hasAttribute("disabled");
+  }
+
+  set disabled(v) {
+    if (v) this.setAttribute("disabled", "");
+    else this.removeAttribute("disabled");
+  }
+
+  get checked() {
+    return this._checked;
+  }
+
+  set checked(v) {
+    this._checked = Boolean(v);
+  }
+
+  get selected() {
+    return this._selected;
+  }
+
+  set selected(v) {
+    this._selected = Boolean(v);
+  }
+
+  get value() {
+    if (this._value !== null) return this._value;
+    if (this.tagName === "SELECT") {
+      const opts = this.children.filter((c) => c.tagName === "OPTION");
+      const sel = opts.find((o) => o.selected) || opts[0];
+      return sel ? sel.value : "";
+    }
+    return this._attrs.get("value") || "";
+  }
+
+  set value(v) {
+    const str = String(v ?? "");
+    this._value = str;
+    if (this.tagName === "OPTION") {
+      this._attrs.set("value", str);
+    } else if (this.tagName === "SELECT") {
+      for (const opt of this.children) {
+        if (opt.tagName === "OPTION") {
+          opt.selected = opt.value === str;
+        }
+      }
+    }
+  }
+
+  getAttribute(name) {
+    const key = String(name).toLowerCase();
+    return this._attrs.has(key) ? this._attrs.get(key) : null;
+  }
+
+  setAttribute(name, value) {
+    const key = String(name).toLowerCase();
+    const str = String(value ?? "");
+    this._attrs.set(key, str);
+    if (key === "value" && this._value === null) {
+      this._value = str;
+    } else if (key === "checked") {
+      this._checked = true;
+    } else if (key === "selected") {
+      this._selected = true;
+    }
+  }
+
+  removeAttribute(name) {
+    const key = String(name).toLowerCase();
+    this._attrs.delete(key);
+    if (key === "checked") this._checked = false;
+    if (key === "selected") this._selected = false;
+  }
+
+  hasAttribute(name) {
+    return this._attrs.has(String(name).toLowerCase());
+  }
+
+  get textContent() {
+    return this.childNodes.map((n) => n.textContent).join("");
+  }
+
+  set textContent(val) {
+    for (const child of Array.from(this.childNodes)) {
+      this.removeChild(child);
+    }
+    const str = String(val ?? "");
+    if (str) {
+      this.appendChild(new MiniText(this.ownerDocument, str));
+    }
+  }
+
+  set innerHTML(html) {
+    for (const child of Array.from(this.childNodes)) {
+      this.removeChild(child);
+    }
+    parseHtmlInto(this.ownerDocument, this, String(html ?? ""));
+  }
+
+  _blurIfContainsActive(node) {
+    const doc = this.ownerDocument;
+    if (doc.activeElement && doc.activeElement !== doc.body && node.contains(doc.activeElement)) {
+      doc.activeElement = doc.body;
+    }
+  }
+
+  removeChild(node) {
+    const idx = this.childNodes.indexOf(node);
+    if (idx < 0) return node;
+    // Simulate real browser behavior: detaching an ancestor of activeElement blurs focus to body.
+    this._blurIfContainsActive(node);
+    this.childNodes.splice(idx, 1);
+    node.parentNode = null;
+    return node;
+  }
+
+  insertBefore(node, refNode) {
+    // Simulate real browser behavior: moving an existing connected node blurs any activeElement inside it.
+    if (node.parentNode) {
+      node.parentNode.removeChild(node);
+    }
+    if (!refNode) {
+      this.childNodes.push(node);
+    } else {
+      const idx = this.childNodes.indexOf(refNode);
+      if (idx < 0) this.childNodes.push(node);
+      else this.childNodes.splice(idx, 0, node);
+    }
+    node.parentNode = this;
+    return node;
+  }
+
+  appendChild(node) {
+    return this.insertBefore(node, null);
+  }
+
+  focus() {
+    if (!this.isConnected || this.disabled) return;
+    this.ownerDocument.activeElement = this;
+  }
+
+  blur() {
+    if (this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+  }
+
+  click() {
+    if (this.disabled) return;
+    this.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+  }
+
+  scrollIntoView() {}
+
+  getBoundingClientRect() {
+    return { width: 1280, height: 800, top: 0, left: 0, bottom: 800, right: 1280 };
+  }
+
+  matches(selector) {
+    return matchesSelector(this, selector);
+  }
+
+  closest(selector) {
+    let cur = this;
+    while (cur && cur.nodeType === 1) {
+      if (matchesSelector(cur, selector)) return cur;
+      cur = cur.parentNode;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === 1) {
+          if (matchesSelector(child, selector)) out.push(child);
+          walk(child);
+        }
+      }
+    };
+    walk(this);
+    return out;
+  }
+
+  querySelector(selector) {
+    return this.querySelectorAll(selector)[0] || null;
+  }
+}
+
+function parseAttributes(rawAttrs, el) {
+  const attrRe = /([a-zA-Z0-9_:@-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  let m;
+  while ((m = attrRe.exec(rawAttrs)) !== null) {
+    const name = m[1];
+    const val = m[2] ?? m[3] ?? m[4] ?? "";
+    el.setAttribute(name, decodeEntities(val));
+  }
+}
+
+function parseHtmlInto(doc, root, html) {
+  const stack = [root];
+  const tokenRe = /<!--[\s\S]*?-->|<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>|<([a-zA-Z][a-zA-Z0-9-]*)(\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*(\/?)>|([^<]+)/g;
+  let m;
+  while ((m = tokenRe.exec(html)) !== null) {
+    if (m[0].startsWith("<!--")) continue;
+    const parent = stack[stack.length - 1];
+    if (m[1]) {
+      const closeTag = m[1].toUpperCase();
+      for (let i = stack.length - 1; i >= 1; i--) {
+        if (stack[i].tagName === closeTag) {
+          stack.length = i;
+          break;
+        }
+      }
+    } else if (m[2]) {
+      const tag = m[2].toLowerCase();
+      const rawAttrs = m[3] || "";
+      const selfClosing = Boolean(m[4]) || VOID_TAGS.has(tag);
+      const el = doc.createElement(tag);
+      if (rawAttrs) parseAttributes(rawAttrs, el);
+      parent.appendChild(el);
+      if (!selfClosing) {
+        stack.push(el);
+      }
+    } else if (m[5]) {
+      const text = decodeEntities(m[5]);
+      if (text) {
+        parent.appendChild(new MiniText(doc, text));
+      }
+    }
+  }
+}
+
+class MiniDocument extends MiniNode {
+  constructor() {
+    super(null, 9);
+    this.ownerDocument = this;
+    this.defaultView = null;
+    this.documentElement = new MiniElement(this, "html");
+    this.documentElement.parentNode = this;
+    this.head = new MiniElement(this, "head");
+    this.body = new MiniElement(this, "body");
+    this.documentElement.appendChild(this.head);
+    this.documentElement.appendChild(this.body);
+    this.activeElement = this.body;
+  }
+
+  createElement(tagName) {
+    return new MiniElement(this, tagName);
+  }
+
+  getElementById(id) {
+    const walk = (node) => {
+      for (const child of node.childNodes) {
+        if (child.nodeType === 1) {
+          if (child.id === id) return child;
+          const hit = walk(child);
+          if (hit) return hit;
+        }
+      }
+      return null;
+    };
+    return walk(this.documentElement);
+  }
+
+  querySelector(selector) {
+    return this.documentElement.querySelector(selector);
+  }
+
+  querySelectorAll(selector) {
+    return this.documentElement.querySelectorAll(selector);
+  }
+}
+
+function extractBodyAndScript(html) {
+  const bodyMatch = html.match(/<body>([\s\S]*?)<script>([\s\S]*?)<\/script>\s*<\/body>/i);
+  assert.ok(bodyMatch, "assets/swarm-ui.html must contain <body>...<script>...</script></body>");
+  return {
+    bodyHtml: bodyMatch[1],
+    scriptCode: bodyMatch[2].replace(/<\\\/script/gi, "</script"),
+  };
+}
+
+function flushMicrotasks() {
+  return new Promise((resolve) => setImmediate(resolve));
+}
+
+function makeSwarmPayload({ workers, board = [] }) {
+  return {
+    swarm: {
+      swarmId: "sw_a11y_01",
+      title: "Keyboard Regression Swarm",
+      status: "running",
+      workspaceRoot: "/workspace/magpie-agy",
+      createdAt: "2026-12-21T00:00:00.000Z",
+      updatedAt: "2026-12-21T00:00:10.000Z",
+      workers,
+      board,
+    },
+    swarms: [
+      {
+        swarmId: "sw_a11y_01",
+        title: "Keyboard Regression Swarm",
+        status: "running",
+        workerCount: workers.length,
+        doneCount: workers.filter((w) => w.status === "done").length,
+        boardCount: board.length,
+      },
+    ],
+    gateway: {
+      online: true,
+      baseUrl: "http://127.0.0.1:3425",
+      defaultModel: "codex/gpt-6.1-terra",
+      models: [{ id: "codex/gpt-6.1-terra", displayName: "GPT-6.1 Terra" }],
+    },
+  };
+}
+
+export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_PATH) {
+  const html = fs.readFileSync(htmlPath, "utf8");
+  const { bodyHtml, scriptCode } = extractBodyAndScript(html);
+
+  const document = new MiniDocument();
+  parseHtmlInto(document, document.body, bodyHtml);
+
+  const timers = new Set();
+  const intervals = new Set();
+  const intervalCallbacks = [];
+  const windowListeners = new Map();
+
+  let nextPollStructuredContent = null;
+  const hostCalls = [];
+
+  const mockParent = {
+    postMessage(msg) {
+      hostCalls.push(msg);
+      if (!msg || typeof msg !== "object") return;
+      if (msg.method === "ui/initialize" && msg.id !== undefined) {
+        queueMicrotask(() => {
+          dispatchWindowMessage({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "2026-01-26",
+              hostInfo: { name: "magpie-a11y-harness", version: "1.0.0" },
+              hostCapabilities: { serverTools: {}, message: {} },
+              hostContext: { theme: "dark" },
+            },
+          });
+        });
+      } else if (msg.method === "tools/call" && msg.id !== undefined) {
+        queueMicrotask(() => {
+          dispatchWindowMessage({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [],
+              structuredContent: nextPollStructuredContent || {},
+            },
+          });
+        });
+      }
+    },
+  };
+
+  const windowObj = {
+    document,
+    parent: mockParent,
+    innerWidth: 1280,
+    innerHeight: 800,
+    _listeners: windowListeners,
+    addEventListener(type, fn) {
+      if (typeof fn !== "function") return;
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      const set = windowListeners.get(type);
+      if (set) set.delete(fn);
+    },
+    dispatchEvent(ev) {
+      const set = windowListeners.get(ev.type);
+      if (set) {
+        for (const fn of Array.from(set)) {
+          fn.call(windowObj, ev);
+        }
+      }
+      return !ev.defaultPrevented;
+    },
+    matchMedia() {
+      return { matches: true };
+    },
+  };
+  windowObj.window = windowObj;
+  windowObj.self = windowObj;
+  document.defaultView = windowObj;
+
+  function dispatchWindowMessage(data) {
+    const ev = new MiniEvent("message", { data, source: mockParent, origin: "" });
+    windowObj.dispatchEvent(ev);
+  }
+
+  function pushToolResult(structuredContent) {
+    dispatchWindowMessage({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: {
+        content: [],
+        structuredContent,
+      },
+    });
+  }
+
+  async function triggerPollTick(structuredContent) {
+    nextPollStructuredContent = structuredContent;
+    const pollEntry = intervalCallbacks.find((entry) => entry.ms === 2000 && !entry.cleared);
+    assert.ok(pollEntry, "Expected active 2000ms polling interval to be registered");
+    await pollEntry.fn();
+    await flushMicrotasks();
+    await flushMicrotasks();
+  }
+
+  class MockResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+
+  const quietConsole = {
+    debug() {},
+    log() {},
+    info() {},
+    warn() {},
+    error: (...args) => console.error(...args),
+  };
+
+  const sandbox = {
+    window: windowObj,
+    self: windowObj,
+    globalThis: null,
+    document,
+    console: quietConsole,
+    Event: MiniEvent,
+    KeyboardEvent: MiniEvent,
+    MessageEvent: MiniEvent,
+    ResizeObserver: MockResizeObserver,
+    URL,
+    AbortController,
+    AbortSignal,
+    structuredClone,
+    requestAnimationFrame(fn) {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn(Date.now());
+      }, 0);
+      timers.add(id);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    setTimeout(fn, ms, ...args) {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn(...args);
+      }, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    setInterval(fn, ms, ...args) {
+      const entry = { fn: () => fn(...args), ms, cleared: false, id: null };
+      const id = setInterval(entry.fn, ms);
+      entry.id = id;
+      intervals.add(id);
+      intervalCallbacks.push(entry);
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+      clearInterval(id);
+      for (const entry of intervalCallbacks) {
+        if (entry.id === id) entry.cleared = true;
+      }
+    },
+  };
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(scriptCode, sandbox, { filename: "assets/swarm-ui.html" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // -------------------------------------------------------------------------
+    // 1. Initial active swarm render + expand summary + reorder during polling
+    // -------------------------------------------------------------------------
+    const initialWorkers = [
+      {
+        name: "author",
+        role: "author",
+        phase: 0,
+        status: "working",
+        stepsExecuted: 3,
+        wakeups: 1,
+        tokens: { prompt: 1200, completion: 400 },
+        lastSummary: "Initial author summary line 1.\nLine 2.\nLine 3.\nLine 4.",
+        filesModified: ["scripts/build-ui.mjs"],
+      },
+      {
+        name: "researcher",
+        role: "researcher",
+        phase: 0,
+        status: "working",
+        stepsExecuted: 2,
+        wakeups: 1,
+        tokens: { prompt: 800, completion: 200 },
+        lastSummary: "Initial researcher summary.",
+        filesModified: [],
+      },
+      {
+        name: "verifier",
+        role: "verifier",
+        phase: 1,
+        status: "pending",
+        dependsOn: ["author"],
+        stepsExecuted: 0,
+        wakeups: 0,
+        tokens: { prompt: 0, completion: 0 },
+        lastSummary: "Waiting for author handoff.",
+        filesModified: [],
+      },
+    ];
+
+    pushToolResult(makeSwarmPayload({ workers: initialWorkers }));
+    await flushMicrotasks();
+
+    const authorSummaryBtn = document.querySelector(
+      '.worker-summary[data-worker="author"]'
+    );
+    assert.ok(authorSummaryBtn, "Expected .worker-summary button for @author");
+    assert.equal(authorSummaryBtn.tagName, "BUTTON", ".worker-summary must be a native <button>");
+    assert.equal(authorSummaryBtn.getAttribute("type"), "button");
+    assert.equal(authorSummaryBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(authorSummaryBtn.classList.contains("clamped"), true);
+
+    // Focus and expand @author summary
+    authorSummaryBtn.focus();
+    assert.equal(document.activeElement, authorSummaryBtn);
+    authorSummaryBtn.click();
+
+    assert.equal(
+      authorSummaryBtn.getAttribute("aria-expanded"),
+      "true",
+      "Activating .worker-summary must set aria-expanded='true'"
+    );
+    assert.equal(
+      authorSummaryBtn.classList.contains("clamped"),
+      false,
+      "Expanded .worker-summary must remove .clamped class"
+    );
+    assert.equal(
+      document.activeElement,
+      authorSummaryBtn,
+      "Focus must remain on .worker-summary after toggling expansion"
+    );
+
+    // Polling update 1: reorder workers within Phase 0 AND move @author to Phase 1
+    const reorderedWorkers = [
+      {
+        name: "researcher",
+        role: "researcher",
+        phase: 0,
+        status: "done",
+        stepsExecuted: 4,
+        wakeups: 1,
+        tokens: { prompt: 950, completion: 300 },
+        lastSummary: "Researcher finished.",
+        filesModified: [],
+      },
+      {
+        name: "verifier",
+        role: "verifier",
+        phase: 1,
+        status: "working",
+        dependsOn: ["researcher"],
+        stepsExecuted: 1,
+        wakeups: 1,
+        tokens: { prompt: 500, completion: 150 },
+        lastSummary: "Verifier started.",
+        filesModified: [],
+      },
+      {
+        name: "author",
+        role: "author",
+        phase: 1,
+        status: "working",
+        stepsExecuted: 6,
+        wakeups: 2,
+        tokens: { prompt: 2100, completion: 700 },
+        lastSummary: "Updated author summary after polling reorder.",
+        filesModified: ["scripts/build-ui.mjs", "scripts/ui-a11y-test.mjs"],
+      },
+    ];
+
+    await triggerPollTick(makeSwarmPayload({ workers: reorderedWorkers }));
+
+    const pollToolCalls = hostCalls.filter(
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_get_swarm"
+    );
+    assert.ok(pollToolCalls.length >= 1, "Polling tick must invoke magpie_ui_get_swarm");
+
+    const phaseLanes = document.querySelectorAll("#dag-lanes .phase-lane");
+    assert.equal(phaseLanes.length, 2, "Expected 2 phase lanes after reorder");
+    const phase1Workers = phaseLanes[1]
+      .querySelectorAll(".worker-card")
+      .map((card) => card.getAttribute("data-worker"));
+    assert.deepEqual(
+      phase1Workers,
+      ["verifier", "author"],
+      "Expected @verifier then @author in Phase 1 after cross-phase reorder"
+    );
+
+    const authorSummaryAfterReorder = document.querySelector(
+      '.worker-summary[data-worker="author"]'
+    );
+    assert.strictEqual(
+      authorSummaryAfterReorder,
+      authorSummaryBtn,
+      "Reordering members during polling must reuse the same .worker-summary DOM node"
+    );
+    assert.strictEqual(
+      document.activeElement,
+      authorSummaryBtn,
+      "Focus must stay on @author .worker-summary after polling reorders members across phases"
+    );
+    assert.equal(
+      authorSummaryBtn.getAttribute("aria-expanded"),
+      "true",
+      "Expanded aria-expanded state must survive polling reorder"
+    );
+    assert.equal(
+      authorSummaryBtn.classList.contains("clamped"),
+      false,
+      "Expanded visual state must survive polling reorder"
+    );
+
+    // Polling update 2: reorder workers within Phase 1 (author before verifier)
+    const withinPhaseReordered = [reorderedWorkers[0], reorderedWorkers[2], reorderedWorkers[1]];
+    await triggerPollTick(makeSwarmPayload({ workers: withinPhaseReordered }));
+    const phase1WorkersAfterSwap = document
+      .querySelectorAll("#dag-lanes .phase-lane")[1]
+      .querySelectorAll(".worker-card")
+      .map((card) => card.getAttribute("data-worker"));
+    assert.deepEqual(
+      phase1WorkersAfterSwap,
+      ["author", "verifier"],
+      "Expected @author before @verifier after within-phase reorder"
+    );
+    assert.strictEqual(
+      document.activeElement,
+      authorSummaryBtn,
+      "Focus must stay on @author .worker-summary after within-phase reorder"
+    );
+    assert.equal(
+      authorSummaryBtn.getAttribute("aria-expanded"),
+      "true",
+      "Expanded state must survive within-phase reorder"
+    );
+
+    // -------------------------------------------------------------------------
+    // 2. Removing a focused member falls back focus to a valid remaining control
+    // -------------------------------------------------------------------------
+    const remainingWorkers = reorderedWorkers.filter((w) => w.name !== "author");
+    await triggerPollTick(makeSwarmPayload({ workers: remainingWorkers }));
+
+    assert.equal(
+      authorSummaryBtn.isConnected,
+      false,
+      "Removed worker's .worker-summary button must be detached from the DOM"
+    );
+    const dagLanes = document.getElementById("dag-lanes");
+    assert.notStrictEqual(
+      document.activeElement,
+      document.body,
+      "Focus must not fall back to document.body when a focused member is removed"
+    );
+    assert.equal(
+      document.activeElement.isConnected,
+      true,
+      "Fallback focused element must be connected to the document"
+    );
+    assert.equal(
+      dagLanes.contains(document.activeElement),
+      true,
+      "Fallback focus must land on a remaining focusable control inside #dag-lanes"
+    );
+    assert.equal(
+      document.activeElement.tagName,
+      "BUTTON",
+      "Fallback focus inside #dag-lanes should land on an interactive button"
+    );
+
+    // Removing ALL remaining workers must fall back cleanly to #swarm-select
+    await triggerPollTick(makeSwarmPayload({ workers: [] }));
+
+    const swarmSelect = document.getElementById("swarm-select");
+    assert.strictEqual(
+      document.activeElement,
+      swarmSelect,
+      "When all workers are removed while focus is in #dag-lanes, focus must fall back to #swarm-select"
+    );
+
+    // -------------------------------------------------------------------------
+    // 3. Opening launcher drawer & closing with Escape restores focus to button
+    // -------------------------------------------------------------------------
+    pushToolResult(makeSwarmPayload({ workers: remainingWorkers }));
+    await flushMicrotasks();
+
+    const newSwarmBtn = document.getElementById("btn-new-swarm");
+    const drawer = document.getElementById("launcher-drawer");
+    assert.ok(newSwarmBtn && drawer, "Expected #btn-new-swarm and #launcher-drawer");
+    assert.equal(newSwarmBtn.getAttribute("aria-controls"), "launcher-drawer");
+    assert.equal(newSwarmBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(drawer.getAttribute("role"), "dialog");
+    assert.equal(drawer.getAttribute("aria-modal"), "false");
+    assert.equal(drawer.getAttribute("aria-labelledby"), "launcher-drawer-title");
+
+    newSwarmBtn.focus();
+    newSwarmBtn.click();
+
+    assert.equal(
+      drawer.classList.contains("hidden"),
+      false,
+      "#launcher-drawer must become visible when #btn-new-swarm is activated"
+    );
+    assert.equal(newSwarmBtn.getAttribute("aria-expanded"), "true");
+    assert.ok(
+      drawer.querySelector("#launcher-drawer-title"),
+      "Open drawer must render #launcher-drawer-title heading"
+    );
+    assert.equal(
+      drawer.contains(document.activeElement),
+      true,
+      "Opening #launcher-drawer must move focus inside the drawer"
+    );
+
+    // Press Escape on document -> drawer closes and focus returns to #btn-new-swarm
+    const escEvent = new MiniEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Escape",
+    });
+    document.dispatchEvent(escEvent);
+
+    assert.equal(escEvent.defaultPrevented, true, "Escape handler should call preventDefault()");
+    assert.equal(
+      drawer.classList.contains("hidden"),
+      true,
+      "Pressing Escape must hide #launcher-drawer"
+    );
+    assert.equal(
+      newSwarmBtn.getAttribute("aria-expanded"),
+      "false",
+      "Closing drawer via Escape must reset aria-expanded='false' on #btn-new-swarm"
+    );
+    assert.strictEqual(
+      document.activeElement,
+      newSwarmBtn,
+      "Closing #launcher-drawer with Escape must return focus to #btn-new-swarm"
+    );
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+    timers.clear();
+    intervals.clear();
+  }
+}
+
+if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
+  runSwarmUiKeyboardRegressionTest()
+    .then(() => {
+      console.log(
+        "[ui-a11y-test] OK: polling reorder focus/expansion, member removal focus fallback, and Escape drawer focus return verified."
+      );
+    })
+    .catch((err) => {
+      console.error("[ui-a11y-test] FAILED:", err && err.stack ? err.stack : err);
+      process.exit(1);
+    });
+}

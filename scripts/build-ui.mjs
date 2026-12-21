@@ -329,6 +329,7 @@ html[data-surface="full"] .app-shell {
 .chip-toggle:focus-visible,
 .recent-item:focus-visible,
 .worker-name-btn:focus-visible,
+.worker-summary:focus-visible,
 .form-error-summary a:focus-visible,
 input[type="checkbox"]:focus-visible {
   outline: 2px solid var(--ring);
@@ -350,6 +351,7 @@ input[type="checkbox"]:focus-visible {
   .chip-toggle:focus-visible,
   .recent-item:focus-visible,
   .worker-name-btn:focus-visible,
+  .worker-summary:focus-visible,
   .form-error-summary a:focus-visible,
   input[type="checkbox"]:focus-visible {
     outline: 2px solid Highlight;
@@ -878,7 +880,12 @@ html[data-surface="inline"] .pane-board .pane-scroll {
 }
 
 .worker-summary {
+  display: block;
+  width: 100%;
+  text-align: left;
+  font-family: inherit;
   font-size: 12px;
+  line-height: inherit;
   color: var(--tx-2);
   background: var(--bg-2);
   border-radius: var(--r-sm);
@@ -886,14 +893,20 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   border: 1px solid var(--bd-2);
   white-space: pre-wrap;
   word-break: break-word;
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
 }
 
-.worker-summary.clamped {
+.worker-summary-text {
+  display: block;
+}
+
+.worker-summary.clamped .worker-summary-text {
   display: -webkit-box;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
-  cursor: pointer;
 }
 
 .worker-error {
@@ -2228,6 +2241,7 @@ async function refreshSwarmsList(opts) {
 async function selectSwarm(swarmId) {
   if (!swarmId) {
     state.activeSwarm = null;
+    state.drawerOpen = false;
     state.mergeResult = null;
     syncTimers();
     renderAll();
@@ -2657,6 +2671,85 @@ async function handleLaunchSwarm(formRoot) {
 }
 
 // -----------------------------------------------------------------------------
+// Keyed DOM Reconciliation Helpers (Zero-dependency, focus-preserving)
+// -----------------------------------------------------------------------------
+
+function setTextIfChanged(el, text) {
+  const next = String(text);
+  if (el.textContent !== next) el.textContent = next;
+}
+
+function setAttrIfChanged(el, name, value) {
+  if (value == null) {
+    if (el.hasAttribute(name)) el.removeAttribute(name);
+    return;
+  }
+  const next = String(value);
+  if (el.getAttribute(name) !== next) el.setAttribute(name, next);
+}
+
+function setClassIfChanged(el, className) {
+  if (el.className !== className) el.className = className;
+}
+
+function syncChildOrder(parent, desiredNodes) {
+  const desiredSet = new Set(desiredNodes);
+  for (let i = parent.childNodes.length - 1; i >= 0; i--) {
+    const child = parent.childNodes[i];
+    if (!desiredSet.has(child)) {
+      parent.removeChild(child);
+    }
+  }
+  for (let i = 0; i < desiredNodes.length; i++) {
+    const node = desiredNodes[i];
+    const current = parent.children[i] || null;
+    if (current !== node) {
+      parent.insertBefore(node, current);
+    }
+  }
+}
+
+function reconcileSelectOptions(selectEl, items, selectedValue) {
+  const existingByVal = new Map();
+  for (const child of Array.from(selectEl.children)) {
+    if (child.tagName === "OPTION") {
+      const val = String(child.value);
+      if (!existingByVal.has(val)) {
+        existingByVal.set(val, child);
+      }
+    }
+  }
+
+  const targetVal = String(selectedValue == null ? "" : selectedValue);
+  const hasTarget = items.some((it) => String(it.value) === targetVal);
+  const effectiveVal = hasTarget ? targetVal : items.length > 0 ? String(items[0].value) : "";
+
+  const desiredNodes = [];
+  for (const item of items) {
+    const val = String(item.value);
+    const label = String(item.label);
+    let opt = existingByVal.get(val);
+    if (opt) {
+      existingByVal.delete(val);
+    } else {
+      opt = document.createElement("option");
+      opt.value = val;
+    }
+    setTextIfChanged(opt, label);
+    const wantSelected = val === effectiveVal;
+    if (opt.selected !== wantSelected) {
+      opt.selected = wantSelected;
+    }
+    desiredNodes.push(opt);
+  }
+
+  syncChildOrder(selectEl, desiredNodes);
+  if (selectEl.value !== effectiveVal) {
+    selectEl.value = effectiveVal;
+  }
+}
+
+// -----------------------------------------------------------------------------
 // Rendering: Header, Telemetry/Banners, DAG Workflow, Board, Composer, Idle
 // -----------------------------------------------------------------------------
 
@@ -2664,8 +2757,10 @@ function renderHeader() {
   const sw = state.activeSwarm;
   const select = document.getElementById("swarm-select");
   if (select) {
-    const prevVal = sw ? sw.swarmId : "";
-    const opts = ['<option value="">概览 / 全部蜂群（' + state.swarms.length + "）</option>"];
+    const prevVal = sw ? String(sw.swarmId || "") : "";
+    const items = [
+      { value: "", label: "概览 / 全部蜂群（" + state.swarms.length + "）" },
+    ];
     for (const item of state.swarms) {
       const id = String(item.swarmId || "");
       const label =
@@ -2674,17 +2769,9 @@ function renderHeader() {
         formatStatusLabel(item.status) +
         (item.workerCount != null ? " " + (item.doneCount || 0) + "/" + item.workerCount : "") +
         "]";
-      opts.push(
-        '<option value="' +
-          escapeHtml(id) +
-          '"' +
-          (id === prevVal ? " selected" : "") +
-          ">" +
-          escapeHtml(label) +
-          "</option>"
-      );
+      items.push({ value: id, label });
     }
-    select.innerHTML = opts.join("");
+    reconcileSelectOptions(select, items, prevVal);
   }
 
   const statusLive = document.getElementById("header-status-live");
@@ -2756,8 +2843,10 @@ function renderHeader() {
 
   const newBtn = document.getElementById("btn-new-swarm");
   if (newBtn) {
-    newBtn.textContent = state.drawerOpen ? "关闭" : "+ 新建蜂群";
-    newBtn.classList.toggle("btn-primary", !state.drawerOpen);
+    const drawerVisible = Boolean(state.drawerOpen && state.activeSwarm);
+    setTextIfChanged(newBtn, drawerVisible ? "关闭" : "+ 新建蜂群");
+    newBtn.classList.toggle("btn-primary", !drawerVisible);
+    setAttrIfChanged(newBtn, "aria-expanded", drawerVisible ? "true" : "false");
   }
 }
 
@@ -2900,20 +2989,352 @@ function renderAlertsAndTelemetry() {
   }
 }
 
+function createWorkerCardElement(workerName) {
+  const card = document.createElement("article");
+  card.className = "worker-card";
+  card.setAttribute("data-worker", workerName);
+
+  const top = document.createElement("div");
+  top.className = "worker-top";
+  const identity = document.createElement("div");
+  identity.className = "worker-identity";
+  const dot = document.createElement("span");
+  dot.className = "worker-dot";
+  const nameBtn = document.createElement("button");
+  nameBtn.type = "button";
+  nameBtn.className = "worker-name-btn";
+  nameBtn.setAttribute("data-action", "focus-worker");
+  nameBtn.setAttribute("data-worker", workerName);
+  identity.appendChild(dot);
+  identity.appendChild(nameBtn);
+  const roleBadge = document.createElement("span");
+  roleBadge.className = "badge";
+  top.appendChild(identity);
+  top.appendChild(roleBadge);
+
+  const subrow = document.createElement("div");
+  subrow.className = "worker-subrow";
+
+  const metrics = document.createElement("div");
+  metrics.className = "worker-metrics";
+  const stepsSpan = document.createElement("span");
+  stepsSpan.setAttribute("data-metric", "steps");
+  const wakeupsSpan = document.createElement("span");
+  wakeupsSpan.setAttribute("data-metric", "wakeups");
+  const tokensSpan = document.createElement("span");
+  tokensSpan.setAttribute("data-metric", "tokens");
+  metrics.appendChild(stepsSpan);
+  metrics.appendChild(wakeupsSpan);
+  metrics.appendChild(tokensSpan);
+
+  card.appendChild(top);
+  card.appendChild(subrow);
+  card.appendChild(metrics);
+  return card;
+}
+
+function getDirectChildByClass(parent, cls) {
+  for (const child of parent.children) {
+    if (child.classList && child.classList.contains(cls)) return child;
+  }
+  return null;
+}
+
+function patchWorkerCard(card, w, statusByName, baseDir) {
+  const name = String(w.name || "");
+  const st = String(w.status || "pending");
+  const stLabel = formatStatusLabel(st);
+  const role = String(w.role || "author");
+  const roleCls =
+    role === "verifier"
+      ? "badge-verifier"
+      : role === "researcher"
+      ? "badge-researcher"
+      : "badge-author";
+  const deps = Array.isArray(w.dependsOn) ? w.dependsOn : [];
+  const mods = Array.isArray(w.filesModified) ? w.filesModified : [];
+  const reads = Array.isArray(w.filesRead) ? w.filesRead : [];
+  const verify = getVerifyBadgeInfo(w.verifyResult);
+  const tokIn = w.tokens ? Number(w.tokens.prompt) || 0 : 0;
+  const tokOut = w.tokens ? Number(w.tokens.completion) || 0 : 0;
+  const expanded = state.expandedWorkers.has(name);
+
+  setClassIfChanged(card, "worker-card st-" + st);
+  setAttrIfChanged(card, "data-worker", name);
+
+  // 1. Top row
+  const top = getDirectChildByClass(card, "worker-top");
+  if (top) {
+    const dot = top.querySelector(".worker-dot");
+    if (dot) {
+      setClassIfChanged(dot, "worker-dot st-" + st);
+      setAttrIfChanged(dot, "title", "状态：" + stLabel);
+    }
+    const nameBtn = top.querySelector(".worker-name-btn");
+    if (nameBtn) {
+      const isFocusedWorker = state.filterWorker === name;
+      setAttrIfChanged(nameBtn, "data-worker", name);
+      setAttrIfChanged(nameBtn, "aria-pressed", isFocusedWorker ? "true" : "false");
+      nameBtn.classList.toggle("active", isFocusedWorker);
+      setAttrIfChanged(nameBtn, "title", "按 @" + name + " 筛选留言板并设为发送对象");
+      setTextIfChanged(nameBtn, "@" + name);
+    }
+    const roleBadge = top.lastElementChild;
+    if (roleBadge) {
+      setClassIfChanged(roleBadge, "badge " + roleCls);
+      setTextIfChanged(roleBadge, formatRoleLabel(role));
+    }
+  }
+
+  // 2. Subrow badges (keyed by data-badge-slot)
+  const subrow = getDirectChildByClass(card, "worker-subrow");
+  if (subrow) {
+    const existingBadges = new Map();
+    for (const child of Array.from(subrow.children)) {
+      const slot = child.getAttribute("data-badge-slot");
+      if (slot) existingBadges.set(slot, child);
+    }
+    const ensureBadge = (slot, cls, text, title) => {
+      let el = existingBadges.get(slot);
+      if (!el) {
+        el = document.createElement("span");
+        el.setAttribute("data-badge-slot", slot);
+      }
+      setClassIfChanged(el, cls);
+      setTextIfChanged(el, text);
+      setAttrIfChanged(el, "title", title);
+      return el;
+    };
+    const desiredBadges = [];
+    if (w.model) {
+      desiredBadges.push(ensureBadge("model", "badge badge-model", w.model, w.model));
+    }
+    desiredBadges.push(ensureBadge("status", "badge", stLabel, null));
+    if (verify) {
+      desiredBadges.push(
+        ensureBadge(
+          "verify",
+          "badge " + (verify.ok ? "badge-pass" : "badge-fail"),
+          verify.label,
+          verify.detail || verify.label
+        )
+      );
+    }
+    if (w.isolatedWorktree) {
+      desiredBadges.push(
+        ensureBadge(
+          "worktree",
+          "badge badge-worktree",
+          "工作树",
+          w.worktreePath || "独立 Git Worktree 隔离工作树"
+        )
+      );
+    }
+    syncChildOrder(subrow, desiredBadges);
+  }
+
+  // 3. Dependencies (optional)
+  let depRow = getDirectChildByClass(card, "dep-row");
+  if (deps.length > 0) {
+    if (!depRow) {
+      depRow = document.createElement("div");
+      depRow.className = "dep-row";
+      const lbl = document.createElement("span");
+      lbl.textContent = "依赖";
+      depRow.appendChild(lbl);
+    }
+    const labelSpan = depRow.firstElementChild;
+    const existingPills = new Map();
+    for (let i = 1; i < depRow.children.length; i++) {
+      const child = depRow.children[i];
+      const depKey = child.getAttribute("data-dep");
+      if (depKey != null && !existingPills.has(depKey)) {
+        existingPills.set(depKey, child);
+      }
+    }
+    const desiredDepChildren = [labelSpan];
+    for (const dep of deps) {
+      const depKey = String(dep);
+      let pill = existingPills.get(depKey);
+      if (pill) {
+        existingPills.delete(depKey);
+      } else {
+        pill = document.createElement("span");
+        pill.setAttribute("data-dep", depKey);
+      }
+      const depDone = statusByName.get(dep) === "done";
+      setClassIfChanged(pill, "dep-pill" + (depDone ? " dep-done" : ""));
+      setTextIfChanged(pill, "@" + depKey);
+      desiredDepChildren.push(pill);
+    }
+    syncChildOrder(depRow, desiredDepChildren);
+  } else {
+    depRow = null;
+  }
+
+  // 4. Metrics
+  const metrics = getDirectChildByClass(card, "worker-metrics");
+  if (metrics) {
+    const metricMap = new Map();
+    for (const child of Array.from(metrics.children)) {
+      const key = child.getAttribute("data-metric");
+      if (key) metricMap.set(key, child);
+    }
+    const stepsEl = metricMap.get("steps") || document.createElement("span");
+    setAttrIfChanged(stepsEl, "data-metric", "steps");
+    setTextIfChanged(stepsEl, "步数:" + (Number(w.stepsExecuted) || 0));
+
+    const wakeupsEl = metricMap.get("wakeups") || document.createElement("span");
+    setAttrIfChanged(wakeupsEl, "data-metric", "wakeups");
+    setTextIfChanged(wakeupsEl, "唤醒:" + (Number(w.wakeups) || 0));
+
+    const tokensEl = metricMap.get("tokens") || document.createElement("span");
+    setAttrIfChanged(tokensEl, "data-metric", "tokens");
+    setAttrIfChanged(tokensEl, "title", "输入：" + tokIn + " / 输出：" + tokOut);
+    setTextIfChanged(tokensEl, "Token:" + formatTokens(tokIn + tokOut));
+
+    const desiredMetrics = [stepsEl, wakeupsEl, tokensEl];
+    if (reads.length > 0) {
+      const readsEl = metricMap.get("reads") || document.createElement("span");
+      setAttrIfChanged(readsEl, "data-metric", "reads");
+      setClassIfChanged(readsEl, "files-read-hint");
+      setAttrIfChanged(readsEl, "title", "已读文件：\n" + reads.join("\n"));
+      setTextIfChanged(readsEl, "已读:" + reads.length);
+      desiredMetrics.push(readsEl);
+    }
+    syncChildOrder(metrics, desiredMetrics);
+  }
+
+  // 5. Error block (optional)
+  let errorEl = getDirectChildByClass(card, "worker-error");
+  if (w.error) {
+    if (!errorEl) {
+      errorEl = document.createElement("div");
+      errorEl.className = "worker-error";
+    }
+    setTextIfChanged(errorEl, w.error);
+  } else {
+    errorEl = null;
+  }
+
+  // 6. Summary toggle button (optional, native <button type="button"> with aria-expanded)
+  let summaryEl = getDirectChildByClass(card, "worker-summary");
+  if (w.lastSummary) {
+    if (!summaryEl || summaryEl.tagName !== "BUTTON") {
+      summaryEl = document.createElement("button");
+      summaryEl.type = "button";
+      summaryEl.setAttribute("data-action", "toggle-summary");
+      const textSpan = document.createElement("span");
+      textSpan.className = "worker-summary-text";
+      summaryEl.appendChild(textSpan);
+    }
+    setClassIfChanged(summaryEl, "worker-summary" + (expanded ? "" : " clamped"));
+    setAttrIfChanged(summaryEl, "data-worker", name);
+    setAttrIfChanged(summaryEl, "aria-expanded", expanded ? "true" : "false");
+    setAttrIfChanged(summaryEl, "title", "点击展开/收起完整摘要");
+    let textSpan = summaryEl.firstElementChild;
+    if (!textSpan || !textSpan.classList.contains("worker-summary-text")) {
+      textSpan = document.createElement("span");
+      textSpan.className = "worker-summary-text";
+      syncChildOrder(summaryEl, [textSpan]);
+    }
+    setTextIfChanged(textSpan, w.lastSummary);
+  } else {
+    summaryEl = null;
+  }
+
+  // 7. Modified file chips (optional, keyed by data-file-path)
+  let filesRow = getDirectChildByClass(card, "files-row");
+  if (mods.length > 0) {
+    if (!filesRow) {
+      filesRow = document.createElement("div");
+      filesRow.className = "files-row";
+      const hint = document.createElement("span");
+      hint.className = "files-read-hint";
+      filesRow.appendChild(hint);
+    }
+    const hintEl = filesRow.firstElementChild;
+    setTextIfChanged(hintEl, "已改文件（" + mods.length + "）：");
+
+    const existingChips = new Map();
+    for (let i = 1; i < filesRow.children.length; i++) {
+      const child = filesRow.children[i];
+      const fpKey = child.getAttribute("data-file-path");
+      if (fpKey != null && !existingChips.has(fpKey)) {
+        existingChips.set(fpKey, child);
+      }
+    }
+    const desiredFileNodes = [hintEl];
+    for (const fp of mods) {
+      const fpStr = String(fp);
+      let chip = existingChips.get(fpStr);
+      if (chip) {
+        existingChips.delete(fpStr);
+      } else {
+        chip = document.createElement("button");
+        chip.type = "button";
+        chip.className = "file-chip";
+        chip.setAttribute("data-action", "open-file");
+        chip.setAttribute("data-file-path", fpStr);
+        const iconSpan = document.createElement("span");
+        iconSpan.setAttribute("aria-hidden", "true");
+        iconSpan.textContent = "\u{1F4C4}";
+        const nameSpan = document.createElement("span");
+        nameSpan.className = "file-chip-name";
+        chip.appendChild(iconSpan);
+        chip.appendChild(nameSpan);
+      }
+      setAttrIfChanged(chip, "data-base-dir", baseDir);
+      setAttrIfChanged(chip, "title", "点击在侧边栏打开 " + fpStr);
+      const nameSpan = chip.querySelector(".file-chip-name");
+      if (nameSpan) setTextIfChanged(nameSpan, getBasename(fpStr));
+      desiredFileNodes.push(chip);
+    }
+    syncChildOrder(filesRow, desiredFileNodes);
+  } else {
+    filesRow = null;
+  }
+
+  const desiredCardChildren = [top, subrow];
+  if (depRow) desiredCardChildren.push(depRow);
+  desiredCardChildren.push(metrics);
+  if (errorEl) desiredCardChildren.push(errorEl);
+  if (summaryEl) desiredCardChildren.push(summaryEl);
+  if (filesRow) desiredCardChildren.push(filesRow);
+  syncChildOrder(card, desiredCardChildren);
+}
+
 function renderDagLanes() {
   const container = document.getElementById("dag-lanes");
   const countEl = document.getElementById("workflow-count");
   if (!container) return;
 
+  const activeEl = document.activeElement;
+  const focusWasInDag = Boolean(activeEl && container.contains(activeEl));
+
   const sw = state.activeSwarm;
   const workers = sw && Array.isArray(sw.workers) ? sw.workers : [];
   if (countEl) {
     const done = workers.filter((w) => w.status === "done").length;
-    countEl.textContent = "已完成 " + done + "/" + workers.length;
+    setTextIfChanged(countEl, "已完成 " + done + "/" + workers.length);
   }
 
   if (workers.length === 0) {
-    container.innerHTML = '<div class="empty-note">当前蜂群暂无 Worker。</div>';
+    const existingEmpty =
+      container.children.length === 1 &&
+      container.firstElementChild.classList.contains("empty-note")
+        ? container.firstElementChild
+        : null;
+    if (!existingEmpty) {
+      const emptyNote = document.createElement("div");
+      emptyNote.className = "empty-note";
+      emptyNote.textContent = "当前蜂群暂无 Worker。";
+      syncChildOrder(container, [emptyNote]);
+    }
+    if (focusWasInDag && (!activeEl.isConnected || document.activeElement !== activeEl)) {
+      const fallback = document.getElementById("swarm-select");
+      if (fallback) fallback.focus({ preventScroll: true });
+    }
     return;
   }
 
@@ -2930,209 +3351,126 @@ function renderDagLanes() {
   }
   const phases = Array.from(phaseMap.keys()).sort((a, b) => a - b);
   const mergedClean = isWorktreeMergedCleanly(sw);
-  const html = [];
 
-  phases.forEach((phaseNum, pIdx) => {
-    if (pIdx > 0) {
-      html.push('<div class="phase-arrow" aria-hidden="true">&#8595;</div>');
+  // Index existing phase sections, arrows, and worker cards across the container
+  const existingPhases = new Map();
+  const existingArrows = new Map();
+  const existingCards = new Map();
+  for (const child of Array.from(container.children)) {
+    if (child.classList.contains("phase-lane")) {
+      const pKey = child.getAttribute("data-phase");
+      if (pKey != null && !existingPhases.has(pKey)) {
+        existingPhases.set(pKey, child);
+      }
+      const grid = getDirectChildByClass(child, "workers-grid");
+      if (grid) {
+        for (const card of Array.from(grid.children)) {
+          const wKey = card.getAttribute("data-worker");
+          if (wKey != null && !existingCards.has(wKey)) {
+            existingCards.set(wKey, card);
+          }
+        }
+      }
+    } else if (child.classList.contains("phase-arrow")) {
+      const aKey = child.getAttribute("data-phase-arrow");
+      if (aKey != null && !existingArrows.has(aKey)) {
+        existingArrows.set(aKey, child);
+      }
     }
+  }
+
+  const desiredTopChildren = [];
+  phases.forEach((phaseNum, pIdx) => {
+    const pKey = String(phaseNum);
+    if (pIdx > 0) {
+      let arrow = existingArrows.get(pKey);
+      if (!arrow) {
+        arrow = document.createElement("div");
+        arrow.className = "phase-arrow";
+        arrow.setAttribute("aria-hidden", "true");
+        arrow.setAttribute("data-phase-arrow", pKey);
+        arrow.textContent = "\u2193";
+      }
+      desiredTopChildren.push(arrow);
+    }
+
     const group = phaseMap.get(phaseNum);
     const groupDone = group.filter((w) => w.status === "done").length;
 
-    const phaseHeadingId = "phase-lane-heading-" + pIdx;
-    html.push('<section class="phase-lane" aria-labelledby="' + phaseHeadingId + '">');
-    html.push(
-      '<div class="phase-header">' +
-        '<h3 id="' +
-        phaseHeadingId +
-        '" class="phase-tag">阶段 ' +
-        phaseNum +
-        "</h3>" +
-        '<span class="phase-meta">已完成 ' +
-        groupDone +
-        "/" +
-        group.length +
-        "</span>" +
-        '<span class="phase-divider"></span>' +
-        "</div>"
-    );
-    html.push('<div class="workers-grid">');
+    const phaseHeadingId = "phase-lane-heading-" + pKey;
+    let section = existingPhases.get(pKey);
+    if (!section) {
+      section = document.createElement("section");
+      section.className = "phase-lane";
+      section.setAttribute("data-phase", pKey);
+      section.setAttribute("aria-labelledby", phaseHeadingId);
 
+      const header = document.createElement("div");
+      header.className = "phase-header";
+      const tag = document.createElement("h3");
+      tag.id = phaseHeadingId;
+      tag.className = "phase-tag";
+      const meta = document.createElement("span");
+      meta.className = "phase-meta";
+      const divider = document.createElement("span");
+      divider.className = "phase-divider";
+      header.appendChild(tag);
+      header.appendChild(meta);
+      header.appendChild(divider);
+
+      const grid = document.createElement("div");
+      grid.className = "workers-grid";
+
+      section.appendChild(header);
+      section.appendChild(grid);
+    }
+
+    setAttrIfChanged(section, "aria-labelledby", phaseHeadingId);
+    const tagEl = section.querySelector(".phase-tag");
+    if (tagEl) {
+      setAttrIfChanged(tagEl, "id", phaseHeadingId);
+      setTextIfChanged(tagEl, "阶段 " + phaseNum);
+    }
+    const metaEl = section.querySelector(".phase-meta");
+    if (metaEl) setTextIfChanged(metaEl, "已完成 " + groupDone + "/" + group.length);
+
+    const grid = getDirectChildByClass(section, "workers-grid");
+    const desiredCards = [];
     for (const w of group) {
-      const st = String(w.status || "pending");
-      const stLabel = formatStatusLabel(st);
-      const role = String(w.role || "author");
-      const roleCls =
-        role === "verifier"
-          ? "badge-verifier"
-          : role === "researcher"
-          ? "badge-researcher"
-          : "badge-author";
-      const deps = Array.isArray(w.dependsOn) ? w.dependsOn : [];
-      const mods = Array.isArray(w.filesModified) ? w.filesModified : [];
-      const reads = Array.isArray(w.filesRead) ? w.filesRead : [];
-      const verify = getVerifyBadgeInfo(w.verifyResult);
-      const tokIn = w.tokens ? Number(w.tokens.prompt) || 0 : 0;
-      const tokOut = w.tokens ? Number(w.tokens.completion) || 0 : 0;
-      const expanded = state.expandedWorkers.has(w.name);
+      const wKey = String(w.name || "");
+      let card = existingCards.get(wKey);
+      if (card) {
+        existingCards.delete(wKey);
+      } else {
+        card = createWorkerCardElement(wKey);
+      }
       const baseDir =
         w.isolatedWorktree && w.worktreePath && !mergedClean
           ? w.worktreePath
           : sw.workspaceRoot || "";
-
-      const isFocusedWorker = state.filterWorker === w.name;
-      html.push('<article class="worker-card st-' + escapeHtml(st) + '">');
-      html.push(
-        '<div class="worker-top">' +
-          '<div class="worker-identity">' +
-          '<span class="worker-dot st-' +
-          escapeHtml(st) +
-          '" title="状态：' +
-          escapeHtml(stLabel) +
-          '"></span>' +
-          '<button type="button" class="worker-name-btn' +
-          (isFocusedWorker ? " active" : "") +
-          '" aria-pressed="' +
-          (isFocusedWorker ? "true" : "false") +
-          '" data-action="focus-worker" data-worker="' +
-          escapeHtml(w.name) +
-          '" title="按 @' +
-          escapeHtml(w.name) +
-          ' 筛选留言板并设为发送对象">@' +
-          escapeHtml(w.name) +
-          "</button>" +
-          "</div>" +
-          '<span class="badge ' +
-          roleCls +
-          '">' +
-          escapeHtml(formatRoleLabel(role)) +
-          "</span>" +
-          "</div>"
-      );
-
-      // Subrow: model + status text + verify + worktree
-      html.push('<div class="worker-subrow">');
-      if (w.model) {
-        html.push(
-          '<span class="badge badge-model" title="' +
-            escapeHtml(w.model) +
-            '">' +
-            escapeHtml(w.model) +
-            "</span>"
-        );
-      }
-      html.push('<span class="badge">' + escapeHtml(stLabel) + "</span>");
-      if (verify) {
-        html.push(
-          '<span class="badge ' +
-            (verify.ok ? "badge-pass" : "badge-fail") +
-            '" title="' +
-            escapeHtml(verify.detail || verify.label) +
-            '">' +
-            escapeHtml(verify.label) +
-            "</span>"
-        );
-      }
-      if (w.isolatedWorktree) {
-        html.push(
-          '<span class="badge badge-worktree" title="' +
-            escapeHtml(w.worktreePath || "独立 Git Worktree 隔离工作树") +
-            '">工作树</span>'
-        );
-      }
-      html.push("</div>");
-
-      // Dependencies
-      if (deps.length > 0) {
-        html.push('<div class="dep-row"><span>依赖</span>');
-        for (const dep of deps) {
-          const depDone = statusByName.get(dep) === "done";
-          html.push(
-            '<span class="dep-pill' +
-              (depDone ? " dep-done" : "") +
-              '">@' +
-              escapeHtml(dep) +
-              "</span>"
-          );
-        }
-        html.push("</div>");
-      }
-
-      // Metrics
-      html.push(
-        '<div class="worker-metrics">' +
-          "<span>步数:" +
-          (Number(w.stepsExecuted) || 0) +
-          "</span>" +
-          "<span>唤醒:" +
-          (Number(w.wakeups) || 0) +
-          "</span>" +
-          '<span title="输入：' +
-          tokIn +
-          " / 输出：" +
-          tokOut +
-          '">Token:' +
-          escapeHtml(formatTokens(tokIn + tokOut)) +
-          "</span>" +
-          (reads.length > 0
-            ? '<span class="files-read-hint" title="已读文件：\n' +
-              escapeHtml(reads.join("\n")) +
-              '">已读:' +
-              reads.length +
-              "</span>"
-            : "") +
-          "</div>"
-      );
-
-      // Error or Summary
-      if (w.error) {
-        html.push('<div class="worker-error">' + escapeHtml(w.error) + "</div>");
-      }
-      if (w.lastSummary) {
-        html.push(
-          '<div class="worker-summary' +
-            (expanded ? "" : " clamped") +
-            '" data-action="toggle-summary" data-worker="' +
-            escapeHtml(w.name) +
-            '" title="点击展开/收起完整摘要">' +
-            escapeHtml(w.lastSummary) +
-            "</div>"
-        );
-      }
-
-      // Modified file chips (clickable -> com.google.antigravity/toggle-aux-pane)
-      if (mods.length > 0) {
-        html.push(
-          '<div class="files-row"><span class="files-read-hint">已改文件（' +
-            mods.length +
-            "）：</span>"
-        );
-        for (const fp of mods) {
-          html.push(
-            '<button type="button" class="file-chip" data-action="open-file" data-file-path="' +
-              escapeHtml(fp) +
-              '" data-base-dir="' +
-              escapeHtml(baseDir) +
-              '" title="点击在侧边栏打开 ' +
-              escapeHtml(fp) +
-              '">' +
-              '<span aria-hidden="true">&#128196;</span>' +
-              '<span class="file-chip-name">' +
-              escapeHtml(getBasename(fp)) +
-              "</span>" +
-              "</button>"
-          );
-        }
-        html.push("</div>");
-      }
-
-      html.push("</article>");
+      patchWorkerCard(card, w, statusByName, baseDir);
+      desiredCards.push(card);
+    }
+    if (grid) {
+      syncChildOrder(grid, desiredCards);
     }
 
-    html.push("</div></section>");
+    desiredTopChildren.push(section);
   });
 
-  container.innerHTML = html.join("");
+  syncChildOrder(container, desiredTopChildren);
+
+  // Restore focus if a focused worker card moved across phases or disappeared
+  if (focusWasInDag && document.activeElement !== activeEl) {
+    if (activeEl.isConnected) {
+      activeEl.focus({ preventScroll: true });
+    } else {
+      const fallback =
+        container.querySelector("button:not([disabled]), [tabindex]:not([tabindex='-1'])") ||
+        document.getElementById("swarm-select");
+      if (fallback) fallback.focus({ preventScroll: true });
+    }
+  }
 }
 
 function syncWorkerFilterButtons() {
@@ -3155,19 +3493,11 @@ function renderBoardFilters() {
     for (const w of workers) {
       if (w && w.name && !names.includes(w.name)) names.push(w.name);
     }
-    const opts = ['<option value="all">全部成员</option>'];
+    const items = [{ value: "all", label: "全部成员" }];
     for (const n of names) {
-      opts.push(
-        '<option value="' +
-          escapeHtml(n) +
-          '"' +
-          (state.filterWorker === n ? " selected" : "") +
-          ">@" +
-          escapeHtml(n) +
-          "</option>"
-      );
+      items.push({ value: String(n), label: "@" + String(n) });
     }
-    workerSelect.innerHTML = opts.join("");
+    reconcileSelectOptions(workerSelect, items, state.filterWorker || "all");
   }
 
   if (kindWrap) {
@@ -3181,31 +3511,30 @@ function renderBoardFilters() {
       { id: "done", label: "完成" },
       { id: "system", label: "系统" },
     ];
-    const existing = kindWrap.querySelectorAll(".chip-toggle[data-kind]");
-    if (existing.length === kinds.length) {
-      existing.forEach((btn) => {
-        const active = btn.getAttribute("data-kind") === state.filterKind;
-        btn.classList.toggle("active", active);
-        btn.setAttribute("aria-pressed", active ? "true" : "false");
-      });
-    } else {
-      kindWrap.innerHTML = kinds
-        .map((k) => {
-          const active = state.filterKind === k.id;
-          return (
-            '<button type="button" class="chip-toggle' +
-            (active ? " active" : "") +
-            '" aria-pressed="' +
-            (active ? "true" : "false") +
-            '" data-action="filter-kind" data-kind="' +
-            k.id +
-            '">' +
-            k.label +
-            "</button>"
-          );
-        })
-        .join("");
+    const existingByKind = new Map();
+    for (const child of Array.from(kindWrap.children)) {
+      const kindKey = child.getAttribute("data-kind");
+      if (kindKey != null && !existingByKind.has(kindKey)) {
+        existingByKind.set(kindKey, child);
+      }
     }
+    const desiredChips = [];
+    for (const k of kinds) {
+      let btn = existingByKind.get(k.id);
+      if (!btn || btn.tagName !== "BUTTON") {
+        btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "chip-toggle";
+        btn.setAttribute("data-action", "filter-kind");
+        btn.setAttribute("data-kind", k.id);
+      }
+      setTextIfChanged(btn, k.label);
+      const isActive = state.filterKind === k.id;
+      btn.classList.toggle("active", isActive);
+      setAttrIfChanged(btn, "aria-pressed", isActive ? "true" : "false");
+      desiredChips.push(btn);
+    }
+    syncChildOrder(kindWrap, desiredChips);
   }
 
   syncWorkerFilterButtons();
@@ -3683,8 +4012,8 @@ function renderLauncherPanels() {
     drawer.classList.toggle("hidden", !showDrawer);
     if (showDrawer) {
       drawer.innerHTML =
-        '<section class="panel-card" aria-labelledby="drawer-launch-heading">' +
-        '<div class="panel-card-head"><h2 id="drawer-launch-heading" class="panel-card-title">新建 Magpie 蜂群</h2>' +
+        '<section class="panel-card" aria-labelledby="launcher-drawer-title">' +
+        '<div class="panel-card-head"><h2 id="launcher-drawer-title" class="panel-card-title">新建 Magpie 蜂群</h2>' +
         '<button type="button" class="btn btn-sm btn-ghost" data-action="close-drawer">关闭</button></div>' +
         '<div class="panel-card-body">' +
         buildLaunchFormHtml("drawer") +
@@ -3695,6 +4024,46 @@ function renderLauncherPanels() {
   const idleLaunch = document.getElementById("idle-launch-body");
   if (idleLaunch && !state.activeSwarm) {
     idleLaunch.innerHTML = buildLaunchFormHtml("idle");
+  }
+}
+
+function focusFirstControl(root) {
+  if (!root) return false;
+  const target =
+    root.querySelector(
+      '.launch-form input:not([disabled]):not([type="hidden"]), .launch-form textarea:not([disabled]), .launch-form select:not([disabled])'
+    ) ||
+    root.querySelector(
+      'input:not([disabled]):not([type="hidden"]), textarea:not([disabled]), select:not([disabled]), button:not([disabled]), [tabindex]:not([tabindex="-1"])'
+    );
+  if (target) {
+    target.focus({ preventScroll: true });
+    return true;
+  }
+  return false;
+}
+
+function openLauncherDrawer() {
+  state.drawerOpen = true;
+  renderHeader();
+  renderLauncherPanels();
+  const drawer = document.getElementById("launcher-drawer");
+  if (drawer && !drawer.classList.contains("hidden")) {
+    if (!focusFirstControl(drawer)) {
+      if (!drawer.hasAttribute("tabindex")) drawer.setAttribute("tabindex", "-1");
+      drawer.focus({ preventScroll: true });
+    }
+  }
+}
+
+function closeLauncherDrawer(opts) {
+  const restoreFocus = Boolean(opts && opts.restoreFocus);
+  state.drawerOpen = false;
+  renderHeader();
+  renderLauncherPanels();
+  if (restoreFocus) {
+    const newBtn = document.getElementById("btn-new-swarm");
+    if (newBtn) newBtn.focus();
   }
 }
 
@@ -3885,14 +4254,32 @@ function wireEvents() {
     newBtn.addEventListener("click", () => {
       if (!state.activeSwarm) {
         const el = document.getElementById("idle-launch-card");
-        if (el) el.scrollIntoView({ behavior: "smooth" });
+        if (el) {
+          const reducedMotion =
+            typeof window.matchMedia === "function" &&
+            window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+          el.scrollIntoView({ behavior: reducedMotion ? "auto" : "smooth" });
+          if (!focusFirstControl(el)) {
+            if (!el.hasAttribute("tabindex")) el.setAttribute("tabindex", "-1");
+            el.focus({ preventScroll: true });
+          }
+        }
         return;
       }
-      state.drawerOpen = !state.drawerOpen;
-      renderHeader();
-      renderLauncherPanels();
+      if (state.drawerOpen) {
+        closeLauncherDrawer({ restoreFocus: true });
+      } else {
+        openLauncherDrawer();
+      }
     });
   }
+
+  document.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && state.drawerOpen && state.activeSwarm) {
+      ev.preventDefault();
+      closeLauncherDrawer({ restoreFocus: true });
+    }
+  });
 
   const filterWorker = document.getElementById("filter-worker");
   if (filterWorker) {
@@ -4008,9 +4395,7 @@ function wireEvents() {
     }
 
     if (action === "close-drawer") {
-      state.drawerOpen = false;
-      renderHeader();
-      renderLauncherPanels();
+      closeLauncherDrawer({ restoreFocus: true });
       return;
     }
 
@@ -4197,7 +4582,7 @@ function buildHtmlDocument(cssText, bundledJs) {
       <button id="btn-refresh" type="button" class="btn" title="刷新蜂群状态" aria-label="刷新">&#8635; 刷新</button>
       <button id="btn-stop" type="button" class="btn btn-danger hidden">停止</button>
       <button id="btn-merge" type="button" class="btn btn-success hidden">合并工作树</button>
-      <button id="btn-new-swarm" type="button" class="btn btn-primary">+ 新建蜂群</button>
+      <button id="btn-new-swarm" type="button" class="btn btn-primary" aria-controls="launcher-drawer" aria-expanded="false">+ 新建蜂群</button>
     </div>
   </header>
 
@@ -4207,7 +4592,7 @@ function buildHtmlDocument(cssText, bundledJs) {
       <div id="alerts-assertive" role="alert" aria-live="assertive" aria-atomic="false"></div>
       <div id="alerts-polite" role="status" aria-live="polite" aria-atomic="false"></div>
     </div>
-    <div id="launcher-drawer" class="drawer-panel hidden"></div>
+    <div id="launcher-drawer" class="drawer-panel hidden" role="dialog" aria-modal="false" aria-labelledby="launcher-drawer-title"></div>
 
     <div id="idle-view" class="idle-wrap">
       <div class="idle-grid">

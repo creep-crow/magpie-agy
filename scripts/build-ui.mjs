@@ -204,6 +204,57 @@ html[data-surface="full"] .app-shell {
   overflow: hidden;
 }
 
+.main-content {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.main-content:focus {
+  outline: none;
+}
+
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border: 0;
+}
+
+.skip-link {
+  position: absolute;
+  left: -9999px;
+  top: auto;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  z-index: 100;
+  padding: 6px 12px;
+  border-radius: var(--r-md);
+  background: var(--fb-accent);
+  color: var(--fb-accent-text);
+  font-size: 12px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.skip-link:focus,
+.skip-link:focus-visible {
+  left: 8px;
+  top: 8px;
+  width: auto;
+  height: auto;
+  overflow: visible;
+  outline: 2px solid var(--tx-1);
+  outline-offset: 2px;
+}
+
 /* Header Bar */
 .topbar {
   position: sticky;
@@ -232,6 +283,7 @@ html[data-surface="full"] .app-shell {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  margin: 0;
   font-weight: 600;
   font-size: 13px;
   color: var(--tx-1);
@@ -277,6 +329,7 @@ html[data-surface="full"] .app-shell {
 .chip-toggle:focus-visible,
 .recent-item:focus-visible,
 .worker-name-btn:focus-visible,
+.form-error-summary a:focus-visible,
 input[type="checkbox"]:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
@@ -284,6 +337,7 @@ input[type="checkbox"]:focus-visible {
 }
 
 @media (forced-colors: active) {
+  .skip-link:focus-visible,
   .btn:focus-visible,
   .swarm-select:focus-visible,
   .composer-input:focus-visible,
@@ -296,6 +350,7 @@ input[type="checkbox"]:focus-visible {
   .chip-toggle:focus-visible,
   .recent-item:focus-visible,
   .worker-name-btn:focus-visible,
+  .form-error-summary a:focus-visible,
   input[type="checkbox"]:focus-visible {
     outline: 2px solid Highlight;
     outline-offset: 2px;
@@ -575,6 +630,7 @@ input[type="checkbox"]:focus-visible {
 }
 
 .pane-title {
+  margin: 0;
   font-size: 12px;
   font-weight: 600;
   letter-spacing: 0.02em;
@@ -613,6 +669,7 @@ html[data-surface="inline"] .pane-board .pane-scroll {
 }
 
 .phase-tag {
+  margin: 0;
   font-family: var(--sans);
   font-size: 11px;
   font-weight: 600;
@@ -714,7 +771,8 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   white-space: nowrap;
 }
 
-.worker-name-btn:hover {
+.worker-name-btn:hover,
+.worker-name-btn.active {
   color: var(--fb-accent);
   text-decoration: underline;
 }
@@ -1176,6 +1234,13 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   font-weight: 600;
 }
 
+.panel-card-title {
+  margin: 0;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+}
+
 .panel-card-body {
   padding: 11px 12px;
 }
@@ -1330,6 +1395,7 @@ html[data-surface="inline"] .pane-board .pane-scroll {
 }
 
 .worker-draft-row {
+  margin: 0;
   padding: 8px;
   border-radius: var(--r-md);
   border: 1px solid var(--bd-1);
@@ -1337,18 +1403,88 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  min-width: 0;
+}
+
+.worker-draft-legend {
+  padding: 0 4px;
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tx-2);
 }
 
 .worker-draft-top {
   display: grid;
   grid-template-columns: minmax(90px, 1fr) 105px minmax(110px, 1.1fr) minmax(90px, 1fr) auto;
   gap: 6px;
-  align-items: center;
+  align-items: start;
+}
+
+.worker-remove-btn {
+  margin-top: 18px;
+  height: 28px;
+}
+
+.field-error {
+  font-size: 11px;
+  color: var(--tx-danger);
+  line-height: 1.35;
+}
+
+.input[aria-invalid="true"],
+.textarea[aria-invalid="true"],
+.select[aria-invalid="true"] {
+  border-color: var(--tx-danger);
+}
+
+.form-error-summary {
+  border-radius: var(--r-md);
+  font-size: 12px;
+  color: var(--tx-danger);
+}
+
+.form-error-summary.has-errors {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  border: 1px solid var(--bd-danger);
+  background: var(--bg-danger);
+}
+
+.form-error-summary-title {
+  font-weight: 600;
+  margin: 0 0 4px 0;
+}
+
+.form-error-summary ul {
+  margin: 0;
+  padding-left: 18px;
+}
+
+.form-error-summary li {
+  margin: 2px 0;
+}
+
+.form-error-summary a {
+  color: inherit;
+  text-decoration: underline;
 }
 
 @media (max-width: 640px) {
+  .worker-draft-row {
+    padding: 6px;
+    gap: 5px;
+  }
+
   .worker-draft-top {
     grid-template-columns: 1fr 1fr;
+    gap: 5px;
+  }
+
+  .worker-remove-btn {
+    margin-top: 0;
+    grid-column: 1 / -1;
+    justify-self: end;
+    height: 24px;
   }
 }
 
@@ -1445,6 +1581,8 @@ const state = {
   expandedWorkers: new Set(),
   lastRenderedBoardKey: "",
   lastRenderedSeqCount: 0,
+  lastBoardFilterKey: "",
+  lastRenderedBoardSeqs: [],
   lastWorkerSignature: "",
   busyAction: null,
   draft: {
@@ -1780,8 +1918,38 @@ function extractTextFromResult(result) {
 }
 
 // -----------------------------------------------------------------------------
-// Toast Helper
+// Toast & Shared Live-Region Helpers
 // -----------------------------------------------------------------------------
+
+const liveRegionCache = new Map();
+
+function updateLiveRegion(elOrId, contentKey, html, opts) {
+  const el = typeof elOrId === "string" ? document.getElementById(elOrId) : elOrId;
+  if (!el) return false;
+  const cacheKey = el.id || String(elOrId);
+  if (liveRegionCache.get(cacheKey) === contentKey) {
+    return false;
+  }
+  liveRegionCache.set(cacheKey, contentKey);
+  if (opts && opts.append && html) {
+    el.insertAdjacentHTML("beforeend", html);
+  } else {
+    el.innerHTML = html;
+  }
+  return true;
+}
+
+function renderBannerHtml(variant, contentHtml, actionHtml) {
+  return (
+    '<div class="banner banner-' +
+    escapeHtml(variant) +
+    '"><span>' +
+    contentHtml +
+    "</span>" +
+    (actionHtml || "") +
+    "</div>"
+  );
+}
 
 function showToast(msg, variant) {
   const el = document.getElementById("toast");
@@ -1906,6 +2074,8 @@ function applyStructuredData(data) {
       state.mergeResult = null;
       state.lastRenderedBoardKey = "";
       state.lastRenderedSeqCount = 0;
+      state.lastBoardFilterKey = "";
+      state.lastRenderedBoardSeqs = [];
       state.lastWorkerSignature = "";
     }
     upsertSwarmSummary(data.swarm);
@@ -2261,33 +2431,133 @@ async function openFileInAuxPane(filePath, baseDir) {
   }
 }
 
+function clearLaunchFieldError(control) {
+  if (!control) return;
+  control.removeAttribute("aria-invalid");
+  const errId = control.getAttribute("aria-describedby");
+  if (errId) {
+    const errEl = document.getElementById(errId);
+    if (errEl) {
+      errEl.textContent = "";
+      errEl.classList.add("hidden");
+    }
+    control.removeAttribute("aria-describedby");
+  }
+}
+
+function clearLaunchValidation(formRoot) {
+  if (!formRoot) return;
+  formRoot.querySelectorAll('[aria-invalid="true"]').forEach((el) => {
+    clearLaunchFieldError(el);
+  });
+  formRoot.querySelectorAll(".field-error").forEach((el) => {
+    el.textContent = "";
+    el.classList.add("hidden");
+  });
+  const summary = formRoot.querySelector(".form-error-summary");
+  if (summary) {
+    summary.innerHTML = "";
+    summary.classList.remove("has-errors");
+  }
+}
+
+function applyLaunchValidation(formRoot, errors) {
+  clearLaunchValidation(formRoot);
+  if (!formRoot || !Array.isArray(errors) || errors.length === 0) return;
+
+  let firstInvalidControl = null;
+  const boundFields = new Set();
+  const summaryItems = [];
+
+  for (const err of errors) {
+    if (err.fieldId) {
+      const control = document.getElementById(err.fieldId);
+      if (control && !boundFields.has(err.fieldId)) {
+        boundFields.add(err.fieldId);
+        const errId = getLaunchErrorId(err.fieldId);
+        control.setAttribute("aria-invalid", "true");
+        control.setAttribute("aria-describedby", errId);
+        const errEl = document.getElementById(errId);
+        if (errEl) {
+          errEl.textContent = err.message;
+          errEl.classList.remove("hidden");
+        }
+        if (!firstInvalidControl) firstInvalidControl = control;
+      }
+      summaryItems.push(
+        '<li><a href="#' +
+          escapeHtml(err.fieldId) +
+          '" data-focus-target="' +
+          escapeHtml(err.fieldId) +
+          '">' +
+          escapeHtml(err.message) +
+          "</a></li>"
+      );
+    } else {
+      summaryItems.push("<li>" + escapeHtml(err.message) + "</li>");
+    }
+  }
+
+  const summary = formRoot.querySelector(".form-error-summary");
+  if (summary) {
+    summary.classList.add("has-errors");
+    summary.innerHTML =
+      '<div class="form-error-summary-title">请修正以下 ' +
+      errors.length +
+      " 项表单错误：</div><ul>" +
+      summaryItems.join("") +
+      "</ul>";
+  }
+
+  if (firstInvalidControl) {
+    firstInvalidControl.focus();
+  }
+}
+
 async function handleLaunchSwarm(formRoot) {
   syncDraftFromForm(formRoot);
+  const scope = (formRoot && formRoot.getAttribute("data-launch-scope")) || "idle";
   const d = state.draft;
   const cleanedWorkers = [];
   const nameSet = new Set();
+  const errors = [];
 
   for (let i = 0; i < d.workers.length; i++) {
     const w = d.workers[i];
     const name = String(w.name || "").trim();
     const task = String(w.task || "").trim();
+    let workerValid = true;
+
     if (!name) {
-      showToast("第 " + (i + 1) + " 个 Worker 缺少名称。", "danger");
-      return;
+      errors.push({
+        fieldId: getLaunchFieldId(scope, "name", i),
+        message: "第 " + (i + 1) + " 个 Worker 缺少名称。",
+      });
+      workerValid = false;
+    } else if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
+      errors.push({
+        fieldId: getLaunchFieldId(scope, "name", i),
+        message: "Worker 名称 '" + name + "' 无效（仅支持字母、数字、-、_）。",
+      });
+      workerValid = false;
+    } else if (nameSet.has(name)) {
+      errors.push({
+        fieldId: getLaunchFieldId(scope, "name", i),
+        message: "Worker 名称重复：" + name,
+      });
+      workerValid = false;
+    } else {
+      nameSet.add(name);
     }
-    if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
-      showToast("Worker 名称 '" + name + "' 无效（仅支持字母、数字、-、_）。", "danger");
-      return;
-    }
-    if (nameSet.has(name)) {
-      showToast("Worker 名称重复：" + name, "danger");
-      return;
-    }
+
     if (!task) {
-      showToast("请为 @" + name + " 填写任务说明。", "danger");
-      return;
+      errors.push({
+        fieldId: getLaunchFieldId(scope, "task", i),
+        message: "请为 @" + (name || "Worker " + (i + 1)) + " 填写任务说明。",
+      });
+      workerValid = false;
     }
-    nameSet.add(name);
+
     const deps = String(w.dependsOn || "")
       .split(",")
       .map((s) => s.trim().replace(/^@/, ""))
@@ -2296,41 +2566,69 @@ async function handleLaunchSwarm(formRoot) {
       name,
       role: w.role || "author",
       task,
+      _idx: i,
     };
     if (w.model && w.model.trim()) spec.model = w.model.trim();
     if (deps.length > 0) spec.dependsOn = deps;
     if (w.verifyCommand && w.verifyCommand.trim()) {
       spec.verifyCommand = w.verifyCommand.trim();
     }
-    cleanedWorkers.push(spec);
+    if (workerValid) {
+      cleanedWorkers.push(spec);
+    }
   }
 
-  if (cleanedWorkers.length === 0) {
-    showToast("请至少添加 1 个 Worker。", "danger");
-    return;
+  if (d.workers.length === 0) {
+    errors.push({
+      fieldId: null,
+      message: "请至少添加 1 个 Worker。",
+    });
   }
 
   // Validate dependsOn references
-  for (const w of cleanedWorkers) {
-    if (!w.dependsOn) continue;
-    for (const dep of w.dependsOn) {
-      if (dep === w.name) {
-        showToast("Worker @" + w.name + " 不能依赖自身。", "danger");
-        return;
+  for (let i = 0; i < d.workers.length; i++) {
+    const w = d.workers[i];
+    const name = String(w.name || "").trim();
+    const deps = String(w.dependsOn || "")
+      .split(",")
+      .map((s) => s.trim().replace(/^@/, ""))
+      .filter(Boolean);
+    for (const dep of deps) {
+      if (name && dep === name) {
+        errors.push({
+          fieldId: getLaunchFieldId(scope, "dependsOn", i),
+          message: "Worker @" + name + " 不能依赖自身。",
+        });
+        break;
       }
       if (!nameSet.has(dep)) {
-        showToast("@" + w.name + " 引用了未知的依赖 @" + dep, "danger");
-        return;
+        errors.push({
+          fieldId: getLaunchFieldId(scope, "dependsOn", i),
+          message: "@" + (name || "Worker " + (i + 1)) + " 引用了未知的依赖 @" + dep,
+        });
+        break;
       }
     }
   }
 
+  if (errors.length > 0) {
+    applyLaunchValidation(formRoot, errors);
+    return;
+  }
+
+  clearLaunchValidation(formRoot);
+  const finalWorkers = cleanedWorkers.map((spec) => {
+    const copy = Object.assign({}, spec);
+    delete copy._idx;
+    return copy;
+  });
+
   const payload = {
-    title: d.title.trim() || "Magpie 蜂群（" + cleanedWorkers.length + " 个 Worker）",
+    title: d.title.trim() || "Magpie 蜂群（" + finalWorkers.length + " 个 Worker）",
     allowWrite: Boolean(d.allowWrite),
     allowShell: Boolean(d.allowShell),
     isolatedWorktree: Boolean(d.isolatedWorktree),
-    workers: cleanedWorkers,
+    workers: finalWorkers,
   };
   if (d.model && d.model.trim()) payload.model = d.model.trim();
   if (d.workspaceRoot && d.workspaceRoot.trim()) {
@@ -2389,34 +2687,46 @@ function renderHeader() {
     select.innerHTML = opts.join("");
   }
 
-  const statusWrap = document.getElementById("header-status");
-  if (statusWrap) {
+  const statusLive = document.getElementById("header-status-live");
+  const elapsedEl = document.getElementById("elapsed-display");
+  if (statusLive) {
     if (!sw) {
       if (state.gateway) {
         const on = Boolean(state.gateway.online);
-        statusWrap.innerHTML =
+        const key = "gateway:" + (on ? "online" : "offline");
+        const html =
           '<span class="status-pill ' +
           (on ? "st-completed" : "st-failed") +
           '"><span class="status-dot"></span>' +
           (on ? "网关在线" : "网关离线") +
           "</span>";
+        updateLiveRegion(statusLive, key, html);
       } else {
-        statusWrap.innerHTML = "";
+        updateLiveRegion(statusLive, "empty", "");
       }
     } else {
       const st = String(sw.status || "running");
       const label = formatStatusLabel(st);
       const pulse = st === "running" ? " pulse" : "";
-      statusWrap.innerHTML =
+      const key = "swarm:" + sw.swarmId + ":" + st;
+      const html =
         '<span class="status-pill st-' +
         escapeHtml(st) +
         '"><span class="status-dot' +
         pulse +
         '"></span>' +
         escapeHtml(label) +
-        '</span><span id="elapsed-display" class="elapsed-badge" title="已运行耗时">' +
-        escapeHtml(formatDuration(getSwarmElapsedMs(sw))) +
         "</span>";
+      updateLiveRegion(statusLive, key, html);
+    }
+  }
+  if (elapsedEl) {
+    if (sw) {
+      elapsedEl.textContent = formatDuration(getSwarmElapsedMs(sw));
+      elapsedEl.classList.remove("hidden");
+    } else {
+      elapsedEl.textContent = "";
+      elapsedEl.classList.add("hidden");
     }
   }
 
@@ -2452,24 +2762,29 @@ function renderHeader() {
 }
 
 function renderAlertsAndTelemetry() {
-  const wrap = document.getElementById("alerts-wrap");
-  if (!wrap) return;
-  const parts = [];
+  const telemetryEl = document.getElementById("telemetry-region");
+  const assertiveEl = document.getElementById("alerts-assertive");
+  const politeEl = document.getElementById("alerts-polite");
+  if (!telemetryEl && !assertiveEl && !politeEl) return;
+
+  const telemetryParts = [];
+  const assertiveParts = [];
+  const politeParts = [];
   const sw = state.activeSwarm;
 
   if (state.loading && !sw) {
-    parts.push(
-      '<div class="banner banner-info"><span>' +
-        escapeHtml(state.loadingNote || "加载中...") +
-        "</span></div>"
+    politeParts.push(
+      renderBannerHtml("info", escapeHtml(state.loadingNote || "加载中..."))
     );
   }
 
   if (state.errorBanner) {
-    parts.push(
-      '<div class="banner banner-danger"><span>' +
-        escapeHtml(state.errorBanner) +
-        '</span><button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-error">关闭</button></div>'
+    assertiveParts.push(
+      renderBannerHtml(
+        "danger",
+        escapeHtml(state.errorBanner),
+        '<button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-error">关闭</button>'
+      )
     );
   }
 
@@ -2489,7 +2804,7 @@ function renderAlertsAndTelemetry() {
     }
     const boardLen = Array.isArray(sw.board) ? sw.board.length : 0;
 
-    parts.push(
+    telemetryParts.push(
       '<div class="telemetry-bar">' +
         (sw.workspaceRoot
           ? '<span class="telemetry-item"><span>工作区：</span><span class="telemetry-path" title="' +
@@ -2526,20 +2841,19 @@ function renderAlertsAndTelemetry() {
 
     const overlaps = normalizeOverlaps(sw.overlappingFiles);
     if (overlaps.length > 0) {
-      parts.push(
-        '<div class="banner banner-warning"><span><strong>检测到文件编辑冲突：</strong>' +
-          escapeHtml(overlaps.join("、")) +
-          "</span></div>"
+      assertiveParts.push(
+        renderBannerHtml(
+          "warning",
+          "<strong>检测到文件编辑冲突：</strong>" + escapeHtml(overlaps.join("、"))
+        )
       );
     }
 
     const mergeObj = state.mergeResult || sw.worktreeMergeSummary;
     if (mergeObj) {
       if (typeof mergeObj === "string") {
-        parts.push(
-          '<div class="banner banner-info"><span><strong>工作树合并：</strong>' +
-            escapeHtml(mergeObj) +
-            "</span></div>"
+        politeParts.push(
+          renderBannerHtml("info", "<strong>工作树合并：</strong>" + escapeHtml(mergeObj))
         );
       } else if (typeof mergeObj === "object") {
         const ok = Boolean(mergeObj.ok);
@@ -2561,18 +2875,29 @@ function renderAlertsAndTelemetry() {
                   .map((c) => (typeof c === "string" ? c : c.file || c.reason || JSON.stringify(c)))
                   .join("；")
               : "");
-        parts.push(
-          '<div class="banner ' +
-            (ok ? "banner-success" : "banner-danger") +
-            '"><span><strong>工作树合并：</strong>' +
-            escapeHtml(mergeObj.summary || mergeObj.message || detail) +
-            "</span></div>"
-        );
+        const contentHtml =
+          "<strong>工作树合并：</strong>" +
+          escapeHtml(mergeObj.summary || mergeObj.message || detail);
+        if (ok) {
+          politeParts.push(renderBannerHtml("success", contentHtml));
+        } else {
+          assertiveParts.push(renderBannerHtml("danger", contentHtml));
+        }
       }
     }
   }
 
-  wrap.innerHTML = parts.join("");
+  if (telemetryEl) {
+    telemetryEl.innerHTML = telemetryParts.join("");
+  }
+  const assertiveHtml = assertiveParts.join("");
+  const politeHtml = politeParts.join("");
+  if (assertiveEl) {
+    updateLiveRegion(assertiveEl, assertiveHtml, assertiveHtml);
+  }
+  if (politeEl) {
+    updateLiveRegion(politeEl, politeHtml, politeHtml);
+  }
 }
 
 function renderDagLanes() {
@@ -2614,12 +2939,15 @@ function renderDagLanes() {
     const group = phaseMap.get(phaseNum);
     const groupDone = group.filter((w) => w.status === "done").length;
 
-    html.push('<section class="phase-lane">');
+    const phaseHeadingId = "phase-lane-heading-" + pIdx;
+    html.push('<section class="phase-lane" aria-labelledby="' + phaseHeadingId + '">');
     html.push(
       '<div class="phase-header">' +
-        '<span class="phase-tag">阶段 ' +
+        '<h3 id="' +
+        phaseHeadingId +
+        '" class="phase-tag">阶段 ' +
         phaseNum +
-        "</span>" +
+        "</h3>" +
         '<span class="phase-meta">已完成 ' +
         groupDone +
         "/" +
@@ -2652,6 +2980,7 @@ function renderDagLanes() {
           ? w.worktreePath
           : sw.workspaceRoot || "";
 
+      const isFocusedWorker = state.filterWorker === w.name;
       html.push('<article class="worker-card st-' + escapeHtml(st) + '">');
       html.push(
         '<div class="worker-top">' +
@@ -2661,7 +2990,11 @@ function renderDagLanes() {
           '" title="状态：' +
           escapeHtml(stLabel) +
           '"></span>' +
-          '<button type="button" class="worker-name-btn" data-action="focus-worker" data-worker="' +
+          '<button type="button" class="worker-name-btn' +
+          (isFocusedWorker ? " active" : "") +
+          '" aria-pressed="' +
+          (isFocusedWorker ? "true" : "false") +
+          '" data-action="focus-worker" data-worker="' +
           escapeHtml(w.name) +
           '" title="按 @' +
           escapeHtml(w.name) +
@@ -2802,6 +3135,14 @@ function renderDagLanes() {
   container.innerHTML = html.join("");
 }
 
+function syncWorkerFilterButtons() {
+  document.querySelectorAll(".worker-name-btn[data-worker]").forEach((btn) => {
+    const isSelected = btn.getAttribute("data-worker") === state.filterWorker;
+    btn.setAttribute("aria-pressed", isSelected ? "true" : "false");
+    btn.classList.toggle("active", isSelected);
+  });
+}
+
 function renderBoardFilters() {
   const sw = state.activeSwarm;
   const workerSelect = document.getElementById("filter-worker");
@@ -2840,19 +3181,34 @@ function renderBoardFilters() {
       { id: "done", label: "完成" },
       { id: "system", label: "系统" },
     ];
-    kindWrap.innerHTML = kinds
-      .map(
-        (k) =>
-          '<button type="button" class="chip-toggle' +
-          (state.filterKind === k.id ? " active" : "") +
-          '" data-action="filter-kind" data-kind="' +
-          k.id +
-          '">' +
-          k.label +
-          "</button>"
-      )
-      .join("");
+    const existing = kindWrap.querySelectorAll(".chip-toggle[data-kind]");
+    if (existing.length === kinds.length) {
+      existing.forEach((btn) => {
+        const active = btn.getAttribute("data-kind") === state.filterKind;
+        btn.classList.toggle("active", active);
+        btn.setAttribute("aria-pressed", active ? "true" : "false");
+      });
+    } else {
+      kindWrap.innerHTML = kinds
+        .map((k) => {
+          const active = state.filterKind === k.id;
+          return (
+            '<button type="button" class="chip-toggle' +
+            (active ? " active" : "") +
+            '" aria-pressed="' +
+            (active ? "true" : "false") +
+            '" data-action="filter-kind" data-kind="' +
+            k.id +
+            '">' +
+            k.label +
+            "</button>"
+          );
+        })
+        .join("");
+    }
   }
+
+  syncWorkerFilterButtons();
 
   const autoEl = document.getElementById("chk-autoscroll");
   if (autoEl) autoEl.checked = state.autoScroll;
@@ -2886,68 +3242,78 @@ function renderBoardFeed() {
   }
 
   const lastSeq = filtered.length ? filtered[filtered.length - 1].seq : 0;
-  const renderKey =
-    state.activeSwarm.swarmId +
-    "|" +
-    state.filterWorker +
-    "|" +
-    state.filterKind +
-    "|" +
-    filtered.length +
-    "|" +
-    lastSeq;
+  const filterKey =
+    state.activeSwarm.swarmId + "|" + state.filterWorker + "|" + state.filterKind;
+  const renderKey = filterKey + "|" + filtered.length + "|" + lastSeq;
 
   if (renderKey === state.lastRenderedBoardKey) return;
   const hadNewMessages = filtered.length > state.lastRenderedSeqCount;
+  const prevFilterKey = state.lastBoardFilterKey;
+  const prevSeqs = state.lastRenderedBoardSeqs;
   state.lastRenderedBoardKey = renderKey;
   state.lastRenderedSeqCount = filtered.length;
+  state.lastBoardFilterKey = filterKey;
+  state.lastRenderedBoardSeqs = filtered.map((m) => m.seq);
 
   if (filtered.length === 0) {
-    feed.innerHTML =
+    const emptyHtml =
       '<div class="empty-note">' +
       (board.length === 0
         ? "暂无留言板消息。"
         : "没有符合当前筛选条件的消息。") +
       "</div>";
+    updateLiveRegion(feed, renderKey, emptyHtml);
     return;
   }
 
-  const items = [];
-  for (const m of filtered) {
+  const renderMessageCard = (m) => {
     const kind = String(m.kind || "message");
     const toChips = normalizeRecipients(m.to)
       .map((r) => '<span class="msg-to-chip">' + escapeHtml(r) + "</span>")
       .join("");
-    items.push(
+    return (
       '<article class="msg-card kind-' +
-        escapeHtml(kind) +
-        '">' +
-        '<div class="msg-meta">' +
-        '<span class="msg-seq">#' +
-        escapeHtml(m.seq) +
-        "</span>" +
-        '<span class="msg-from">' +
-        escapeHtml(m.from || "系统") +
-        "</span>" +
-        (toChips ? '<span class="msg-arrow">&#8594;</span>' + toChips : "") +
-        '<span class="kind-badge k-' +
-        escapeHtml(kind) +
-        '">' +
-        escapeHtml(formatKindLabel(kind)) +
-        "</span>" +
-        '<span class="msg-time" title="' +
-        escapeHtml(m.timestamp || "") +
-        '">' +
-        escapeHtml(formatClockTime(m.timestamp)) +
-        "</span>" +
-        "</div>" +
-        '<div class="msg-body">' +
-        formatSafeMessageText(m.text || "") +
-        "</div>" +
-        "</article>"
+      escapeHtml(kind) +
+      '">' +
+      '<div class="msg-meta">' +
+      '<span class="msg-seq">#' +
+      escapeHtml(m.seq) +
+      "</span>" +
+      '<span class="msg-from">' +
+      escapeHtml(m.from || "系统") +
+      "</span>" +
+      (toChips ? '<span class="msg-arrow">&#8594;</span>' + toChips : "") +
+      '<span class="kind-badge k-' +
+      escapeHtml(kind) +
+      '">' +
+      escapeHtml(formatKindLabel(kind)) +
+      "</span>" +
+      '<span class="msg-time" title="' +
+      escapeHtml(m.timestamp || "") +
+      '">' +
+      escapeHtml(formatClockTime(m.timestamp)) +
+      "</span>" +
+      "</div>" +
+      '<div class="msg-body">' +
+      formatSafeMessageText(m.text || "") +
+      "</div>" +
+      "</article>"
     );
+  };
+
+  const canAppend =
+    prevFilterKey === filterKey &&
+    prevSeqs.length > 0 &&
+    filtered.length > prevSeqs.length &&
+    prevSeqs.every((seq, idx) => filtered[idx] && filtered[idx].seq === seq);
+
+  if (canAppend) {
+    const appendedHtml = filtered.slice(prevSeqs.length).map(renderMessageCard).join("");
+    updateLiveRegion(feed, renderKey, appendedHtml, { append: true });
+  } else {
+    const fullHtml = filtered.map(renderMessageCard).join("");
+    updateLiveRegion(feed, renderKey, fullHtml);
   }
-  feed.innerHTML = items.join("");
 
   if (scrollWrap && state.autoScroll && (hadNewMessages || scrollWrap.scrollTop === 0)) {
     requestAnimationFrame(() => {
@@ -3029,6 +3395,141 @@ function buildModelsDatalistOptions(models) {
     .join("");
 }
 
+function getLaunchFieldId(scope, fieldName, workerIdx) {
+  return workerIdx != null
+    ? "launch-" + scope + "-w" + workerIdx + "-" + fieldName
+    : "launch-" + scope + "-" + fieldName;
+}
+
+function getLaunchErrorId(fieldId) {
+  return fieldId + "-error";
+}
+
+function renderFormField(opts) {
+  const id = escapeHtml(opts.id);
+  const errId = escapeHtml(getLaunchErrorId(opts.id));
+  const fieldCls = opts.className ? "field " + opts.className : "field";
+  const labelCls = opts.labelClassName ? ' class="' + opts.labelClassName + '"' : "";
+  return (
+    '<div class="' +
+    fieldCls +
+    '">' +
+    '<label for="' +
+    id +
+    '"' +
+    labelCls +
+    ">" +
+    escapeHtml(opts.label) +
+    "</label>" +
+    opts.controlHtml +
+    '<div id="' +
+    errId +
+    '" class="field-error hidden"></div>' +
+    "</div>"
+  );
+}
+
+function renderWorkerFieldset(scope, w, idx, totalWorkers, listId) {
+  const nameId = getLaunchFieldId(scope, "name", idx);
+  const roleId = getLaunchFieldId(scope, "role", idx);
+  const modelId = getLaunchFieldId(scope, "model", idx);
+  const depsId = getLaunchFieldId(scope, "dependsOn", idx);
+  const taskId = getLaunchFieldId(scope, "task", idx);
+  const verifyId = getLaunchFieldId(scope, "verifyCommand", idx);
+  const workerLabel = "Worker " + (idx + 1) + (w.name ? " (@" + w.name + ")" : "");
+
+  return (
+    '<fieldset class="worker-draft-row" data-draft-idx="' +
+    idx +
+    '">' +
+    '<legend class="worker-draft-legend">' +
+    escapeHtml(workerLabel) +
+    "</legend>" +
+    '<div class="worker-draft-top">' +
+    renderFormField({
+      id: nameId,
+      label: "名称",
+      controlHtml:
+        '<input id="' +
+        escapeHtml(nameId) +
+        '" class="input mono" data-field="name" placeholder="名称（如 author）" value="' +
+        escapeHtml(w.name) +
+        '" />',
+    }) +
+    renderFormField({
+      id: roleId,
+      label: "角色",
+      controlHtml:
+        '<select id="' +
+        escapeHtml(roleId) +
+        '" class="select" data-field="role">' +
+        '<option value="author"' +
+        (w.role === "author" ? " selected" : "") +
+        ">开发</option>" +
+        '<option value="verifier"' +
+        (w.role === "verifier" ? " selected" : "") +
+        ">验收</option>" +
+        '<option value="researcher"' +
+        (w.role === "researcher" ? " selected" : "") +
+        ">调研</option>" +
+        "</select>",
+    }) +
+    renderFormField({
+      id: modelId,
+      label: "模型",
+      controlHtml:
+        '<input id="' +
+        escapeHtml(modelId) +
+        '" class="input mono" data-field="model" list="' +
+        escapeHtml(listId) +
+        '" placeholder="模型（留空继承默认）" value="' +
+        escapeHtml(w.model) +
+        '" />',
+    }) +
+    renderFormField({
+      id: depsId,
+      label: "依赖",
+      controlHtml:
+        '<input id="' +
+        escapeHtml(depsId) +
+        '" class="input mono" data-field="dependsOn" placeholder="依赖（逗号分隔，如 author）" value="' +
+        escapeHtml(w.dependsOn) +
+        '" />',
+    }) +
+    '<button type="button" class="btn btn-sm btn-ghost worker-remove-btn" data-action="remove-worker" data-idx="' +
+    idx +
+    '"' +
+    (totalWorkers <= 1 ? " disabled" : "") +
+    ' title="移除 Worker" aria-label="移除 Worker ' +
+    (idx + 1) +
+    '">移除</button>' +
+    "</div>" +
+    renderFormField({
+      id: taskId,
+      label: "任务说明",
+      controlHtml:
+        '<textarea id="' +
+        escapeHtml(taskId) +
+        '" class="textarea" data-field="task" placeholder="给 @' +
+        escapeHtml(w.name || "worker") +
+        ' 的任务说明（明确负责的文件与完成标准）">' +
+        escapeHtml(w.task) +
+        "</textarea>",
+    }) +
+    renderFormField({
+      id: verifyId,
+      label: "校验命令",
+      controlHtml:
+        '<input id="' +
+        escapeHtml(verifyId) +
+        '" class="input mono" data-field="verifyCommand" placeholder="校验命令（可选，如 npm test 或 node --check ...）" value="' +
+        escapeHtml(w.verifyCommand) +
+        '" />',
+    }) +
+    "</fieldset>"
+  );
+}
+
 function buildLaunchFormHtml(scope) {
   const d = state.draft;
   const models = normalizeModels(state.gateway && state.gateway.models);
@@ -3045,59 +3546,23 @@ function buildLaunchFormHtml(scope) {
     "</datalist>";
 
   const workerRows = d.workers
-    .map((w, idx) => {
-      return (
-        '<div class="worker-draft-row" data-draft-idx="' +
-        idx +
-        '">' +
-        '<div class="worker-draft-top">' +
-        '<input class="input mono" data-field="name" placeholder="名称（如 author）" value="' +
-        escapeHtml(w.name) +
-        '" />' +
-        '<select class="select" data-field="role">' +
-        '<option value="author"' +
-        (w.role === "author" ? " selected" : "") +
-        ">开发</option>" +
-        '<option value="verifier"' +
-        (w.role === "verifier" ? " selected" : "") +
-        ">验收</option>" +
-        '<option value="researcher"' +
-        (w.role === "researcher" ? " selected" : "") +
-        ">调研</option>" +
-        "</select>" +
-        '<input class="input mono" data-field="model" list="' +
-        listId +
-        '" placeholder="模型（留空继承默认）" value="' +
-        escapeHtml(w.model) +
-        '" />' +
-        '<input class="input mono" data-field="dependsOn" placeholder="依赖（逗号分隔，如 author）" value="' +
-        escapeHtml(w.dependsOn) +
-        '" />' +
-        '<button type="button" class="btn btn-sm btn-ghost" data-action="remove-worker" data-idx="' +
-        idx +
-        '"' +
-        (d.workers.length <= 1 ? " disabled" : "") +
-        ' title="移除 Worker">移除</button>' +
-        "</div>" +
-        '<textarea class="textarea" data-field="task" placeholder="给 @' +
-        escapeHtml(w.name || "worker") +
-        ' 的任务说明（明确负责的文件与完成标准）">' +
-        escapeHtml(w.task) +
-        "</textarea>" +
-        '<input class="input mono" data-field="verifyCommand" placeholder="校验命令（可选，如 npm test 或 node --check ...）" value="' +
-        escapeHtml(w.verifyCommand) +
-        '" />' +
-        "</div>"
-      );
-    })
+    .map((w, idx) => renderWorkerFieldset(scope, w, idx, d.workers.length, listId))
     .join("");
+
+  const titleId = getLaunchFieldId(scope, "title");
+  const modelId = getLaunchFieldId(scope, "model");
+  const wsId = getLaunchFieldId(scope, "workspaceRoot");
+  const allowWriteId = getLaunchFieldId(scope, "allowWrite");
+  const allowShellId = getLaunchFieldId(scope, "allowShell");
+  const isolatedId = getLaunchFieldId(scope, "isolatedWorktree");
 
   const launching = state.busyAction === "launch";
   return (
     '<div class="launch-form" data-launch-scope="' +
-    scope +
+    escapeHtml(scope) +
     '">' +
     datalist +
+    '<div class="form-error-summary" role="alert" aria-atomic="true"></div>' +
     '<div class="preset-row">' +
     '<span style="font-size:11px;color:var(--tx-2);font-weight:600;">快速模板：</span>' +
     '<button type="button" class="btn btn-sm" data-action="preset-dag">开发 &#8594; 验收 DAG</button>' +
@@ -3105,31 +3570,61 @@ function buildLaunchFormHtml(scope) {
     '<button type="button" class="btn btn-sm" data-action="preset-single">单 Worker</button>' +
     "</div>" +
     '<div class="form-grid">' +
-    '<div class="field"><label>任务标题</label>' +
-    '<input class="input" data-top-field="title" placeholder="例如：重构解析器并运行测试验证" value="' +
-    escapeHtml(d.title) +
-    '" /></div>' +
-    '<div class="field"><label>默认模型</label>' +
-    '<input class="input mono" data-top-field="model" list="' +
-    listId +
-    '" placeholder="' +
-    escapeHtml(defaultPlaceholder) +
-    '" value="' +
-    escapeHtml(d.model) +
-    '" /></div>' +
-    '<div class="field"><label>工作区路径</label>' +
-    '<input class="input mono" data-top-field="workspaceRoot" placeholder="可选：绝对路径（默认当前工作区）" value="' +
-    escapeHtml(d.workspaceRoot) +
-    '" /></div>' +
+    renderFormField({
+      id: titleId,
+      label: "任务标题",
+      controlHtml:
+        '<input id="' +
+        escapeHtml(titleId) +
+        '" class="input" data-top-field="title" placeholder="例如：重构解析器并运行测试验证" value="' +
+        escapeHtml(d.title) +
+        '" />',
+    }) +
+    renderFormField({
+      id: modelId,
+      label: "默认模型",
+      controlHtml:
+        '<input id="' +
+        escapeHtml(modelId) +
+        '" class="input mono" data-top-field="model" list="' +
+        escapeHtml(listId) +
+        '" placeholder="' +
+        escapeHtml(defaultPlaceholder) +
+        '" value="' +
+        escapeHtml(d.model) +
+        '" />',
+    }) +
+    renderFormField({
+      id: wsId,
+      label: "工作区路径",
+      controlHtml:
+        '<input id="' +
+        escapeHtml(wsId) +
+        '" class="input mono" data-top-field="workspaceRoot" placeholder="可选：绝对路径（默认当前工作区）" value="' +
+        escapeHtml(d.workspaceRoot) +
+        '" />',
+    }) +
     "</div>" +
     '<div class="checks-row">' +
-    '<label class="check-label"><input type="checkbox" data-top-check="allowWrite"' +
+    '<label class="check-label" for="' +
+    escapeHtml(allowWriteId) +
+    '"><input id="' +
+    escapeHtml(allowWriteId) +
+    '" type="checkbox" data-top-check="allowWrite"' +
     (d.allowWrite ? " checked" : "") +
     " /> 允许写文件</label>" +
-    '<label class="check-label"><input type="checkbox" data-top-check="allowShell"' +
+    '<label class="check-label" for="' +
+    escapeHtml(allowShellId) +
+    '"><input id="' +
+    escapeHtml(allowShellId) +
+    '" type="checkbox" data-top-check="allowShell"' +
     (d.allowShell ? " checked" : "") +
     " /> 允许执行命令</label>" +
-    '<label class="check-label"><input type="checkbox" data-top-check="isolatedWorktree"' +
+    '<label class="check-label" for="' +
+    escapeHtml(isolatedId) +
+    '"><input id="' +
+    escapeHtml(isolatedId) +
+    '" type="checkbox" data-top-check="isolatedWorktree"' +
     (d.isolatedWorktree ? " checked" : "") +
     " /> 独立 Git Worktree 隔离</label>" +
     "</div>" +
@@ -3188,12 +3683,12 @@ function renderLauncherPanels() {
     drawer.classList.toggle("hidden", !showDrawer);
     if (showDrawer) {
       drawer.innerHTML =
-        '<div class="panel-card">' +
-        '<div class="panel-card-head"><span>新建 Magpie 蜂群</span>' +
+        '<section class="panel-card" aria-labelledby="drawer-launch-heading">' +
+        '<div class="panel-card-head"><h2 id="drawer-launch-heading" class="panel-card-title">新建 Magpie 蜂群</h2>' +
         '<button type="button" class="btn btn-sm btn-ghost" data-action="close-drawer">关闭</button></div>' +
         '<div class="panel-card-body">' +
         buildLaunchFormHtml("drawer") +
-        "</div></div>";
+        "</div></section>";
     }
   }
 
@@ -3403,6 +3898,7 @@ function wireEvents() {
   if (filterWorker) {
     filterWorker.addEventListener("change", () => {
       state.filterWorker = filterWorker.value;
+      syncWorkerFilterButtons();
       renderBoardFeed();
     });
   }
@@ -3442,7 +3938,25 @@ function wireEvents() {
     chatBtn.addEventListener("click", handleSendSummaryToChat);
   }
 
+  document.addEventListener("input", (ev) => {
+    const target = ev.target;
+    if (target && target.closest && target.closest(".launch-form") && target.getAttribute("aria-invalid") === "true") {
+      clearLaunchFieldError(target);
+    }
+  });
+
   document.addEventListener("click", (ev) => {
+    const focusLink = ev.target.closest("a[data-focus-target]");
+    if (focusLink) {
+      const targetId = focusLink.getAttribute("data-focus-target");
+      const targetEl = targetId ? document.getElementById(targetId) : null;
+      if (targetEl) {
+        ev.preventDefault();
+        targetEl.focus();
+      }
+      return;
+    }
+
     const btn = ev.target.closest("[data-action]");
     if (!btn) return;
     const action = btn.getAttribute("data-action");
@@ -3660,9 +4174,10 @@ function buildHtmlDocument(cssText, bundledJs) {
 </head>
 <body>
 <div class="app-shell">
+  <a class="skip-link" href="#main-content">跳转到主要内容</a>
   <header class="topbar">
     <div class="topbar-left">
-      <span class="brand-mark">
+      <h1 class="brand-mark">
         <svg viewBox="0 0 256 256" fill="none" aria-hidden="true">
           <rect x="16" y="16" width="224" height="224" rx="48" fill="#0F172A" stroke="#38BDF8" stroke-width="12"/>
           <path d="M68 170C88 140 112 108 156 84C174 75 190 78 202 90C186 94 176 102 168 116C186 114 198 122 204 134C178 138 154 150 128 178L68 170Z" fill="#F8FAFC"/>
@@ -3671,9 +4186,12 @@ function buildHtmlDocument(cssText, bundledJs) {
           <circle cx="72" cy="134" r="12" fill="#818CF8"/>
         </svg>
         <span>Magpie 蜂群看板</span>
-      </span>
+      </h1>
       <select id="swarm-select" class="swarm-select" aria-label="选择蜂群"></select>
-      <div id="header-status" style="display:inline-flex;align-items:center;gap:6px;"></div>
+      <div id="header-status" style="display:inline-flex;align-items:center;gap:6px;">
+        <span id="header-status-live" role="status" aria-live="polite" aria-atomic="true"></span>
+        <span id="elapsed-display" class="elapsed-badge hidden" title="已运行耗时"></span>
+      </div>
     </div>
     <div class="topbar-right">
       <button id="btn-refresh" type="button" class="btn" title="刷新蜂群状态" aria-label="刷新">&#8635; 刷新</button>
@@ -3683,69 +4201,77 @@ function buildHtmlDocument(cssText, bundledJs) {
     </div>
   </header>
 
-  <div id="alerts-wrap"></div>
-  <div id="launcher-drawer" class="drawer-panel hidden"></div>
+  <main id="main-content" class="main-content" tabindex="-1">
+    <div id="alerts-wrap">
+      <div id="telemetry-region"></div>
+      <div id="alerts-assertive" role="alert" aria-live="assertive" aria-atomic="false"></div>
+      <div id="alerts-polite" role="status" aria-live="polite" aria-atomic="false"></div>
+    </div>
+    <div id="launcher-drawer" class="drawer-panel hidden"></div>
 
-  <main id="idle-view" class="idle-wrap">
-    <div class="idle-grid">
-      <div style="display:flex;flex-direction:column;gap:14px;">
-        <section class="panel-card">
-          <div class="panel-card-head"><span>Magpie 网关状态</span></div>
-          <div id="idle-gateway-body" class="panel-card-body"></div>
-        </section>
-        <section class="panel-card">
-          <div class="panel-card-head"><span>最近蜂群</span></div>
-          <div id="idle-recent-body" class="panel-card-body"></div>
+    <div id="idle-view" class="idle-wrap">
+      <div class="idle-grid">
+        <div style="display:flex;flex-direction:column;gap:14px;">
+          <section class="panel-card" aria-labelledby="idle-gateway-heading">
+            <div class="panel-card-head"><h2 id="idle-gateway-heading" class="panel-card-title">Magpie 网关状态</h2></div>
+            <div id="idle-gateway-body" class="panel-card-body"></div>
+          </section>
+          <section class="panel-card" aria-labelledby="idle-recent-heading">
+            <div class="panel-card-head"><h2 id="idle-recent-heading" class="panel-card-title">最近蜂群</h2></div>
+            <div id="idle-recent-body" class="panel-card-body"></div>
+          </section>
+        </div>
+        <section id="idle-launch-card" class="panel-card" aria-labelledby="idle-launch-heading">
+          <div class="panel-card-head"><h2 id="idle-launch-heading" class="panel-card-title">快速启动蜂群</h2></div>
+          <div id="idle-launch-body" class="panel-card-body"></div>
         </section>
       </div>
-      <section id="idle-launch-card" class="panel-card">
-        <div class="panel-card-head"><span>快速启动蜂群</span></div>
-        <div id="idle-launch-body" class="panel-card-body"></div>
+    </div>
+
+    <div id="active-view" class="workspace hidden">
+      <section class="pane pane-workflow" aria-labelledby="workflow-heading">
+        <div class="pane-header">
+          <h2 id="workflow-heading" class="pane-title">DAG 工作流泳道</h2>
+          <span id="workflow-count" class="phase-meta"></span>
+        </div>
+        <div id="dag-lanes" class="pane-scroll"></div>
+      </section>
+
+      <section class="pane pane-board" aria-labelledby="board-heading">
+        <div class="pane-header">
+          <h2 id="board-heading" class="pane-title">共享留言板</h2>
+          <span id="board-count" class="phase-meta"></span>
+        </div>
+        <div class="filter-bar">
+          <select id="filter-worker" class="filter-select" aria-label="按成员筛选"></select>
+          <div id="filter-kinds" class="filter-pills"></div>
+          <label class="autoscroll-label">
+            <input id="chk-autoscroll" type="checkbox" checked />
+            自动滚动
+          </label>
+        </div>
+        <div id="board-scroll" class="pane-scroll">
+          <div id="board-feed" class="board-list" role="log" aria-live="polite" aria-relevant="additions text" aria-label="留言板消息流"></div>
+        </div>
+        <div id="composer-bar" class="composer">
+          <form id="composer-form" class="composer-row">
+            <select id="composer-target" class="composer-select" aria-label="发送对象"></select>
+            <select id="composer-kind" class="composer-select" aria-label="消息类型">
+              <option value="message">消息</option>
+              <option value="fix_request">返工要求</option>
+            </select>
+            <label for="composer-input" class="sr-only">输入留言板消息</label>
+            <input id="composer-input" class="composer-input" type="text" placeholder="输入消息并 @唤醒 Worker..." autocomplete="off" />
+            <button id="btn-composer-send" type="submit" class="btn btn-primary">发送</button>
+            <button id="btn-send-summary" type="button" class="btn hidden" title="将当前蜂群 Markdown 摘要发送至对话">发送摘要到对话</button>
+          </form>
+        </div>
       </section>
     </div>
-  </main>
 
-  <main id="active-view" class="workspace hidden">
-    <section class="pane pane-workflow">
-      <div class="pane-header">
-        <span class="pane-title">DAG 工作流泳道</span>
-        <span id="workflow-count" class="phase-meta"></span>
-      </div>
-      <div id="dag-lanes" class="pane-scroll"></div>
-    </section>
-
-    <section class="pane pane-board">
-      <div class="pane-header">
-        <span class="pane-title">共享留言板</span>
-        <span id="board-count" class="phase-meta"></span>
-      </div>
-      <div class="filter-bar">
-        <select id="filter-worker" class="filter-select" aria-label="按成员筛选"></select>
-        <div id="filter-kinds" class="filter-pills"></div>
-        <label class="autoscroll-label">
-          <input id="chk-autoscroll" type="checkbox" checked />
-          自动滚动
-        </label>
-      </div>
-      <div id="board-scroll" class="pane-scroll">
-        <div id="board-feed" class="board-list"></div>
-      </div>
-      <div id="composer-bar" class="composer">
-        <form id="composer-form" class="composer-row">
-          <select id="composer-target" class="composer-select" aria-label="发送对象"></select>
-          <select id="composer-kind" class="composer-select" aria-label="消息类型">
-            <option value="message">消息</option>
-            <option value="fix_request">返工要求</option>
-          </select>
-          <input id="composer-input" class="composer-input" type="text" placeholder="输入消息并 @唤醒 Worker..." autocomplete="off" />
-          <button id="btn-composer-send" type="submit" class="btn btn-primary">发送</button>
-          <button id="btn-send-summary" type="button" class="btn hidden" title="将当前蜂群 Markdown 摘要发送至对话">发送摘要到对话</button>
-        </form>
-      </div>
-    </section>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
   </main>
 </div>
-<div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
 <script>${safeJs}</script>
 </body>
 </html>

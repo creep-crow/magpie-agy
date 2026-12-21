@@ -14,6 +14,7 @@ import {
   getMagpieSwarmDeltaSnapshot
 } from "./swarm-engine.mjs";
 import { MagpieMcpServer } from "./mcp-server.mjs";
+import { runSwarmUiClonePermissionsRegressionTest } from "./ui-a11y-test.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SWARM_ENGINE_PATH = path.join(__dirname, "swarm-engine.mjs");
@@ -360,4 +361,69 @@ test("live-runtime stop does not swallow cleanupSwarmWorktrees thrown exceptions
     await gateway.close().catch(() => {});
     await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
+});
+
+test("swarm snapshots and delta snapshots persist explicit per-worker allowWrite and allowShell permissions", async () => {
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-perm-snap-"));
+  const repoDir = path.join(tmpRoot, "repo");
+  const dataDir = path.join(tmpRoot, "data");
+  await fsp.mkdir(repoDir, { recursive: true });
+  await fsp.mkdir(dataDir, { recursive: true });
+
+  const gateway = await createMockGateway();
+
+  try {
+    await fsp.writeFile(path.join(repoDir, "README.md"), "# perm test\n", "utf8");
+    const env = {
+      ...process.env,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_DEFAULT_MODEL: "codex/gpt-6.2-astra",
+      PLUGIN_DATA: dataDir
+    };
+
+    const { swarmId, snapshot } = await startMagpieSwarm(
+      {
+        title: "Mixed Permission Snapshot Test",
+        workspaceRoot: repoDir,
+        allowWrite: false,
+        allowShell: false,
+        background: true,
+        workers: [
+          { name: "researcher", role: "researcher", task: "Read-only analysis", allowWrite: false, allowShell: false },
+          { name: "author", role: "author", task: "Write code", allowWrite: true, allowShell: false },
+          { name: "verifier", role: "verifier", task: "Run tests", allowWrite: false, allowShell: true }
+        ]
+      },
+      env
+    );
+
+    const byName = (workers) =>
+      Object.fromEntries(workers.map((w) => [w.name, { allowWrite: w.allowWrite, allowShell: w.allowShell }]));
+
+    const expectedPerms = {
+      researcher: { allowWrite: false, allowShell: false },
+      author: { allowWrite: true, allowShell: false },
+      verifier: { allowWrite: false, allowShell: true }
+    };
+
+    assert.deepEqual(byName(snapshot.workers), expectedPerms);
+
+    const deltaPayload = getMagpieSwarmDeltaSnapshot(swarmId, 0, env);
+    assert.ok(deltaPayload && deltaPayload.delta);
+    assert.deepEqual(byName(deltaPayload.delta.workers), expectedPerms);
+
+    const stopped = await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: false });
+    assert.deepEqual(byName(stopped.workers), expectedPerms);
+
+    const diskPath = path.join(dataDir, "swarms", `${swarmId}.json`);
+    const diskSnap = JSON.parse(await fsp.readFile(diskPath, "utf8"));
+    assert.deepEqual(byName(diskSnap.workers), expectedPerms);
+  } finally {
+    await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("UI clone swarm preserves explicit permissions and never escalates on read-only, mixed, legacy, or verifyResult snapshots", async () => {
+  await runSwarmUiClonePermissionsRegressionTest();
 });

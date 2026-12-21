@@ -2801,6 +2801,28 @@ async function handleRetryGatewayStatus() {
   }
 }
 
+function resolveClonedPermission(sw, workers, key) {
+  const topLevel = sw && typeof sw[key] === "boolean" ? sw[key] : undefined;
+  if (!Array.isArray(workers) || workers.length === 0) {
+    if (typeof topLevel === "boolean") {
+      return { value: topLevel, defaultedOff: false, reason: "explicit" };
+    }
+    return { value: false, defaultedOff: true, reason: "missing" };
+  }
+  const resolved = workers.map((w) => {
+    if (w && typeof w[key] === "boolean") return w[key];
+    return topLevel;
+  });
+  if (resolved.some((v) => typeof v !== "boolean")) {
+    return { value: false, defaultedOff: true, reason: "missing" };
+  }
+  const first = resolved[0];
+  if (resolved.some((v) => v !== first)) {
+    return { value: false, defaultedOff: true, reason: "mixed" };
+  }
+  return { value: first, defaultedOff: false, reason: "explicit" };
+}
+
 function handleCloneSwarm() {
   const sw = state.activeSwarm;
   if (!sw) return;
@@ -2812,13 +2834,14 @@ function handleCloneSwarm() {
     ? baseTitle + "（副本）"
     : "";
 
+  const writePerm = resolveClonedPermission(sw, workers, "allowWrite");
+  const shellPerm = resolveClonedPermission(sw, workers, "allowShell");
+
   state.draft.title = nextTitle;
   state.draft.workspaceRoot = sw.workspaceRoot || state.draft.workspaceRoot || "";
   state.draft.isolatedWorktree = hasIsolatedWorktrees(sw);
-  state.draft.allowWrite =
-    workers.some((w) => w && (w.role === "author" || (Array.isArray(w.filesModified) && w.filesModified.length > 0))) ||
-    true;
-  state.draft.allowShell = workers.some((w) => Boolean(w && (w.verifyCommand || w.verifyResult)));
+  state.draft.allowWrite = writePerm.value;
+  state.draft.allowShell = shellPerm.value;
   state.draft.model = (workers[0] && workers[0].model) || state.draft.model || "";
   if (workers.length > 0) {
     state.draft.workers = workers.map((w) => ({
@@ -2840,7 +2863,14 @@ function handleCloneSwarm() {
 
   state.presetUndo = null;
   openLauncherDrawer();
-  showToast("已将蜂群配置克隆至新建草稿。", "info");
+  if (writePerm.defaultedOff || shellPerm.defaultedOff) {
+    showToast(
+      "已将蜂群配置克隆至新建草稿（原快照缺少权限字段或各成员权限不一致，已默认关闭相应开关，请按需手动勾选）。",
+      "info"
+    );
+  } else {
+    showToast("已将蜂群配置克隆至新建草稿。", "info");
+  }
 }
 
 async function handleMergeWorktrees() {

@@ -337,6 +337,8 @@ function buildWorkerSnapshots(runtime) {
     model: w.model,
     task: w.task || "",
     verifyCommand: w.verifyCommand || "",
+    allowWrite: Boolean(w.allowWrite),
+    allowShell: Boolean(w.allowShell),
     protocolsUsed: [...(w.protocolsUsed || [])],
     dependsOn: [...w.dependsOn],
     phase: w.phase,

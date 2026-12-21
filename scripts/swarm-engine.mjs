@@ -139,6 +139,25 @@ function rememberRecentRecoverableRuntime(runtime) {
   }
 }
 
+function peekRecentRecoverableRuntime(dataDir, swarmId) {
+  const key = getTerminalCacheKey(dataDir, swarmId);
+  const runtime = recentRecoverableRuntimes.get(key);
+  if (!runtime || runtime._evicted) {
+    recentRecoverableRuntimes.delete(key);
+    return null;
+  }
+  return runtime;
+}
+
+function hasLiveRecoverableRuntime(dataDir, swarmId) {
+  const active = activeSwarms.get(swarmId);
+  if (active && active.dataDir === dataDir && !active._evicted && !isSwarmStopped(active)) {
+    return true;
+  }
+  const recent = peekRecentRecoverableRuntime(dataDir, swarmId);
+  return Boolean(recent && !isSwarmStopped(recent));
+}
+
 function getRecentRecoverableRuntime(dataDir, swarmId) {
   const key = getTerminalCacheKey(dataDir, swarmId);
   const runtime = recentRecoverableRuntimes.get(key);
@@ -614,6 +633,7 @@ function buildSnapshot(runtime) {
     swarmId: runtime.swarmId,
     title: runtime.title,
     status: runtime.status,
+    canRetryLive: runtime.status === "failed" && !runtime._evicted && !isSwarmStopped(runtime),
     revision: Number.isInteger(runtime.revision) ? runtime.revision : 1,
     ownerPid: isRunning ? (runtime.ownerPid ?? process.pid) : null,
     ownerStartedAt: isRunning ? (runtime.ownerStartedAt ?? runtime.createdAt) : null,
@@ -2448,6 +2468,7 @@ export function getMagpieSwarmLiveMeta(swarmId, env = process.env) {
       revision: Number.isInteger(live.revision) ? live.revision : 1,
       updatedAt: live.updatedAt,
       status: live.status,
+      canRetryLive: live.status === "failed" && !live._evicted && !isSwarmStopped(live),
       boardLength: boardLen,
       firstBoardSeq: boardLen > 0 ? live.board[0].seq : 0,
       lastBoardSeq: boardLen > 0 ? live.board[boardLen - 1].seq : 0
@@ -2462,6 +2483,7 @@ export function getMagpieSwarmLiveMeta(swarmId, env = process.env) {
       revision: Number.isInteger(recent.revision) ? recent.revision : 1,
       updatedAt: recent.updatedAt,
       status: recent.status,
+      canRetryLive: recent.status === "failed" && hasLiveRecoverableRuntime(dataDir, safeId),
       boardLength: boardLen,
       firstBoardSeq: boardLen > 0 ? board[0].seq : 0,
       lastBoardSeq: boardLen > 0 ? board[boardLen - 1].seq : 0
@@ -2512,6 +2534,7 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
         swarmId: live.swarmId,
         title: live.title,
         status: live.status,
+        canRetryLive: live.status === "failed" && !live._evicted && !isSwarmStopped(live),
         revision: Number.isInteger(live.revision) ? live.revision : 1,
         workspaceRoot: live.workspaceRoot,
         createdAt: live.createdAt,
@@ -2559,6 +2582,7 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
       swarmId: recent.swarmId,
       title: recent.title,
       status: recent.status,
+      canRetryLive: recent.status === "failed" && hasLiveRecoverableRuntime(dataDir, safeId),
       revision: Number.isInteger(recent.revision) ? recent.revision : 1,
       workspaceRoot: recent.workspaceRoot,
       createdAt: recent.createdAt,
@@ -2582,13 +2606,15 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
 export async function getMagpieSwarmSnapshot(swarmId, env = process.env) {
   if (!swarmId) return null;
   const safeId = sanitizeSwarmId(swarmId);
+  const dataDir = resolveDataDir(env);
   const live = activeSwarms.get(safeId);
-  if (live && live.dataDir === resolveDataDir(env)) {
+  if (live && live.dataDir === dataDir) {
     return buildSnapshot(live);
   }
   const diskSnap = await readSnapshotFromDisk(safeId, env);
   if (!diskSnap) return null;
   const { snapshot } = await reconcileDiskSnapshotIfDead(diskSnap, safeId, env);
+  snapshot.canRetryLive = snapshot.status === "failed" && hasLiveRecoverableRuntime(dataDir, safeId);
   return snapshot;
 }
 
@@ -2735,6 +2761,7 @@ export async function postToMagpieSwarm(
   });
   diskSnap.revision = (Number.isInteger(diskSnap.revision) ? diskSnap.revision : 0) + 1;
   diskSnap.updatedAt = new Date().toISOString();
+  diskSnap.canRetryLive = false;
   await persistSwarmSnapshot(getSwarmFilePath(safeId, env), diskSnap);
   updateRecentTerminalSnapshotIfCached(dataDir, diskSnap);
   return diskSnap;

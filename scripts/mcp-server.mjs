@@ -965,6 +965,11 @@ const TOOL_DEFINITIONS = [
           items: { type: "string" },
           description: "Optional list of failed worker names to retry for action='retry' (defaults to all failed workers)."
         },
+        cleanupWorktrees: {
+          type: "boolean",
+          description:
+            "Whether to delete temporary isolated git worktrees for action='stop' (defaults to true when omitted; pass false to preserve unmerged worktrees)."
+        },
         sinceSeq: { type: "integer", description: "Return board messages with seq > sinceSeq for action='board'." }
       },
       required: ["action"]
@@ -1186,6 +1191,27 @@ const TOOL_DEFINITIONS = [
         cleanupWorktrees: {
           type: "boolean",
           description: "Whether to delete temporary isolated git worktrees when stopping (defaults to true when omitted; pass false to preserve unmerged worktrees)."
+        }
+      },
+      required: ["swarmId"]
+    }
+  },
+  {
+    name: "magpie_ui_retry_swarm",
+    description: "App-only: retry failed workers in a live failed Magpie swarm from the Swarm UI.",
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarmId: { type: "string" },
+        workers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of failed worker names to retry (defaults to all failed workers)."
+        },
+        text: {
+          type: "string",
+          description: "Optional board note to attach when retrying failed workers."
         }
       },
       required: ["swarmId"]
@@ -1606,7 +1632,8 @@ class MagpieMcpServer {
                 swarmId: liveMeta.swarmId,
                 revision: liveMeta.revision,
                 updatedAt: liveMeta.updatedAt,
-                status: liveMeta.status
+                status: liveMeta.status,
+                canRetryLive: Boolean(liveMeta.canRetryLive)
               }
             };
           }
@@ -1648,7 +1675,8 @@ class MagpieMcpServer {
                 swarmId: diskSnap.swarmId,
                 revision: diskSnap.revision,
                 updatedAt: diskSnap.updatedAt,
-                status: diskSnap.status
+                status: diskSnap.status,
+                canRetryLive: Boolean(diskSnap.canRetryLive)
               }
             };
           }
@@ -1685,6 +1713,12 @@ class MagpieMcpServer {
       const isFailedAllBroadcast =
         swarm.status === "failed" &&
         to.some((recipient) => recipient.toLowerCase() === "@all");
+      const deliveryWarning = isFailedAllBroadcast || swarm.status !== "running";
+      const deliveryWarningMessage = isFailedAllBroadcast
+        ? "Broadcast @all does not wake workers on a failed swarm; use Retry to recover failed workers (or mention @workerName explicitly)."
+        : swarm.status !== "running"
+          ? `Swarm is ${swarm.status} and no live worker is running to process this message.`
+          : null;
       const replyText = isFailedAllBroadcast
         ? `Posted ${kind} to ${to.join(", ")} in ${swarmId}. Broadcast @all does not wake completed workers on a failed swarm; use action="retry" to recover failed workers.`
         : swarm.status !== "running"
@@ -1692,7 +1726,34 @@ class MagpieMcpServer {
           : `Posted ${kind} to ${to.join(", ")} in ${swarmId}.`;
       return {
         text: replyText,
-        structuredContent: { swarm: trimSnapshotForPayload(swarm) }
+        structuredContent: {
+          swarm: trimSnapshotForPayload(swarm),
+          deliveryWarning,
+          ...(deliveryWarningMessage ? { deliveryWarningMessage } : {})
+        }
+      };
+    }
+
+    if (name === "magpie_ui_retry_swarm") {
+      const swarmId = String(args.swarmId || "").trim();
+      if (!swarmId) throw new Error("'swarmId' is required.");
+      const workers =
+        args.workers !== undefined && args.workers !== null
+          ? normalizeStringArrayArg(args.workers)
+          : undefined;
+      const text = typeof args.text === "string" && args.text.trim() ? args.text.trim() : undefined;
+      const snapshot = await retryFailedWorkers(
+        swarmId,
+        { workers, text },
+        process.env
+      );
+      const replyText =
+        workers && workers.length > 0
+          ? `Retried failed worker(s) in ${snapshot.swarmId}: ${workers.map((w) => `@${w.replace(/^@/, "")}`).join(", ")}.`
+          : `Retried failed worker(s) in ${snapshot.swarmId}.`;
+      return {
+        text: replyText,
+        structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
       };
     }
 

@@ -15,6 +15,7 @@ import {
 } from "./swarm-engine.mjs";
 import { createWorkerWorktree } from "./worktree-manager.mjs";
 import { MagpieMcpServer } from "./mcp-server.mjs";
+import { runCli } from "./cli.mjs";
 
 const TEST_MODEL_ID = "openai/mock-retry-model";
 
@@ -795,3 +796,190 @@ test("stopMagpieSwarm right as a retried worker creates its worktree drains and 
     await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("canRetryLive reflects live recoverable vs disk-only failed swarms, and magpie_ui_retry_swarm recovers live failed swarms", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-ui-retry-"));
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = tmpDir;
+
+  let releaseRetryTurn = null;
+  const gateway = await createMockSwarmGateway(async ({ workerName, callNumber }) => {
+    if (workerName === "api" && callNumber === 1) {
+      return { statusCode: 500, errorMessage: "TypeScript compile failed in src/routes.ts" };
+    }
+    if (workerName === "api" && callNumber === 2) {
+      await new Promise((resolve) => {
+        releaseRetryTurn = resolve;
+      });
+    }
+    return `Done ${workerName} #${callNumber}`;
+  });
+
+  try {
+    const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
+      {
+        title: "UI Retry Tool Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: tmpDir,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "schema", role: "author", task: "Write schema." },
+          { name: "api", role: "author", dependsOn: ["schema"], task: "Build API." },
+          { name: "tests", role: "verifier", dependsOn: ["api"], task: "Verify API." }
+        ]
+      },
+      process.env
+    );
+
+    assert.equal(failedSnap.status, "failed");
+    assert.equal(failedSnap.canRetryLive, true, "Live failed swarm snapshot must report canRetryLive=true");
+
+    // getMagpieSwarmSnapshot for recently settled recoverable failed swarm must still report canRetryLive=true
+    const fetchedLive = await getMagpieSwarmSnapshot(swarmId, process.env);
+    assert.equal(fetchedLive.canRetryLive, true);
+
+    const mcp = new MagpieMcpServer();
+
+    // Posting @all to a failed swarm via magpie_ui_post_message must return deliveryWarning=true
+    const warnRes = await mcp.handleToolCall("magpie_ui_post_message", {
+      swarmId,
+      to: ["@all"],
+      kind: "message",
+      text: "Please check status"
+    });
+    assert.equal(warnRes.structuredContent.deliveryWarning, true);
+    assert.ok(
+      typeof warnRes.structuredContent.deliveryWarningMessage === "string" &&
+        warnRes.structuredContent.deliveryWarningMessage.includes("@all"),
+      "Expected structured deliveryWarningMessage explaining @all non-delivery"
+    );
+    assert.equal(warnRes.structuredContent.swarm.canRetryLive, true);
+
+    // Retry via app-only magpie_ui_retry_swarm tool
+    const retryRes = await mcp.handleToolCall("magpie_ui_retry_swarm", {
+      swarmId,
+      workers: ["api"],
+      text: "Retrying @api from Swarm Board"
+    });
+    assert.equal(retryRes.structuredContent.swarm.status, "running");
+    assert.equal(retryRes.structuredContent.swarm.canRetryLive, false);
+    assert.equal(retryRes.structuredContent.swarm.workers.find((w) => w.name === "schema").status, "done");
+    assert.equal(retryRes.structuredContent.swarm.workers.find((w) => w.name === "tests").status, "pending");
+
+    releaseRetryTurn?.();
+    const doneSnap = await waitForSwarmStatus(swarmId, process.env, ["completed", "failed"]);
+    assert.equal(doneSnap.status, "completed");
+    assert.equal(doneSnap.canRetryLive, false);
+    assert.equal(gateway.getCalls("schema"), 1, "Completed worker @schema must not re-run");
+    assert.equal(gateway.getCalls("api"), 2, "Failed worker @api must re-run once");
+    assert.equal(gateway.getCalls("tests"), 1, "Cascade-failed downstream @tests must run once @api succeeds");
+
+    // Disk-only failed swarm must report canRetryLive=false even if disk JSON had stale canRetryLive=true
+    const diskOnlyId = "disk-only-failed-swarm";
+    const swarmsDir = path.join(tmpDir, "swarms");
+    await fsp.mkdir(swarmsDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(swarmsDir, `${diskOnlyId}.json`),
+      JSON.stringify({
+        swarmId: diskOnlyId,
+        title: "Disk Only Failed Swarm",
+        status: "failed",
+        canRetryLive: true,
+        revision: 3,
+        workspaceRoot: tmpDir,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        wallTimeMs: 1200,
+        board: [],
+        workers: [{ name: "api", role: "author", status: "failed", dependsOn: [], error: "boom" }]
+      }),
+      "utf8"
+    );
+    const diskOnlySnap = await getMagpieSwarmSnapshot(diskOnlyId, process.env);
+    assert.equal(diskOnlySnap.status, "failed");
+    assert.equal(diskOnlySnap.canRetryLive, false, "Disk-only failed swarm must report canRetryLive=false");
+  } finally {
+    releaseRetryTurn?.();
+    if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPluginData;
+    await gateway.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("CLI dispatches swarm-retry and swarm-stop --keep-worktrees to magpie_swarm_control", async () => {
+  const calls = [];
+  const mockServer = {
+    async handleToolCall(toolName, toolArgs) {
+      calls.push({ toolName, toolArgs });
+      return { text: "ok", structuredContent: { ok: true } };
+    }
+  };
+  const makeBufferStream = () => {
+    let buf = "";
+    return {
+      write(chunk) {
+        buf += String(chunk);
+      },
+      get text() {
+        return buf;
+      }
+    };
+  };
+
+  const out1 = makeBufferStream();
+  const err1 = makeBufferStream();
+  const code1 = await runCli(
+    ["swarm-retry", "--id", "sw-123", "--workers", "api,tests", "--workers", "@worker3", "--text", "Retry note"],
+    { server: mockServer, extractToolText: (r) => r.text, stdout: out1, stderr: err1 }
+  );
+  assert.equal(code1, 0, err1.text);
+  assert.deepEqual(calls[0], {
+    toolName: "magpie_swarm_control",
+    toolArgs: {
+      action: "retry",
+      swarmId: "sw-123",
+      workers: ["api", "tests", "@worker3"],
+      text: "Retry note"
+    }
+  });
+
+  const out2 = makeBufferStream();
+  const err2 = makeBufferStream();
+  const code2 = await runCli(["swarm-stop", "sw-456", "--keep-worktrees"], {
+    server: mockServer,
+    extractToolText: (r) => r.text,
+    stdout: out2,
+    stderr: err2
+  });
+  assert.equal(code2, 0, err2.text);
+  assert.deepEqual(calls[1], {
+    toolName: "magpie_swarm_control",
+    toolArgs: {
+      action: "stop",
+      swarmId: "sw-456",
+      cleanupWorktrees: false
+    }
+  });
+
+  const out3 = makeBufferStream();
+  const err3 = makeBufferStream();
+  const code3 = await runCli(["swarm-stop", "--id", "sw-789"], {
+    server: mockServer,
+    extractToolText: (r) => r.text,
+    stdout: out3,
+    stderr: err3
+  });
+  assert.equal(code3, 0, err3.text);
+  assert.deepEqual(calls[2], {
+    toolName: "magpie_swarm_control",
+    toolArgs: {
+      action: "stop",
+      swarmId: "sw-789"
+    }
+  });
+});
+

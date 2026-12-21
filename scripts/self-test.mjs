@@ -10,12 +10,14 @@ import zlib from "node:zlib";
 import { compactMessagesIfNeeded } from "./agent-loop.mjs";
 import { runPostEditSyntaxCheck, searchWorkspaceText } from "./code-intel.mjs";
 import { MagpieMcpServer, MAX_STRUCTURED_SNAPSHOT_BYTES } from "./mcp-server.mjs";
+import * as swarmEngine from "./swarm-engine.mjs";
 import {
   getMagpieSwarmLiveMeta,
   postToMagpieSwarm,
   startMagpieSwarm,
   stopMagpieSwarm
 } from "./swarm-engine.mjs";
+import * as swarmRunner from "./swarm-runner.mjs";
 import { compileGlobMatcher, loadWorkspaceRules } from "./workspace-rules.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -479,6 +481,65 @@ async function main() {
     assert.ok(/<html[^>]+lang=["']zh-CN["']/i.test(html), "Swarm UI HTML missing lang='zh-CN'");
     assert.ok(html.includes("<title>Magpie 蜂群看板</title>"), "Swarm UI HTML missing Chinese title");
     assert.ok(!/<script[^>]+src=["']https?:/i.test(html), "Swarm UI HTML must not load external scripts");
+
+    // Verify deprecated swarm-runner.mjs compatibility exports and legacy return structure
+    for (const exportName of [
+      "getMagpieSwarmSnapshot",
+      "listMagpieSwarms",
+      "mergeMagpieSwarmWorktrees",
+      "postToMagpieSwarm",
+      "startMagpieSwarm",
+      "stopMagpieSwarm"
+    ]) {
+      assert.strictEqual(
+        swarmRunner[exportName],
+        swarmEngine[exportName],
+        `swarm-runner.mjs must re-export ${exportName} from swarm-engine.mjs`
+      );
+    }
+    const compatResult = await swarmRunner.runMagpieSwarm(
+      { background: true, workers: [{ name: "w1", task: "noop" }] },
+      process.env,
+      {
+        startSwarm: async (p) => {
+          assert.equal(p.background, false, "runMagpieSwarm must force background: false");
+          return {
+            swarmId: "swarm_selftest_compat",
+            timedOutWaiting: false,
+            snapshot: {
+              swarmId: "swarm_selftest_compat",
+              wallTimeMs: 42,
+              overlappingFiles: [],
+              workers: [
+                {
+                  name: "w1",
+                  role: "author",
+                  phase: 0,
+                  dependsOn: [],
+                  status: "done",
+                  model: "openai/gpt-5",
+                  stepsExecuted: 1,
+                  wakeups: 1,
+                  filesRead: [],
+                  filesModified: [],
+                  verifyResult: null,
+                  tokens: { prompt: 10, completion: 5 },
+                  lastSummary: "ok"
+                }
+              ]
+            }
+          };
+        }
+      }
+    );
+    assert.equal(compatResult.swarmId, "swarm_selftest_compat");
+    assert.equal(compatResult.totalWorkers, 1);
+    assert.equal(compatResult.succeeded, 1);
+    assert.equal(compatResult.results[0].ok, true);
+    assert.equal(compatResult.results[0].provider, "openai");
+    assert.equal(compatResult.results[0].totalPromptTokens, 10);
+    assert.equal(compatResult.results[0].totalCompletionTokens, 5);
+
     console.log(
       `   OK -> ${toolsRes.tools.length} tools verified (v${EXPECTED_VERSION}), ui://magpie/swarm.html ready (${(htmlBytes / 1024).toFixed(1)} KiB)`
     );

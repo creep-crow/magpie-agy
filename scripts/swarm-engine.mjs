@@ -9,6 +9,7 @@ import {
   createMagpieAgentActor,
   walkWorkspaceFiles
 } from "./agent-loop.mjs";
+import { loadWorkspaceRules } from "./workspace-rules.mjs";
 import {
   cleanupSwarmWorktrees,
   createWorkerWorktree,
@@ -810,6 +811,8 @@ async function executeWorkerJob(runtime, worker, reason) {
 
       const peerNames = runtime.workers.filter((w) => w.name !== worker.name).map((w) => w.name);
       const boardTools = buildSwarmBoardToolSpecs(peerNames);
+      const usesSwarmRoot =
+        !worker.isolatedWorktree && effectiveWorkspace === runtime.workspaceRoot;
 
       worker.actor = await createMagpieAgentActor(
         {
@@ -827,6 +830,7 @@ async function executeWorkerJob(runtime, worker, reason) {
           system: buildWorkerSystemPrompt(runtime, worker),
           prelistedFiles: runtime.sharedFileMap,
           preloadedModels: runtime.allowedModels,
+          preloadedRules: usesSwarmRoot ? runtime.preloadedRules : undefined,
           extraTools: boardTools,
           configOverrides: runtime.configOverrides
         },
@@ -1305,11 +1309,18 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     }
   }
 
-  // Pre-fetch allowed models and workspace file map ONCE across all workers
+  // Pre-fetch allowed models, workspace file map, and workspace rules ONCE across all workers
   const sharedFileMap = [];
-  const [{ allowedModels }] = await Promise.all([
+  const shouldPreloadRules = workerStates.some(
+    (w) =>
+      w.inheritWorkspaceRules !== false &&
+      !w.isolatedWorktree &&
+      (!w.customWorkspaceRoot || w.customWorkspaceRoot === workspaceRoot)
+  );
+  const [{ allowedModels }, , preloadedRules] = await Promise.all([
     fetchMagpieModels({ config: cfg }),
-    walkWorkspaceFiles(workspaceRoot, workspaceRoot, sharedFileMap, 100)
+    walkWorkspaceFiles(workspaceRoot, workspaceRoot, sharedFileMap, 100),
+    shouldPreloadRules ? loadWorkspaceRules(workspaceRoot) : Promise.resolve(null)
   ]);
 
   // Upfront model & ToS validation for every worker (blocks agy/* immediately before starting!)
@@ -1347,6 +1358,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     sharedSystem: typeof params.system === "string" ? params.system.trim() : "",
     allowedModels,
     sharedFileMap,
+    preloadedRules,
     concurrency,
     maxBoardMessages,
     autoMergeWorktrees,

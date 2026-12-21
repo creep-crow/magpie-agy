@@ -377,7 +377,8 @@ node ./scripts/build-ui.mjs --clean
     ├── mcp-server.mjs         # Dual-mode stdio MCP server, MCP App resources & --cli
     ├── swarm-engine.mjs       # Persistent DAG scheduler & @mention message board engine
     ├── worktree-manager.mjs   # Isolated Git worktree creation, conflict detection & merge
-    ├── swarm-runner.mjs       # Compatibility wrapper backed by swarm-engine.mjs
+    ├── swarm-runner.mjs       # [Deprecated] Compatibility wrapper over swarm-engine.mjs
+    ├── swarm-runner.test.mjs  # Offline compatibility tests for swarm-runner.mjs exports & result shape
     ├── agent-loop.mjs         # Resumable autonomous coding actor loop, vision & compaction
     ├── workspace-rules.mjs    # Project AGENTS.md / GEMINI.md & glob-scoped rules loader
     ├── code-intel.mjs         # Ripgrep search, symbol outliner, git_diff & syntax diagnostics
@@ -390,6 +391,22 @@ node ./scripts/build-ui.mjs --clean
     └── self-test.mjs          # End-to-end verification suite
 ```
 
+> **Deprecation notice (`scripts/swarm-runner.mjs`)**: `scripts/swarm-runner.mjs` is retained as a thin backward-compatibility wrapper and is **deprecated** (scheduled for removal in a future breaking release). Internal callers already import `scripts/swarm-engine.mjs` directly. External callers should migrate from `runMagpieSwarm` to `startMagpieSwarm`:
+>
+> ```js
+> // Before (deprecated)
+> import { runMagpieSwarm } from "./scripts/swarm-runner.mjs";
+> const { swarmId, results, succeeded, totalWorkers } = await runMagpieSwarm(params);
+>
+> // After (recommended)
+> import { startMagpieSwarm } from "./scripts/swarm-engine.mjs";
+> const { swarmId, snapshot, timedOutWaiting } = await startMagpieSwarm({
+>   ...params,
+>   background: false
+> });
+> const succeeded = (snapshot.workers || []).filter((w) => w.status === "done").length;
+> ```
+
 ---
 
 ## Verification
@@ -400,6 +417,9 @@ agy plugin validate --strict .
 
 # Rebuild and verify the single-file MCP App UI bundle
 node ./scripts/build-ui.mjs
+
+# Run offline compatibility tests for the deprecated swarm-runner.mjs entrypoint
+node --test ./scripts/swarm-runner.test.mjs
 
 # Run end-to-end verification suite (native protocols, rules, code-intel, vision, resume, DAG & worktrees)
 node ./scripts/self-test.mjs

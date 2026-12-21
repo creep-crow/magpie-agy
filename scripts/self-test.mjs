@@ -162,6 +162,7 @@ function generateSolidRgbPng(width, height, r, g, b) {
 }
 
 async function main() {
+  const offline = process.argv.includes("--offline");
   const tmpDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-bridge-test-"));
   const tmpParityDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-parity-test-"));
   const tmpVisionDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-vision-test-"));
@@ -276,18 +277,30 @@ async function main() {
     assert.ok(!openEmptyRes.isError, openEmptyRes.content?.[0]?.text);
     assert.ok(openEmptyRes.structuredContent?.gateway, "open_magpie_swarm missing structuredContent.gateway");
     assert.ok(Array.isArray(openEmptyRes.structuredContent?.swarms), "open_magpie_swarm missing structuredContent.swarms");
-    assert.equal(openEmptyRes.structuredContent.gateway.online, true, "Expected local Magpie gateway to be online");
+    if (!offline) {
+      assert.equal(openEmptyRes.structuredContent.gateway.online, true, "Expected local Magpie gateway to be online");
+    }
     const uiListRes = await client.request("tools/call", {
       name: "magpie_ui_list_swarms",
       arguments: {}
     });
     assert.ok(!uiListRes.isError, uiListRes.content?.[0]?.text);
     assert.ok(Array.isArray(uiListRes.structuredContent?.swarms));
-    console.log(
-      `   OK -> open_magpie_swarm({}) returned gateway online (${openEmptyRes.structuredContent.gateway.modelCount} external models)`
-    );
+    if (offline) {
+      console.log(
+        `   OK -> open_magpie_swarm({}) & magpie_ui_list_swarms structural checks passed (offline; gateway.online=${openEmptyRes.structuredContent.gateway.online})`
+      );
+    } else {
+      console.log(
+        `   OK -> open_magpie_swarm({}) returned gateway online (${openEmptyRes.structuredContent.gateway.modelCount} external models)`
+      );
+    }
 
-    console.log("3. Testing ToS guardrail (agy/* blocked) & native default effort / 1x tier...");
+    console.log(
+      offline
+        ? "3a. Testing offline ToS guardrail (agy/* blocked across ask & agent)..."
+        : "3. Testing ToS guardrail (agy/* blocked) & native default effort / 1x tier..."
+    );
     const blockedAsk = await client.request("tools/call", {
       name: "magpie_ask",
       arguments: { model: "agy/gemini-4-neon", prompt: "Hello" }
@@ -302,20 +315,24 @@ async function main() {
     assert.equal(blockedAgent.isError, true);
     assert.ok(blockedAgent.content[0].text.includes("ToS"));
 
-    const askDefault = await client.request("tools/call", {
-      name: "magpie_ask",
-      arguments: {
-        model: "terra",
-        files: ["plugin.json:1-8"],
-        prompt: "What is the exact 'version' value in plugin.json? Reply with ONLY that version string."
-      }
-    });
-    const askText = askDefault.content[0].text;
-    assert.ok(!askDefault.isError, askText);
-    assert.ok(askText.includes(EXPECTED_VERSION), askText);
-    assert.ok(askText.includes("effort=`default`"), askText);
-    assert.ok(!askText.includes("tier="), askText);
-    console.log("   OK -> agy/* blocked across ask & agent; native default effort & 1x standard tier preserved");
+    if (offline) {
+      console.log("   OK -> agy/* blocked across ask & agent (live gateway ask skipped in --offline mode)");
+    } else {
+      const askDefault = await client.request("tools/call", {
+        name: "magpie_ask",
+        arguments: {
+          model: "terra",
+          files: ["plugin.json:1-8"],
+          prompt: "What is the exact 'version' value in plugin.json? Reply with ONLY that version string."
+        }
+      });
+      const askText = askDefault.content[0].text;
+      assert.ok(!askDefault.isError, askText);
+      assert.ok(askText.includes(EXPECTED_VERSION), askText);
+      assert.ok(askText.includes("effort=`default`"), askText);
+      assert.ok(!askText.includes("tier="), askText);
+      console.log("   OK -> agy/* blocked across ask & agent; native default effort & 1x standard tier preserved");
+    }
 
     console.log("4. Testing Smart Sliding Context Compaction & local workspace rules / post-edit syntax primitives...");
     // 4a. Below 180K threshold: zero mutation (100% prompt-cache prefix stability)
@@ -352,7 +369,9 @@ async function main() {
     console.log("   OK -> Smart 180K sliding compaction & runPostEditSyntaxCheck verified");
 
     console.log(
-      "5. Testing live Subagent Parity on codex/gpt-6.1-terra: native /v1/responses loop, AGENTS.md + glob rule activation, outline_files, git_diff, instant post-edit syntax catch, and resumeAgentId..."
+      offline
+        ? "5a. Testing offline workspace rules loader (AGENTS.md + glob rules in a temp git repo)..."
+        : "5. Testing live Subagent Parity on codex/gpt-6.1-terra: native /v1/responses loop, AGENTS.md + glob rule activation, outline_files, git_diff, instant post-edit syntax catch, and resumeAgentId..."
     );
     runGit(["init"], tmpParityDir);
     runGit(["config", "user.email", "selftest@magpie.local"], tmpParityDir);
@@ -414,6 +433,12 @@ async function main() {
     const rulesCheck = await loadWorkspaceRules(tmpParityDir);
     assert.ok(rulesCheck.staticRulesText.includes("STATIC_RULE_OMEGA"), "Static AGENTS.md rule did not load");
     assert.equal(rulesCheck.globRules.length, 1, "Expected 1 glob rule");
+
+    if (offline) {
+      console.log("   OK -> loadWorkspaceRules (AGENTS.md + glob rule) verified; skipping live gateway Steps 5b-8");
+      console.log(`\nALL OFFLINE v${EXPECTED_VERSION} SELF-TEST CHECKS PASSED!`);
+      return;
+    }
 
     const tParity = performance.now();
     const turn1Res = await client.request("tools/call", {

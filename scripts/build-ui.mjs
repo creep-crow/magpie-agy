@@ -47,22 +47,23 @@ const APP_CSS = `
   --fb-bg-danger: #fef2f2;
   --fb-text-primary: #111827;
   --fb-text-secondary: #4b5563;
-  --fb-text-tertiary: #6b7280;
+  --fb-text-tertiary: #59636e;
   --fb-text-inverse: #f9fafb;
   --fb-text-info: #1d4ed8;
   --fb-text-success: #047857;
   --fb-text-warning: #b45309;
   --fb-text-danger: #b91c1c;
-  --fb-border-primary: #d8dee4;
+  --fb-border-primary: #78828f;
   --fb-border-secondary: #e5e7eb;
   --fb-border-info: #bfdbfe;
   --fb-border-success: #a7f3d0;
   --fb-border-warning: #fde68a;
   --fb-border-danger: #fecaca;
-  --fb-ring-primary: rgba(29, 78, 216, 0.25);
-  --fb-accent: #0284c7;
-  --fb-accent-hover: #0369a1;
-  --fb-accent-soft: rgba(2, 132, 199, 0.1);
+  --fb-ring-primary: #1d4ed8;
+  --fb-accent: #0369a1;
+  --fb-accent-hover: #075985;
+  --fb-accent-text: #ffffff;
+  --fb-accent-soft: rgba(3, 105, 161, 0.1);
   --fb-purple-text: #6d28d9;
   --fb-purple-bg: rgba(109, 40, 217, 0.08);
   --fb-purple-border: rgba(109, 40, 217, 0.22);
@@ -80,21 +81,22 @@ const APP_CSS = `
   --fb-bg-danger: rgba(239, 68, 68, 0.14);
   --fb-text-primary: #eceff4;
   --fb-text-secondary: #a7b0be;
-  --fb-text-tertiary: #7c8594;
+  --fb-text-tertiary: #8f99a8;
   --fb-text-inverse: #111827;
   --fb-text-info: #60a5fa;
   --fb-text-success: #34d399;
   --fb-text-warning: #fbbf24;
   --fb-text-danger: #f87171;
-  --fb-border-primary: #2e3440;
+  --fb-border-primary: #6c7687;
   --fb-border-secondary: #252a34;
   --fb-border-info: rgba(96, 165, 250, 0.3);
   --fb-border-success: rgba(52, 211, 153, 0.3);
   --fb-border-warning: rgba(251, 191, 36, 0.3);
   --fb-border-danger: rgba(248, 113, 113, 0.32);
-  --fb-ring-primary: rgba(56, 189, 248, 0.3);
+  --fb-ring-primary: #38bdf8;
   --fb-accent: #38bdf8;
-  --fb-accent-hover: #0ea5e9;
+  --fb-accent-hover: #7dd3fc;
+  --fb-accent-text: #0f172a;
   --fb-accent-soft: rgba(56, 189, 248, 0.13);
   --fb-purple-text: #c4b5fd;
   --fb-purple-bg: rgba(167, 139, 250, 0.12);
@@ -114,21 +116,22 @@ const APP_CSS = `
     --fb-bg-danger: rgba(239, 68, 68, 0.14);
     --fb-text-primary: #eceff4;
     --fb-text-secondary: #a7b0be;
-    --fb-text-tertiary: #7c8594;
+    --fb-text-tertiary: #8f99a8;
     --fb-text-inverse: #111827;
     --fb-text-info: #60a5fa;
     --fb-text-success: #34d399;
     --fb-text-warning: #fbbf24;
     --fb-text-danger: #f87171;
-    --fb-border-primary: #2e3440;
+    --fb-border-primary: #6c7687;
     --fb-border-secondary: #252a34;
     --fb-border-info: rgba(96, 165, 250, 0.3);
     --fb-border-success: rgba(52, 211, 153, 0.3);
     --fb-border-warning: rgba(251, 191, 36, 0.3);
     --fb-border-danger: rgba(248, 113, 113, 0.32);
-    --fb-ring-primary: rgba(56, 189, 248, 0.3);
+    --fb-ring-primary: #38bdf8;
     --fb-accent: #38bdf8;
-    --fb-accent-hover: #0ea5e9;
+    --fb-accent-hover: #7dd3fc;
+    --fb-accent-text: #0f172a;
     --fb-accent-soft: rgba(56, 189, 248, 0.13);
     --fb-purple-text: #c4b5fd;
     --fb-purple-bg: rgba(167, 139, 250, 0.12);
@@ -253,13 +256,50 @@ html[data-surface="full"] .app-shell {
   font-family: var(--sans);
   font-size: 12px;
   font-weight: 500;
-  outline: none;
   cursor: pointer;
 }
 
 .swarm-select:focus {
   border-color: var(--fb-accent);
-  box-shadow: 0 0 0 2px var(--ring);
+}
+
+/* Shared Forced-Colors-Safe Keyboard Focus Indicator */
+.btn:focus-visible,
+.swarm-select:focus-visible,
+.composer-input:focus-visible,
+.composer-select:focus-visible,
+.filter-select:focus-visible,
+.input:focus-visible,
+.textarea:focus-visible,
+.select:focus-visible,
+.file-chip:focus-visible,
+.chip-toggle:focus-visible,
+.recent-item:focus-visible,
+.worker-name-btn:focus-visible,
+input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--bg-1);
+}
+
+@media (forced-colors: active) {
+  .btn:focus-visible,
+  .swarm-select:focus-visible,
+  .composer-input:focus-visible,
+  .composer-select:focus-visible,
+  .filter-select:focus-visible,
+  .input:focus-visible,
+  .textarea:focus-visible,
+  .select:focus-visible,
+  .file-chip:focus-visible,
+  .chip-toggle:focus-visible,
+  .recent-item:focus-visible,
+  .worker-name-btn:focus-visible,
+  input[type="checkbox"]:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
 }
 
 /* Buttons */
@@ -286,11 +326,6 @@ html[data-surface="full"] .app-shell {
   background: var(--bg-3);
 }
 
-.btn:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--ring);
-}
-
 .btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
@@ -299,7 +334,7 @@ html[data-surface="full"] .app-shell {
 .btn-primary {
   background: var(--fb-accent);
   border-color: var(--fb-accent);
-  color: #ffffff;
+  color: var(--fb-accent-text);
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -1092,12 +1127,10 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   color: var(--tx-1);
   font-family: var(--sans);
   font-size: 12px;
-  outline: none;
 }
 
 .composer-input:focus {
   border-color: var(--fb-accent);
-  box-shadow: 0 0 0 2px var(--ring);
 }
 
 /* Idle / Empty View & Quick Launch Form */
@@ -1182,7 +1215,7 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   text-align: left;
   padding: 8px 10px;
   border-radius: var(--r-md);
-  border: 1px solid var(--bd-2);
+  border: 1px solid var(--bd-1);
   background: var(--bg-1);
   color: var(--tx-1);
   cursor: pointer;
@@ -1246,7 +1279,6 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   color: var(--tx-1);
   font-family: var(--sans);
   font-size: 12px;
-  outline: none;
 }
 
 .input.mono,
@@ -1258,7 +1290,6 @@ html[data-surface="inline"] .pane-board .pane-scroll {
 .textarea:focus,
 .select:focus {
   border-color: var(--fb-accent);
-  box-shadow: 0 0 0 2px var(--ring);
 }
 
 .textarea {

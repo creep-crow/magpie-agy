@@ -349,6 +349,11 @@ function buildUnrecoverableError(filePath, quarantinePath, backupPath, primaryEr
  * Atomically writes JSON to `filePath` via a flushed sibling `.tmp` file and rename,
  * preserving the previous valid file in `${filePath}.bak` before replacement and
  * refreshing `${filePath}.bak` with the newly committed snapshot afterward.
+ *
+ * Pre-commit failures (Phase 1 backup rotation or Phase 2 primary commit) reject so
+ * callers know the primary file was not updated and can safely retry. Post-commit
+ * backup refresh failures (Phase 3) resolve with `{ committed: true, backupRefreshed: false,
+ * backupError }` so already-committed mutations are not reported as normal failures.
  */
 export async function writeJsonAtomicWithBackup(
   filePath,
@@ -368,8 +373,27 @@ export async function writeJsonAtomicWithBackup(
   // Phase 2: Write to sibling .tmp, flush to disk, and atomically rename into place.
   await writeRawAtomic(resolvedPath, json);
 
-  // Phase 3: Refresh .bak with the newly committed valid payload so recovery is available even after the first write.
-  await writeRawAtomic(backupPath, json);
+  // Phase 3: Refresh .bak with the newly committed valid payload so recovery is available
+  // even after the first write. Because Phase 2 has already committed the primary file,
+  // a failure here must not be thrown as a primary commit failure.
+  try {
+    await writeRawAtomic(backupPath, json);
+    return {
+      committed: true,
+      backupRefreshed: true,
+      filePath: resolvedPath,
+      backupPath,
+      backupError: null
+    };
+  } catch (backupError) {
+    return {
+      committed: true,
+      backupRefreshed: false,
+      filePath: resolvedPath,
+      backupPath,
+      backupError
+    };
+  }
 }
 
 async function recoverOrThrowInsideLock(resolvedPath, { validate, fallback, restorePrimary = true }) {
@@ -504,11 +528,14 @@ export async function updateJsonFileLocked(
         restorePrimary: false
       });
       const nextValue = await updater(loaded.data, loaded);
-      await writeJsonAtomicWithBackup(resolvedPath, nextValue, { compact, validate });
+      const writeResult = await writeJsonAtomicWithBackup(resolvedPath, nextValue, { compact, validate });
       return {
         data: nextValue,
         status: loaded.status,
-        quarantinePath: loaded.quarantinePath
+        quarantinePath: loaded.quarantinePath,
+        committed: writeResult.committed,
+        backupRefreshed: writeResult.backupRefreshed,
+        backupError: writeResult.backupError
       };
     },
     lockOptions

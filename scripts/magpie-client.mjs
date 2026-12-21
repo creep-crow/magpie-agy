@@ -524,6 +524,10 @@ export async function appendSessionTurn(sessionId, modelId, userContent, assista
     }
   );
   await sessionIndex.upsert(dir, fileName, extractSessionSummary(updated.data, fileName));
+  Object.defineProperties(updated.data, {
+    backupRefreshed: { value: updated.backupRefreshed, enumerable: false },
+    backupError: { value: updated.backupError, enumerable: false }
+  });
   return updated.data;
 }
 
@@ -841,9 +845,14 @@ export async function askMagpieModel(params = {}, env = process.env) {
   });
 
   const postWrites = [];
+  let sessionAppendResult = null;
   if (params.sessionId) {
     postWrites.push(
-      appendSessionTurn(params.sessionId, resolved.modelId, userContent, result.content, env)
+      appendSessionTurn(params.sessionId, resolved.modelId, userContent, result.content, env).then(
+        (saved) => {
+          sessionAppendResult = saved;
+        }
+      )
     );
   }
 
@@ -859,8 +868,20 @@ export async function askMagpieModel(params = {}, env = process.env) {
     await Promise.all(postWrites);
   }
 
+  const finalNotes = Array.isArray(result.notes) ? [...result.notes] : [];
+  if (sessionAppendResult?.backupRefreshed === false) {
+    const reason =
+      sessionAppendResult.backupError instanceof Error
+        ? sessionAppendResult.backupError.message
+        : String(sessionAppendResult.backupError || "unknown error");
+    finalNotes.push(
+      `Session "${params.sessionId}" saved, but backup refresh failed (${reason}).`
+    );
+  }
+
   return {
     ...result,
+    notes: finalNotes,
     requestedModel: params.model || cfg.defaultModel,
     resolvedModel: resolved.modelId,
     matchKind: resolved.matchKind,

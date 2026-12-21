@@ -18,7 +18,8 @@ import {
   getBackupPath,
   getLockPath,
   JsonStoreCorruptionError,
-  withJsonFileLock
+  withJsonFileLock,
+  writeJsonAtomicWithBackup
 } from "./json-store.mjs";
 import {
   appendSessionTurn,
@@ -456,6 +457,133 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
       await assert.rejects(() => fsp.access(sPath));
       await assert.rejects(() => fsp.access(bakPath));
       assert.deepEqual((await loadSessionHistory("ephemeral", env)).messages, []);
+    });
+  });
+
+  it("distinguishes post-commit .bak refresh EIO from primary commit failure so retry retains only one turn", async () => {
+    await withTempDataDir(async ({ tmpDir, env }) => {
+      const sessionsDir = getSessionsDir(env);
+      const origRename = fsp.rename;
+
+      // 1. Empty session: simulate ONLY the final .bak rename returning EIO (Phase 3 failure).
+      let bakRenameFailures = 0;
+      fsp.rename = async (src, dst) => {
+        if (String(dst).endsWith(".bak") && bakRenameFailures === 0) {
+          bakRenameFailures++;
+          throw Object.assign(new Error("simulated backup rename EIO"), { code: "EIO" });
+        }
+        return origRename(src, dst);
+      };
+
+      try {
+        let attempts = 0;
+        let saved = null;
+        while (attempts < 2) {
+          attempts++;
+          try {
+            saved = await appendSessionTurn(
+              "retry_bak_eio",
+              "codex/gpt-6.2-sol",
+              "single turn prompt",
+              "single turn reply",
+              env
+            );
+            break;
+          } catch {
+            // Standard retry-on-failure caller: should NOT trigger for post-commit .bak refresh failure.
+          }
+        }
+
+        assert.equal(bakRenameFailures, 1);
+        assert.equal(attempts, 1, "Post-commit .bak refresh failure must not be reported as a normal append failure");
+        assert.equal(saved.messages.length, 2);
+        assert.equal(saved.backupRefreshed, false);
+        assert.equal(saved.backupError?.code, "EIO");
+
+        // Primary file and metadata index must have exactly 1 turn (2 messages), no stray temp/lock files.
+        const history = await loadSessionHistory("retry_bak_eio", env);
+        assert.equal(history.messages.length, 2);
+        assert.deepEqual(
+          history.messages.map((m) => m.content),
+          ["single turn prompt", "single turn reply"]
+        );
+        const sessions = await listStoredSessions(env);
+        assert.equal(sessions.find((s) => s.sessionId === "retry_bak_eio")?.turns, 1);
+        await assertNoStrayTempOrLockFiles(sessionsDir);
+
+        // Verify direct writeJsonAtomicWithBackup return contract on Phase 3 EIO.
+        bakRenameFailures = 0;
+        const directPath = path.join(tmpDir, "direct.json");
+        const directRes = await writeJsonAtomicWithBackup(directPath, { ok: true });
+        assert.equal(directRes.committed, true);
+        assert.equal(directRes.backupRefreshed, false);
+        assert.equal(directRes.backupError?.code, "EIO");
+        assert.deepEqual(JSON.parse(await fsp.readFile(directPath, "utf8")), { ok: true });
+
+        // Verify updateStoredConfig still commits and invalidates cache when Phase 3 .bak rename fails.
+        bakRenameFailures = 0;
+        const updatedCfg = await updateStoredConfig({ timeoutMs: 88000 }, env);
+        assert.equal(updatedCfg.timeoutMs, 88000);
+        assert.equal(readStoredConfigSync(env).timeoutMs, 88000);
+        await assertNoStrayTempOrLockFiles(tmpDir);
+      } finally {
+        fsp.rename = origRename;
+      }
+
+      // 2. Empty session: simulate Phase 2 primary .json rename returning EIO once, then succeeding on retry.
+      let primaryRenameFailures = 0;
+      fsp.rename = async (src, dst) => {
+        if (String(dst).endsWith("retry_primary_eio.json") && primaryRenameFailures === 0) {
+          primaryRenameFailures++;
+          throw Object.assign(new Error("simulated primary rename EIO"), { code: "EIO" });
+        }
+        return origRename(src, dst);
+      };
+
+      try {
+        let attempts = 0;
+        let firstError = null;
+        let saved = null;
+        while (attempts < 2) {
+          attempts++;
+          try {
+            saved = await appendSessionTurn(
+              "retry_primary_eio",
+              "codex/gpt-6.2-sol",
+              "retry prompt",
+              "retry reply",
+              env
+            );
+            break;
+          } catch (err) {
+            firstError = err;
+            // On primary commit failure, primary file must still be empty before retry.
+            const mid = await loadSessionHistory("retry_primary_eio", env);
+            assert.equal(mid.messages.length, 0);
+          }
+        }
+
+        assert.equal(primaryRenameFailures, 1);
+        assert.equal(firstError?.code, "EIO");
+        assert.equal(attempts, 2, "Primary commit failure must throw so caller retries");
+        assert.equal(saved.messages.length, 2);
+        assert.equal(saved.backupRefreshed, true);
+        assert.equal(saved.backupError, null);
+
+        const history = await loadSessionHistory("retry_primary_eio", env);
+        assert.equal(history.messages.length, 2);
+        assert.deepEqual(
+          history.messages.map((m) => m.content),
+          ["retry prompt", "retry reply"]
+        );
+        const bakData = JSON.parse(
+          await fsp.readFile(getBackupPath(path.join(sessionsDir, "retry_primary_eio.json")), "utf8")
+        );
+        assert.equal(bakData.messages.length, 2);
+        await assertNoStrayTempOrLockFiles(sessionsDir);
+      } finally {
+        fsp.rename = origRename;
+      }
     });
   });
 });

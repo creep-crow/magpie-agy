@@ -2119,6 +2119,38 @@ function getVerifyBadgeInfo(verifyResult) {
   return null;
 }
 
+function isTerminalSwarmStatus(status) {
+  return status === "completed" || status === "stopped" || status === "failed";
+}
+
+function getSkippedMergeWorkers(mergeObj) {
+  if (!mergeObj || typeof mergeObj !== "object" || !Array.isArray(mergeObj.skippedWorkers)) {
+    return [];
+  }
+  return mergeObj.skippedWorkers.filter(Boolean);
+}
+
+function formatWorkerMention(name) {
+  const s = String(name || "").trim();
+  if (!s) return "";
+  return s.startsWith("@") ? s : "@" + s;
+}
+
+function formatSkippedWorkersList(skippedWorkers) {
+  return (Array.isArray(skippedWorkers) ? skippedWorkers : [])
+    .map((item) => {
+      if (typeof item === "string") return formatWorkerMention(item);
+      if (item && typeof item === "object") {
+        const mention = formatWorkerMention(item.name || item.worker || "");
+        const st = item.status ? "（状态：" + String(item.status) + "）" : "";
+        return mention ? mention + st : String(item.reason || "");
+      }
+      return "";
+    })
+    .filter(Boolean)
+    .join("、");
+}
+
 function hasIsolatedWorktrees(swarm) {
   if (!swarm || !Array.isArray(swarm.workers)) return false;
   return swarm.workers.some((w) => Boolean(w && (w.isolatedWorktree || w.worktreePath)));
@@ -2128,9 +2160,47 @@ function isWorktreeMergedCleanly(swarm) {
   if (!swarm || !swarm.worktreeMergeSummary) return false;
   const s = swarm.worktreeMergeSummary;
   if (typeof s === "object") {
-    return s.ok === true && (!Array.isArray(s.conflicts) || s.conflicts.length === 0);
+    return (
+      s.ok === true &&
+      (!Array.isArray(s.conflicts) || s.conflicts.length === 0) &&
+      getSkippedMergeWorkers(s).length === 0
+    );
   }
   return false;
+}
+
+function isWorktreePartiallyMerged(swarm) {
+  if (!swarm || !swarm.worktreeMergeSummary) return false;
+  const s = swarm.worktreeMergeSummary;
+  if (typeof s === "object") {
+    return (
+      s.ok === true &&
+      (!Array.isArray(s.conflicts) || s.conflicts.length === 0) &&
+      getSkippedMergeWorkers(s).length > 0
+    );
+  }
+  return false;
+}
+
+function hasEligibleUnmergedDoneWorkers(swarm) {
+  if (!swarm || !Array.isArray(swarm.workers)) return false;
+  if (swarm.worktreesCleanedUp === true || isWorktreeMergedCleanly(swarm)) return false;
+  const summary =
+    swarm.worktreeMergeSummary && typeof swarm.worktreeMergeSummary === "object"
+      ? swarm.worktreeMergeSummary
+      : null;
+  const mergedSet = new Set(
+    summary && summary.ok === true && Array.isArray(summary.mergedWorkers)
+      ? summary.mergedWorkers
+      : []
+  );
+  return swarm.workers.some((w) => {
+    if (!w || w.status !== "done") return false;
+    if (mergedSet.has(w.name)) return false;
+    if (typeof w.worktreePath === "string") return w.worktreePath.trim().length > 0;
+    if (w.worktreePath === null) return false;
+    return Boolean(w.isolatedWorktree);
+  });
 }
 
 function getRemainingWorktreeWorkers(swarm) {
@@ -2766,7 +2836,7 @@ async function handleStopSwarm(opts) {
   const requestEpoch = swarmEpoch;
   const targetSwarmId = state.activeSwarm.swarmId;
   const cleanupWorktrees = Boolean(opts && opts.cleanupWorktrees);
-  const wasStopped = state.activeSwarm.status === "stopped";
+  const wasTerminal = isTerminalSwarmStatus(state.activeSwarm.status);
   const hadWorktrees = hasPreservedWorktrees(state.activeSwarm);
   state.busyAction = "stop";
   renderHeader();
@@ -2802,7 +2872,7 @@ async function handleStopSwarm(opts) {
               " 个残留工作树路径，请检查目录是否被占用后重试。",
             "danger"
           );
-        } else if (wasStopped && cleanupWorktrees) {
+        } else if (wasTerminal && cleanupWorktrees) {
           showToast("已丢弃并清理临时隔离工作树。", "info");
         } else if (hadWorktrees && cleanupWorktrees) {
           showToast("已停止蜂群并删除临时工作树。", "info");
@@ -2825,6 +2895,7 @@ async function handleStopSwarm(opts) {
       state.busyAction = null;
       renderHeader();
       renderStopConfirmPanel();
+      renderAlertsAndTelemetry();
     }
   }
 }
@@ -2938,11 +3009,30 @@ async function handleMergeWorktrees() {
       if (requestEpoch === swarmEpoch) {
         applyStructuredData(res.structuredContent);
         const mr = res.structuredContent.mergeResult;
+        const skipped = getSkippedMergeWorkers(mr);
+        const conflicts = mr && Array.isArray(mr.conflicts) ? mr.conflicts : [];
         if (mr && mr.ok) {
           const count = Array.isArray(mr.filesApplied) ? mr.filesApplied.length : 0;
-          showToast("工作树合并成功（已应用 " + count + " 个文件）。", "success");
-        } else {
+          if (skipped.length > 0) {
+            showToast(
+              "工作树部分合并（已应用 " +
+                count +
+                " 个文件，跳过 " +
+                skipped.length +
+                " 个未完成 Worker）。",
+              "warning"
+            );
+          } else {
+            showToast("工作树合并成功（已应用 " + count + " 个文件）。", "success");
+          }
+        } else if (conflicts.length > 0) {
           showToast("合并存在冲突，请查看上方提示横幅。", "danger");
+        } else {
+          const reason =
+            mr && typeof mr.reason === "string" && mr.reason.trim()
+              ? mr.reason.trim()
+              : "没有可合并的已完成独立工作树。";
+          showToast("工作树合并已跳过：" + reason, "warning");
         }
       } else if (res.structuredContent.swarm) {
         upsertSwarmSummary(res.structuredContent.swarm);
@@ -2957,6 +3047,7 @@ async function handleMergeWorktrees() {
     if (requestEpoch === swarmEpoch && state.busyAction === "merge") {
       state.busyAction = null;
       renderHeader();
+      renderAlertsAndTelemetry();
     }
   }
 }
@@ -3651,12 +3742,11 @@ function renderHeader() {
   }
 
   const preservedWt = Boolean(sw && hasPreservedWorktrees(sw));
+  const terminalSwarm = Boolean(sw && isTerminalSwarmStatus(sw.status));
   const mergeBtn = document.getElementById("btn-merge");
   if (mergeBtn) {
     const showMerge = Boolean(
-      sw &&
-        (sw.status === "completed" || sw.status === "stopped") &&
-        preservedWt
+      terminalSwarm && preservedWt && hasEligibleUnmergedDoneWorkers(sw)
     );
     mergeBtn.classList.toggle("hidden", !showMerge);
     mergeBtn.disabled = state.busyAction === "merge";
@@ -3664,7 +3754,7 @@ function renderHeader() {
 
   const discardBtn = document.getElementById("btn-discard-worktrees");
   if (discardBtn) {
-    const showDiscard = Boolean(sw && sw.status === "stopped" && preservedWt);
+    const showDiscard = Boolean(terminalSwarm && preservedWt);
     discardBtn.classList.toggle("hidden", !showDiscard);
     discardBtn.disabled = state.busyAction === "stop" || state.busyAction === "merge";
     discardBtn.setAttribute("aria-expanded", state.discardConfirmOpen ? "true" : "false");
@@ -3728,7 +3818,7 @@ function renderStopConfirmPanel() {
 
   const showStopConfirm = Boolean(sw && sw.status === "running" && state.stopConfirmOpen);
   const showDiscardConfirm = Boolean(
-    sw && sw.status === "stopped" && hasPreservedWorktrees(sw) && state.discardConfirmOpen
+    sw && isTerminalSwarmStatus(sw.status) && hasPreservedWorktrees(sw) && state.discardConfirmOpen
   );
 
   if (!showStopConfirm && !showDiscardConfirm) {
@@ -4052,6 +4142,8 @@ function renderAlertsAndTelemetry() {
     boardLen,
     sw ? hasIsolatedWorktrees(sw) : false,
     sw ? isWorktreeMergedCleanly(sw) : false,
+    sw ? isWorktreePartiallyMerged(sw) : false,
+    sw ? hasPreservedWorktrees(sw) : false,
     sw ? Boolean(sw.worktreesCleanedUp) : false,
     cleanupErrorsKey,
     remainingWtKey,
@@ -4113,7 +4205,9 @@ function renderAlertsAndTelemetry() {
               ? "工作树已清理"
               : hasWorktreeCleanupErrors(sw)
               ? "工作树清理未完成"
-              : sw.status === "stopped"
+              : isWorktreePartiallyMerged(sw)
+              ? "工作树部分合并"
+              : sw.status === "stopped" || sw.status === "failed"
               ? "工作树已保留"
               : "独立工作树隔离") +
             "</span>"
@@ -4164,7 +4258,40 @@ function renderAlertsAndTelemetry() {
         const mergedWorkers = Array.isArray(mergeObj.mergedWorkers)
           ? mergeObj.mergedWorkers
           : [];
-        if (ok) {
+        const skippedWorkers = getSkippedMergeWorkers(mergeObj);
+        if (ok && skippedWorkers.length > 0) {
+          const mergedText = mergedWorkers.length
+            ? mergedWorkers.map(formatWorkerMention).join("、")
+            : "工作树";
+          const skippedText = formatSkippedWorkersList(skippedWorkers);
+          const preservedNote = hasPreservedWorktrees(sw)
+            ? "，独立工作树已保留在磁盘上。"
+            : "。";
+          const detail =
+            "已合并 " +
+            mergedText +
+            "（共应用 " +
+            applied.length +
+            " 个文件），已跳过 " +
+            skippedWorkers.length +
+            " 个未完成 Worker：" +
+            skippedText +
+            preservedNote;
+          const canDiscardRemaining =
+            isTerminalSwarmStatus(sw.status) && hasPreservedWorktrees(sw);
+          const discardActionHtml = canDiscardRemaining
+            ? '<button type="button" class="btn btn-sm btn-danger" data-action="open-discard-confirm"' +
+              (state.busyAction === "stop" || state.busyAction === "merge" ? " disabled" : "") +
+              ">丢弃剩余工作树</button>"
+            : "";
+          assertiveParts.push(
+            renderBannerHtml(
+              "warning",
+              "<strong>工作树部分合并：</strong>" + escapeHtml(detail),
+              discardActionHtml
+            )
+          );
+        } else if (ok) {
           const detail =
             "已合并 " +
             (mergedWorkers.length ? mergedWorkers.join("、") : "工作树") +
@@ -4178,14 +4305,15 @@ function renderAlertsAndTelemetry() {
         } else if (conflicts.length > 0) {
           assertiveParts.push(renderMergeConflictBannerHtml(sw, mergeObj));
         } else {
-          const detail = mergeObj.summary || mergeObj.message || "合并未完成，请重试。";
+          const detail =
+            (typeof mergeObj.reason === "string" && mergeObj.reason.trim()) ||
+            mergeObj.summary ||
+            mergeObj.message ||
+            "没有可合并的已完成独立工作树。";
           assertiveParts.push(
             renderBannerHtml(
-              "danger",
-              "<strong>工作树合并失败：</strong>" + escapeHtml(detail),
-              '<button type="button" class="btn btn-sm btn-primary" data-action="retry-merge"' +
-                (state.busyAction === "merge" ? " disabled" : "") +
-                ">重试合并</button>"
+              "warning",
+              "<strong>工作树合并已跳过：</strong>" + escapeHtml(detail)
             )
           );
         }
@@ -5893,7 +6021,13 @@ function wireEvents() {
   const discardBtn = document.getElementById("btn-discard-worktrees");
   if (discardBtn) {
     discardBtn.addEventListener("click", () => {
-      if (!state.activeSwarm || state.activeSwarm.status !== "stopped") return;
+      if (
+        !state.activeSwarm ||
+        !isTerminalSwarmStatus(state.activeSwarm.status) ||
+        !hasPreservedWorktrees(state.activeSwarm)
+      ) {
+        return;
+      }
       state.stopConfirmOpen = false;
       state.discardConfirmOpen = !state.discardConfirmOpen;
       renderHeader();
@@ -6019,6 +6153,25 @@ function wireEvents() {
       action === "retry-cleanup-worktrees"
     ) {
       handleStopSwarm({ cleanupWorktrees: true });
+      return;
+    }
+
+    if (action === "open-discard-confirm") {
+      if (
+        !state.activeSwarm ||
+        !isTerminalSwarmStatus(state.activeSwarm.status) ||
+        !hasPreservedWorktrees(state.activeSwarm)
+      ) {
+        return;
+      }
+      state.stopConfirmOpen = false;
+      state.discardConfirmOpen = true;
+      renderHeader();
+      renderStopConfirmPanel();
+      const confirmPanel = document.getElementById("stop-confirm-panel");
+      if (confirmPanel) {
+        focusFirstControl(confirmPanel);
+      }
       return;
     }
 

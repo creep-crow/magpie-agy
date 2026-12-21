@@ -372,6 +372,8 @@ function buildWorkerSnapshots(runtime) {
     status: w.status,
     isolatedWorktree: Boolean(w.isolatedWorktree),
     worktreePath: w.worktreePath || null,
+    branch: w.branch || null,
+    baseCommit: w.baseCommit || null,
     stepsExecuted: w.stepsExecuted,
     wakeups: w.wakeups,
     filesRead: [...w.filesRead],
@@ -1324,7 +1326,7 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env) {
   // Clean up only the worktrees that merged cleanly (keep conflicted ones intact so no work is lost!)
   const mergedSet = new Set(mergeResult.mergedWorkers);
   const toCleanup = existingWorktrees
-    .filter((w) => mergeResult.ok || mergedSet.has(w.name))
+    .filter((w) => mergedSet.has(w.name))
     .map((w) => ({
       worktreePath: w.worktreePath,
       branch: w.branch || getWorkerWorktreeBranch(runtimeOrSnapshot.swarmId, w.name)

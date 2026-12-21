@@ -6,6 +6,7 @@ import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
 import { createMetadataIndex, writeJsonAtomic } from "./metadata-index.mjs";
 import { fetchMagpieModels, resolveModelSelection } from "./magpie-client.mjs";
 import {
+  assertOptionalBoolean,
   canonicalizeExistingPath,
   createMagpieAgentActor,
   walkWorkspaceFiles
@@ -1245,17 +1246,19 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     throw new Error("'workers' must be a non-empty array of worker specs.");
   }
 
+  const topAllowWrite = assertOptionalBoolean(params.allowWrite, "allowWrite") ?? false;
+  const topAllowShell = assertOptionalBoolean(params.allowShell, "allowShell") ?? false;
+  const topVerifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
+  if (topVerifyCommand && !topAllowShell) {
+    throw new Error("'verifyCommand' requires 'allowShell: true'.");
+  }
+
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
   const workspaceRoot = canonicalizeExistingPath(params.workspaceRoot || process.cwd());
   const background = Boolean(params.background);
   const waitTimeoutSec = Math.max(1, Math.min(3600, Number(params.waitTimeoutSec) || DEFAULT_WAIT_TIMEOUT_SEC));
   const maxBoardMessages = Math.max(10, Math.min(500, Number(params.maxBoardMessages) || DEFAULT_MAX_BOARD_MESSAGES));
   const autoMergeWorktrees = Boolean(params.autoMergeWorktrees);
-  const topAllowShell = Boolean(params.allowShell);
-  const topVerifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
-  if (topVerifyCommand && !topAllowShell) {
-    throw new Error("'verifyCommand' requires 'allowShell: true'.");
-  }
 
   // Normalize worker definitions and validate DAG upfront
   const workerStates = rawWorkers.map((spec, idx) => {
@@ -1277,8 +1280,10 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
         )
       : [];
 
-    const workerAllowWrite = Boolean(spec?.allowWrite ?? params.allowWrite ?? false);
-    const workerAllowShell = Boolean(spec?.allowShell ?? params.allowShell ?? false);
+    const specAllowWrite = assertOptionalBoolean(spec?.allowWrite, "allowWrite", `Worker "${rawName}"`);
+    const specAllowShell = assertOptionalBoolean(spec?.allowShell, "allowShell", `Worker "${rawName}"`);
+    const workerAllowWrite = specAllowWrite !== undefined ? specAllowWrite : topAllowWrite;
+    const workerAllowShell = specAllowShell !== undefined ? specAllowShell : topAllowShell;
     const rawVerifyCommand =
       spec?.verifyCommand !== undefined
         ? spec.verifyCommand

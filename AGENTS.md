@@ -37,7 +37,7 @@ These commands match `.github/workflows/ci.yml` and require no running local Mag
    node scripts/self-test.mjs --offline
    ```
 
-4. **Run unit test suite** (`scripts/*.test.mjs` via `node:test`):
+4. **Run Node.js unit test suites** (offline `node:test` suites in `scripts/*.test.mjs`):
    ```bash
    node --test scripts/*.test.mjs
    ```

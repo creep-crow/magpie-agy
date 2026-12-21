@@ -13,6 +13,11 @@ import { compileGlobMatcher, loadWorkspaceRules } from "./workspace-rules.mjs";
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.join(__dirname, "mcp-server.mjs");
 const WORKSPACE_ROOT = path.resolve(__dirname, "..");
+const PLUGIN_MANIFEST = JSON.parse(
+  fs.readFileSync(path.join(WORKSPACE_ROOT, "plugin.json"), "utf8")
+);
+const EXPECTED_VERSION = String(PLUGIN_MANIFEST.version || "").trim();
+assert.ok(EXPECTED_VERSION, "plugin.json must define a non-empty version");
 
 function createMcpTestClient(envOverrides = {}) {
   const child = spawn(process.execPath, [SERVER_PATH], {
@@ -166,7 +171,9 @@ async function main() {
   const client = createMcpTestClient({ PLUGIN_DATA: tmpDataDir });
 
   try {
-    console.log("1. Testing MCP initialize (v2.1.0 + resources), tools/list schemas, resources/read & silent startup...");
+    console.log(
+      `1. Testing MCP initialize (v${EXPECTED_VERSION} + resources), tools/list schemas, resources/read & silent startup...`
+    );
     assert.equal(fs.existsSync(path.join(WORKSPACE_ROOT, "hooks.json")), false, "hooks.json must not exist");
     assert.equal(
       fs.existsSync(path.join(WORKSPACE_ROOT, "scripts", "session-hook.mjs")),
@@ -177,9 +184,9 @@ async function main() {
     const initRes = await client.request("initialize", {
       protocolVersion: "2025-03-26",
       capabilities: { roots: { listChanged: true } },
-      clientInfo: { name: "antigravity-self-test", version: "2.1.0" }
+      clientInfo: { name: "antigravity-self-test", version: EXPECTED_VERSION }
     });
-    assert.equal(initRes.serverInfo.version, "2.1.0");
+    assert.equal(initRes.serverInfo.version, EXPECTED_VERSION);
     assert.ok(initRes.capabilities?.tools && typeof initRes.capabilities.tools === "object");
     assert.ok(initRes.capabilities?.resources && typeof initRes.capabilities.resources === "object");
     client.notify("notifications/initialized", {});
@@ -259,7 +266,7 @@ async function main() {
     assert.ok(html.includes("<title>Magpie 蜂群看板</title>"), "Swarm UI HTML missing Chinese title");
     assert.ok(!/<script[^>]+src=["']https?:/i.test(html), "Swarm UI HTML must not load external scripts");
     console.log(
-      `   OK -> ${toolsRes.tools.length} tools verified (v2.1.0), ui://magpie/swarm.html ready (${(htmlBytes / 1024).toFixed(1)} KiB)`
+      `   OK -> ${toolsRes.tools.length} tools verified (v${EXPECTED_VERSION}), ui://magpie/swarm.html ready (${(htmlBytes / 1024).toFixed(1)} KiB)`
     );
 
     console.log("2. Testing open_magpie_swarm({}) entrypoint launch & app-only UI tool...");
@@ -321,7 +328,7 @@ async function main() {
       });
       const askText = askDefault.content[0].text;
       assert.ok(!askDefault.isError, askText);
-      assert.ok(askText.includes("2.1.0"), askText);
+      assert.ok(askText.includes(EXPECTED_VERSION), askText);
       assert.ok(askText.includes("effort=`default`"), askText);
       assert.ok(!askText.includes("tier="), askText);
       console.log("   OK -> agy/* blocked across ask & agent; native default effort & 1x standard tier preserved");
@@ -549,7 +556,7 @@ async function main() {
 
     if (offline) {
       console.log("   OK -> loadWorkspaceRules (AGENTS.md + glob rule) verified; skipping live gateway Steps 5b-8");
-      console.log("\nALL OFFLINE v2.1.0 SELF-TEST CHECKS PASSED!");
+      console.log(`\nALL OFFLINE v${EXPECTED_VERSION} SELF-TEST CHECKS PASSED!`);
       return;
     }
 
@@ -868,7 +875,9 @@ async function main() {
     assert.ok(mergedBeta.includes("99"), `beta.js not merged:\n${mergedBeta}`);
     console.log(`   OK -> 2 isolated git worktrees edited & cleanly merged in ${wtSec}s`);
 
-    console.log("\nALL 8 v2.1.0 SUBAGENT PARITY, NATIVE PROTOCOLS, SWARM, UI & WORKTREE TESTS PASSED!");
+    console.log(
+      `\nALL 8 v${EXPECTED_VERSION} SUBAGENT PARITY, NATIVE PROTOCOLS, SWARM, UI & WORKTREE TESTS PASSED!`
+    );
   } finally {
     client.close();
     await fsp.rm(tmpDataDir, { recursive: true, force: true }).catch(() => {});

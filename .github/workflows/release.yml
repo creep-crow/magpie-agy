@@ -1,0 +1,88 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions: {}
+
+jobs:
+  release:
+    name: Build, Attest & Publish Release
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - name: Checkout tagged commit
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6.5.0
+        with:
+          node-version: "20"
+
+      - name: Validate tag matches plugin.json version
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const manifest = JSON.parse(fs.readFileSync("plugin.json", "utf8"));
+            const version = String(manifest.version || "").trim();
+            if (!version) {
+              console.error("Error: plugin.json is missing a non-empty \"version\" field.");
+              process.exit(1);
+            }
+            const expectedTag = `v${version}`;
+            const actualTag = process.env.RELEASE_TAG || "";
+            if (actualTag !== expectedTag) {
+              console.error(`Error: pushed tag "${actualTag}" does not match plugin.json version "${version}" (expected "${expectedTag}").`);
+              process.exit(1);
+            }
+            console.log(`Tag "${actualTag}" matches plugin.json version "${version}".`);
+          '
+
+      - name: Run offline pre-release checks
+        run: |
+          set -euo pipefail
+          for f in scripts/*.mjs; do
+            echo "Checking syntax: $f"
+            node --check "$f"
+          done
+          node -e '
+            const fs = require("node:fs");
+            for (const file of ["plugin.json", "mcp_config.json"]) {
+              JSON.parse(fs.readFileSync(file, "utf8"));
+              console.log(`Valid JSON: ${file}`);
+            }
+          '
+
+      - name: Build release archive and SHA-256 checksums
+        run: |
+          set -euo pipefail
+          git archive --format=zip --output=magpie-bridge.zip HEAD
+          sha256sum magpie-bridge.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate build provenance attestation
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: magpie-bridge.zip
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          gh release create "$RELEASE_TAG" \
+            magpie-bridge.zip \
+            SHA256SUMS.txt \
+            --title "$RELEASE_TAG" \
+            --generate-notes \
+            --verify-tag

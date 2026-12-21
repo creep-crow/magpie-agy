@@ -172,11 +172,19 @@ function trimSnapshotForPayloadWithMeta(snapshot, maxBytes = MAX_STRUCTURED_SNAP
       })),
       workers: rawWorkers.map((w) => ({
         ...w,
+        task: typeof w?.task === "string" ? truncateText(w.task, s.summaryChars) : w?.task,
         filesRead: Array.isArray(w?.filesRead) ? w.filesRead.slice(0, s.maxFilesRead) : [],
         verifyResult: trimVerifyResult(w?.verifyResult, s.verifyChars),
         lastSummary: typeof w?.lastSummary === "string" ? truncateText(w.lastSummary, s.summaryChars) : w?.lastSummary,
         error: typeof w?.error === "string" ? truncateText(w.error, s.summaryChars) : w?.error
-      }))
+      })),
+      ...(Array.isArray(snapshot.worktreeCleanupErrors)
+        ? {
+            worktreeCleanupErrors: snapshot.worktreeCleanupErrors.map((e) =>
+              truncateText(String(e ?? ""), s.summaryChars)
+            )
+          }
+        : {})
     };
 
     if (Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes) {
@@ -220,11 +228,19 @@ function trimDeltaForPayload(deltaSwarm, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTE
       })),
       workers: rawWorkers.map((w) => ({
         ...w,
+        task: typeof w?.task === "string" ? truncateText(w.task, s.summaryChars) : w?.task,
         filesRead: Array.isArray(w?.filesRead) ? w.filesRead.slice(0, s.maxFilesRead) : [],
         verifyResult: trimVerifyResult(w?.verifyResult, s.verifyChars),
         lastSummary: typeof w?.lastSummary === "string" ? truncateText(w.lastSummary, s.summaryChars) : w?.lastSummary,
         error: typeof w?.error === "string" ? truncateText(w.error, s.summaryChars) : w?.error
-      }))
+      })),
+      ...(Array.isArray(deltaSwarm.worktreeCleanupErrors)
+        ? {
+            worktreeCleanupErrors: deltaSwarm.worktreeCleanupErrors.map((e) =>
+              truncateText(String(e ?? ""), s.summaryChars)
+            )
+          }
+        : {})
     };
 
     if (Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes) {
@@ -571,6 +587,16 @@ function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
     const conflicts = Array.isArray(m.conflicts) ? m.conflicts.length : 0;
     lines.push(
       `- **Worktree Merge**: ${statusLabel} (${applied} file(s) applied${conflicts ? `, ${conflicts} conflict(s)` : ""})`
+    );
+  }
+  if (Array.isArray(snapshot.worktreeCleanupErrors) && snapshot.worktreeCleanupErrors.length > 0 && !snapshot.worktreesCleanedUp) {
+    const remaining = workers
+      .filter((w) => w && w.worktreePath)
+      .map((w) => `\`@${w.name}\`: \`${w.worktreePath}\``);
+    lines.push(
+      `> ⚠️ **Worktree cleanup incomplete**: ${snapshot.worktreeCleanupErrors.join("; ")}${
+        remaining.length > 0 ? ` | Remaining: ${remaining.join(", ")}` : ""
+      }`
     );
   }
   lines.push("");
@@ -1081,12 +1107,16 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "magpie_ui_stop_swarm",
-    description: "App-only: stop a running Magpie swarm from the Swarm UI.",
+    description: "App-only: stop a running Magpie swarm or clean up preserved worktrees from the Swarm UI.",
     _meta: APP_ONLY_META,
     inputSchema: {
       type: "object",
       properties: {
-        swarmId: { type: "string" }
+        swarmId: { type: "string" },
+        cleanupWorktrees: {
+          type: "boolean",
+          description: "Whether to delete temporary isolated git worktrees when stopping (defaults to true when omitted; pass false to preserve unmerged worktrees)."
+        }
       },
       required: ["swarmId"]
     }
@@ -1366,11 +1396,19 @@ class MagpieMcpServer {
       }
       if (action === "stop") {
         const swarmId = await this.resolveSwarmId(args.swarmId);
-        const snapshot = await stopMagpieSwarm(swarmId, process.env);
+        const cleanupWorktrees = args.cleanupWorktrees !== undefined ? Boolean(args.cleanupWorktrees) : true;
+        const snapshot = await stopMagpieSwarm(swarmId, process.env, { cleanupWorktrees });
+        const cleanupErrors = Array.isArray(snapshot.worktreeCleanupErrors)
+          ? snapshot.worktreeCleanupErrors
+          : [];
+        const remainingCount = (snapshot.workers || []).filter((w) => w && w.worktreePath).length;
+        const headerNote = !cleanupWorktrees
+          ? "Swarm stop requested (isolated worktrees preserved)."
+          : cleanupErrors.length > 0 || (remainingCount > 0 && !snapshot.worktreesCleanedUp)
+            ? `Swarm stop requested, but ${remainingCount} worktree(s) could not be removed.`
+            : "Swarm stop requested.";
         return {
-          text: formatSwarmSnapshotMarkdown(snapshot, {
-            headerNote: "Swarm stop requested."
-          }),
+          text: formatSwarmSnapshotMarkdown(snapshot, { headerNote }),
           structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
         };
       }
@@ -1547,9 +1585,20 @@ class MagpieMcpServer {
     if (name === "magpie_ui_stop_swarm") {
       const swarmId = String(args.swarmId || "").trim();
       if (!swarmId) throw new Error("'swarmId' is required.");
-      const swarm = await stopMagpieSwarm(swarmId, process.env);
+      const cleanupWorktrees = args.cleanupWorktrees !== undefined ? Boolean(args.cleanupWorktrees) : true;
+      const swarm = await stopMagpieSwarm(swarmId, process.env, { cleanupWorktrees });
+      const cleanupErrors = Array.isArray(swarm.worktreeCleanupErrors) ? swarm.worktreeCleanupErrors : [];
+      const remainingCount = (swarm.workers || []).filter((w) => w && w.worktreePath).length;
+      let text;
+      if (!cleanupWorktrees) {
+        text = `Stopped swarm ${swarm.swarmId} (isolated worktrees preserved).`;
+      } else if (cleanupErrors.length > 0 || (remainingCount > 0 && !swarm.worktreesCleanedUp)) {
+        text = `Stopped swarm ${swarm.swarmId}, but ${remainingCount} worktree(s) could not be removed: ${cleanupErrors.join("; ")}`;
+      } else {
+        text = `Stopped swarm ${swarm.swarmId} and cleaned up temporary worktrees.`;
+      }
       return {
-        text: `Stopped swarm ${swarm.swarmId}.`,
+        text,
         structuredContent: { swarm: trimSnapshotForPayload(swarm) }
       };
     }

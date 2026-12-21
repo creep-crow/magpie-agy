@@ -1310,13 +1310,459 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     timers.clear();
     intervals.clear();
   }
+
+  await runSwarmUiClonePermissionsRegressionTest(htmlPath);
+}
+
+export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAULT_HTML_PATH) {
+  const html = fs.readFileSync(htmlPath, "utf8");
+  const { bodyHtml, scriptCode } = extractBodyAndScript(html);
+
+  const document = new MiniDocument();
+  parseHtmlInto(document, document.body, bodyHtml);
+
+  const timers = new Set();
+  const intervals = new Set();
+  const windowListeners = new Map();
+  const hostCalls = [];
+
+  const mockParent = {
+    postMessage(msg) {
+      hostCalls.push(msg);
+      if (!msg || typeof msg !== "object") return;
+      if (msg.method === "ui/initialize" && msg.id !== undefined) {
+        queueMicrotask(() => {
+          dispatchWindowMessage({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "2026-01-26",
+              hostInfo: { name: "magpie-clone-perm-harness", version: "1.0.0" },
+              hostCapabilities: { serverTools: {}, message: {} },
+              hostContext: { theme: "dark" },
+            },
+          });
+        });
+      } else if (msg.method === "tools/call" && msg.id !== undefined) {
+        queueMicrotask(() => {
+          dispatchWindowMessage({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [],
+              structuredContent: {},
+            },
+          });
+        });
+      }
+    },
+  };
+
+  const windowObj = {
+    document,
+    parent: mockParent,
+    innerWidth: 1280,
+    innerHeight: 800,
+    _listeners: windowListeners,
+    addEventListener(type, fn) {
+      if (typeof fn !== "function") return;
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      const set = windowListeners.get(type);
+      if (set) set.delete(fn);
+    },
+    dispatchEvent(ev) {
+      const set = windowListeners.get(ev.type);
+      if (set) {
+        for (const fn of Array.from(set)) {
+          fn.call(windowObj, ev);
+        }
+      }
+      return !ev.defaultPrevented;
+    },
+    matchMedia() {
+      return { matches: true };
+    },
+  };
+  windowObj.window = windowObj;
+  windowObj.self = windowObj;
+  document.defaultView = windowObj;
+
+  function dispatchWindowMessage(data) {
+    const ev = new MiniEvent("message", { data, source: mockParent, origin: "" });
+    windowObj.dispatchEvent(ev);
+  }
+
+  function pushStoppedSwarm({ swarmId, title, workers, allowWrite, allowShell }) {
+    const swarm = {
+      swarmId,
+      title,
+      status: "stopped",
+      workspaceRoot: "/workspace/magpie-agy",
+      createdAt: "2026-12-21T00:00:00.000Z",
+      updatedAt: "2026-12-21T00:00:10.000Z",
+      workers,
+      board: [],
+    };
+    if (allowWrite !== undefined) swarm.allowWrite = allowWrite;
+    if (allowShell !== undefined) swarm.allowShell = allowShell;
+    dispatchWindowMessage({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: {
+        content: [],
+        structuredContent: {
+          swarm,
+          swarms: [
+            {
+              swarmId,
+              title,
+              status: "stopped",
+              workerCount: workers.length,
+              doneCount: 0,
+              boardCount: 0,
+            },
+          ],
+          gateway: {
+            online: true,
+            baseUrl: "http://127.0.0.1:3425",
+            defaultModel: "codex/gpt-6.1-terra",
+            models: [{ id: "codex/gpt-6.1-terra", displayName: "GPT-6.1 Terra" }],
+          },
+        },
+      },
+    });
+  }
+
+  class MockResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+
+  const quietConsole = {
+    debug() {},
+    log() {},
+    info() {},
+    warn() {},
+    error: (...args) => console.error(...args),
+  };
+
+  const sandbox = {
+    window: windowObj,
+    self: windowObj,
+    globalThis: null,
+    document,
+    console: quietConsole,
+    Event: MiniEvent,
+    KeyboardEvent: MiniEvent,
+    MessageEvent: MiniEvent,
+    CustomEvent: MiniEvent,
+    Node: MiniNode,
+    Element: MiniElement,
+    HTMLElement: MiniElement,
+    ResizeObserver: MockResizeObserver,
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    AbortController,
+    AbortSignal,
+    queueMicrotask,
+    structuredClone,
+    requestAnimationFrame(fn) {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn(Date.now());
+      }, 0);
+      timers.add(id);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    setTimeout(fn, ms) {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn();
+      }, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    setInterval(fn, ms) {
+      const id = setInterval(fn, Math.max(Number(ms) || 1000, 60000));
+      intervals.add(id);
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+      clearInterval(id);
+    },
+  };
+  sandbox.globalThis = sandbox;
+
+  async function cloneAndVerifyLaunch({
+    label,
+    swarmId,
+    workers,
+    allowWrite,
+    allowShell,
+    presetDraftChecks,
+    expectedAllowWrite,
+    expectedAllowShell,
+  }) {
+    if (presetDraftChecks) {
+      const existingForm = document.querySelector("#launcher-drawer .launch-form");
+      if (existingForm) {
+        const wEl = existingForm.querySelector('[data-top-check="allowWrite"]');
+        const sEl = existingForm.querySelector('[data-top-check="allowShell"]');
+        if (wEl) wEl.checked = presetDraftChecks.allowWrite;
+        if (sEl) sEl.checked = presetDraftChecks.allowShell;
+      }
+    }
+
+    pushStoppedSwarm({ swarmId, title: label, workers, allowWrite, allowShell });
+    await flushMicrotasks();
+
+    const cloneBtn = document.getElementById("btn-clone-swarm");
+    assert.ok(cloneBtn, `[${label}] Expected #btn-clone-swarm on stopped swarm`);
+    assert.equal(cloneBtn.classList.contains("hidden"), false, `[${label}] #btn-clone-swarm must be visible`);
+    cloneBtn.click();
+    await flushMicrotasks();
+
+    const drawer = document.getElementById("launcher-drawer");
+    assert.equal(drawer.classList.contains("hidden"), false, `[${label}] Drawer must open after clone`);
+    const form = drawer.querySelector(".launch-form");
+    assert.ok(form, `[${label}] Expected .launch-form in drawer`);
+
+    const writeCheck = form.querySelector('[data-top-check="allowWrite"]');
+    const shellCheck = form.querySelector('[data-top-check="allowShell"]');
+    assert.ok(writeCheck && shellCheck, `[${label}] Expected allowWrite and allowShell checkboxes`);
+    assert.equal(
+      writeCheck.checked,
+      expectedAllowWrite,
+      `[${label}] Cloned allowWrite checkbox should be ${expectedAllowWrite}`
+    );
+    assert.equal(
+      shellCheck.checked,
+      expectedAllowShell,
+      `[${label}] Cloned allowShell checkbox should be ${expectedAllowShell}`
+    );
+
+    const beforeLaunchCount = hostCalls.filter(
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm"
+    ).length;
+
+    const launchBtn = form.querySelector('[data-action="submit-launch"]');
+    assert.ok(launchBtn, `[${label}] Expected submit-launch button`);
+    launchBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    const launchCalls = hostCalls.filter(
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm"
+    );
+    assert.equal(
+      launchCalls.length,
+      beforeLaunchCount + 1,
+      `[${label}] Submitting cloned draft must invoke magpie_ui_start_swarm`
+    );
+    const launchArgs = launchCalls[launchCalls.length - 1].params.arguments;
+    assert.equal(
+      launchArgs.allowWrite,
+      expectedAllowWrite,
+      `[${label}] Launch payload allowWrite must be ${expectedAllowWrite} (no permission escalation)`
+    );
+    assert.equal(
+      launchArgs.allowShell,
+      expectedAllowShell,
+      `[${label}] Launch payload allowShell must be ${expectedAllowShell} (no permission escalation)`
+    );
+  }
+
+  try {
+    vm.runInNewContext(scriptCode, sandbox, { filename: "assets/swarm-ui.html" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    // 1. Read-only researcher (both permissions explicitly false)
+    await cloneAndVerifyLaunch({
+      label: "read-only researcher",
+      swarmId: "sw_clone_ro_1",
+      workers: [
+        {
+          name: "researcher",
+          role: "researcher",
+          task: "Audit auth paths without editing files",
+          allowWrite: false,
+          allowShell: false,
+          phase: 0,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: false,
+      expectedAllowShell: false,
+    });
+
+    // 2. Read-only researcher with historical verifyResult: { ok: false } and verifyCommand
+    await cloneAndVerifyLaunch({
+      label: "read-only with historical verifyResult",
+      swarmId: "sw_clone_ro_verify",
+      presetDraftChecks: { allowWrite: true, allowShell: true },
+      workers: [
+        {
+          name: "researcher",
+          role: "researcher",
+          task: "Inspect failing test output only",
+          allowWrite: false,
+          allowShell: false,
+          verifyCommand: "npm test",
+          verifyResult: { ok: false, command: "npm test", exitCode: 1 },
+          phase: 0,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: false,
+      expectedAllowShell: false,
+    });
+
+    // 3. Explicit uniform read-write + shell
+    await cloneAndVerifyLaunch({
+      label: "explicit uniform rw + shell",
+      swarmId: "sw_clone_rw_shell",
+      workers: [
+        {
+          name: "author",
+          role: "author",
+          task: "Implement fix and run tests",
+          allowWrite: true,
+          allowShell: true,
+          phase: 0,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: true,
+      expectedAllowShell: true,
+    });
+
+    // 4. Explicit uniform read-write without shell (even with historical verifyResult)
+    await cloneAndVerifyLaunch({
+      label: "explicit rw without shell + verifyResult",
+      swarmId: "sw_clone_rw_noshell",
+      workers: [
+        {
+          name: "author",
+          role: "author",
+          task: "Edit documentation only",
+          allowWrite: true,
+          allowShell: false,
+          verifyCommand: "npm test",
+          verifyResult: { ok: false, command: "npm test", exitCode: 1 },
+          phase: 0,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: true,
+      expectedAllowShell: false,
+    });
+
+    // 5. Mixed permissions: write differs across workers -> write defaults off
+    await cloneAndVerifyLaunch({
+      label: "mixed write permissions",
+      swarmId: "sw_clone_mixed_write",
+      presetDraftChecks: { allowWrite: true, allowShell: true },
+      workers: [
+        {
+          name: "author",
+          role: "author",
+          task: "Edit source",
+          allowWrite: true,
+          allowShell: false,
+          phase: 0,
+          status: "stopped",
+        },
+        {
+          name: "researcher",
+          role: "researcher",
+          task: "Read-only review",
+          allowWrite: false,
+          allowShell: false,
+          phase: 0,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: false,
+      expectedAllowShell: false,
+    });
+
+    // 6. Mixed permissions: write uniformly true, shell differs -> write preserved, shell defaults off
+    await cloneAndVerifyLaunch({
+      label: "mixed shell permissions",
+      swarmId: "sw_clone_mixed_shell",
+      workers: [
+        {
+          name: "author",
+          role: "author",
+          task: "Implement and run tests",
+          allowWrite: true,
+          allowShell: true,
+          phase: 0,
+          status: "stopped",
+        },
+        {
+          name: "verifier",
+          role: "verifier",
+          task: "Static review",
+          allowWrite: true,
+          allowShell: false,
+          phase: 1,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: true,
+      expectedAllowShell: false,
+    });
+
+    // 7. Legacy snapshot missing permission fields (with author, filesModified, verifyCommand, verifyResult)
+    await cloneAndVerifyLaunch({
+      label: "legacy snapshot missing permissions",
+      swarmId: "sw_clone_legacy",
+      presetDraftChecks: { allowWrite: true, allowShell: true },
+      workers: [
+        {
+          name: "author",
+          role: "author",
+          task: "Legacy worker task",
+          filesModified: ["scripts/build-ui.mjs"],
+          verifyCommand: "npm test",
+          verifyResult: { ok: false, command: "npm test", exitCode: 1 },
+          phase: 0,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: false,
+      expectedAllowShell: false,
+    });
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+    timers.clear();
+    intervals.clear();
+  }
 }
 
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   runSwarmUiKeyboardRegressionTest()
     .then(() => {
       console.log(
-        "[ui-a11y-test] OK: polling reorder focus/expansion, member removal focus fallback, and Escape drawer focus return verified."
+        "[ui-a11y-test] OK: polling reorder focus/expansion, member removal focus fallback, Escape drawer focus return, preset undo, and clone permission preservation verified."
       );
     })
     .catch((err) => {

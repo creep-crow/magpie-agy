@@ -335,6 +335,10 @@ function buildWorkerSnapshots(runtime) {
     name: w.name,
     role: w.role,
     model: w.model,
+    task: w.task || "",
+    verifyCommand: w.verifyCommand || "",
+    allowWrite: Boolean(w.allowWrite),
+    allowShell: Boolean(w.allowShell),
     protocolsUsed: [...(w.protocolsUsed || [])],
     dependsOn: [...w.dependsOn],
     phase: w.phase,
@@ -397,6 +401,8 @@ function buildSnapshot(runtime) {
     board: cloneBoardEntries(runtime.board),
     workers,
     overlappingFiles: computeOverlappingFiles(workers),
+    worktreesCleanedUp: Boolean(runtime.worktreesCleanedUp),
+    worktreeCleanupErrors: [...(runtime.worktreeCleanupErrors || [])],
     worktreeMergeSummary: buildMergeSummarySnapshot(runtime.worktreeMergeSummary)
   };
 }
@@ -1398,6 +1404,8 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     board: [],
     workers: workerStates,
     workerMap: new Map(workerStates.map((w) => [w.name, w])),
+    worktreesCleanedUp: false,
+    worktreeCleanupErrors: [],
     worktreeMergeSummary: null,
     queue: [],
     runningCount: 0,
@@ -1543,6 +1551,8 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
       boardTotalCount: boardLen,
       workers,
       overlappingFiles: computeOverlappingFiles(workers),
+      worktreesCleanedUp: Boolean(live.worktreesCleanedUp),
+      worktreeCleanupErrors: [...(live.worktreeCleanupErrors || [])],
       worktreeMergeSummary: buildMergeSummarySnapshot(live.worktreeMergeSummary)
     }
   };
@@ -1666,18 +1676,122 @@ export async function postToMagpieSwarm(
   return diskSnap;
 }
 
+async function applyWorktreeCleanupOnStop({
+  workspaceRoot,
+  swarmId,
+  workers,
+  cleanupWorktrees,
+  wasAlreadyStopped,
+  cleanupFn = cleanupSwarmWorktrees
+}) {
+  const allWorkers = Array.isArray(workers) ? workers : [];
+  const worktreeWorkers = allWorkers.filter((w) => w && w.isolatedWorktree && w.worktreePath);
+  if (worktreeWorkers.length === 0) {
+    const hadIsolated = allWorkers.some((w) => w && w.isolatedWorktree);
+    return {
+      worktreesCleanedUp: cleanupWorktrees && hadIsolated ? true : undefined,
+      worktreeCleanupErrors: cleanupWorktrees ? [] : undefined,
+      boardText: wasAlreadyStopped ? "No remaining isolated worktrees to clean up." : "Swarm stopped."
+    };
+  }
+
+  if (!cleanupWorktrees) {
+    return {
+      worktreesCleanedUp: false,
+      worktreeCleanupErrors: [],
+      boardText: "Swarm stopped; isolated worktrees preserved on disk for inspection or merge."
+    };
+  }
+
+  const worktrees = worktreeWorkers.map((w) => ({
+    worktreePath: w.worktreePath,
+    branch: w.branch || getWorkerWorktreeBranch(swarmId, w.name)
+  }));
+
+  let removed = [];
+  let rawErrors = [];
+  try {
+    const result = await cleanupFn({ workspaceRoot, worktrees });
+    removed = Array.isArray(result?.removed) ? result.removed : [];
+    rawErrors = Array.isArray(result?.errors) ? result.errors : [];
+  } catch (err) {
+    rawErrors = [err instanceof Error ? err.message : String(err)];
+  }
+
+  const removedSet = new Set(
+    removed
+      .filter((p) => typeof p === "string" && p.trim())
+      .map((p) => path.resolve(p))
+  );
+
+  const cleanedWorkers = [];
+  const failedWorkers = [];
+  for (const w of worktreeWorkers) {
+    const absWt = path.resolve(w.worktreePath);
+    if (removedSet.has(absWt)) {
+      w.worktreePath = null;
+      cleanedWorkers.push(w);
+    } else {
+      failedWorkers.push(w);
+    }
+  }
+
+  const cleanupErrors = rawErrors
+    .filter((e) => e != null && String(e).trim())
+    .map((e) => String(e).trim());
+  if (failedWorkers.length > 0 && cleanupErrors.length === 0) {
+    for (const w of failedWorkers) {
+      cleanupErrors.push(
+        `Failed to remove worktree ${w.worktreePath} (@${w.name}): removal was not confirmed.`
+      );
+    }
+  }
+
+  if (failedWorkers.length === 0 && cleanupErrors.length === 0) {
+    return {
+      worktreesCleanedUp: true,
+      worktreeCleanupErrors: [],
+      boardText: wasAlreadyStopped
+        ? "Temporary isolated worktrees discarded and cleaned up."
+        : "Swarm stopped and temporary worktrees cleaned up."
+    };
+  }
+
+  const remainingDesc = failedWorkers.map((w) => `@${w.name} (${w.worktreePath})`).join(", ");
+  const cleanedPrefix = cleanedWorkers.length > 0 ? `Cleaned ${cleanedWorkers.length} worktree(s); ` : "";
+  const actionLabel = wasAlreadyStopped ? "Worktree cleanup" : "Swarm stopped; worktree cleanup";
+  const remainingClause =
+    failedWorkers.length > 0
+      ? `${failedWorkers.length} worktree(s) remain on disk (${remainingDesc}).`
+      : "cleanup reported errors.";
+  return {
+    worktreesCleanedUp: false,
+    worktreeCleanupErrors: cleanupErrors,
+    boardText: `${actionLabel} incomplete: ${cleanedPrefix}${remainingClause} Errors: ${cleanupErrors.join(" | ")}`
+  };
+}
+
 /**
- * Stops an active swarm cleanly, cancels running workers, cleans up temporary worktrees,
+ * Stops an active swarm cleanly, cancels running workers, optionally cleans up temporary worktrees,
  * persists `status: "stopped"`, and returns the updated SwarmSnapshot.
+ *
+ * `options.cleanupWorktrees` defaults to `true` when omitted so CLI / non-UI callers remain
+ * backward-compatible, while UI safe-stop passes `false` to preserve unmerged worktrees on disk.
  */
-export async function stopMagpieSwarm(swarmId, env = process.env) {
+export async function stopMagpieSwarm(swarmId, env = process.env, options = {}) {
   const safeId = sanitizeSwarmId(swarmId);
   const dataDir = resolveDataDir(env);
+  const cleanupWorktrees = options?.cleanupWorktrees !== false;
+  const cleanupFn =
+    typeof options?._cleanupWorktrees === "function" ? options._cleanupWorktrees : cleanupSwarmWorktrees;
   const live = activeSwarms.get(safeId);
 
   if (live && live.dataDir === dataDir) {
+    const wasAlreadyStopped = live.status === "stopped";
     live.status = "stopped";
-    live.finalWallTimeMs = Date.now() - live.startedAtMs;
+    if (live.finalWallTimeMs == null) {
+      live.finalWallTimeMs = Date.now() - live.startedAtMs;
+    }
     live.queue = [];
     if (!live.abortController.signal.aborted) {
       live.abortController.abort();
@@ -1690,21 +1804,26 @@ export async function stopMagpieSwarm(swarmId, env = process.env) {
       }
     }
 
-    const worktrees = live.workers
-      .filter((w) => w.isolatedWorktree && w.worktreePath)
-      .map((w) => ({
-        worktreePath: w.worktreePath,
-        branch: w.branch || getWorkerWorktreeBranch(safeId, w.name)
-      }));
-    if (worktrees.length > 0) {
-      await cleanupSwarmWorktrees({ workspaceRoot: live.workspaceRoot, worktrees }).catch(() => {});
+    const cleanupOutcome = await applyWorktreeCleanupOnStop({
+      workspaceRoot: live.workspaceRoot,
+      swarmId: safeId,
+      workers: live.workers,
+      cleanupWorktrees,
+      wasAlreadyStopped,
+      cleanupFn
+    });
+    if (cleanupOutcome.worktreesCleanedUp !== undefined) {
+      live.worktreesCleanedUp = cleanupOutcome.worktreesCleanedUp;
+    }
+    if (cleanupOutcome.worktreeCleanupErrors !== undefined) {
+      live.worktreeCleanupErrors = cleanupOutcome.worktreeCleanupErrors;
     }
 
     appendBoardMessage(live, {
       from: "system",
       to: ["@all"],
       kind: "system",
-      text: "Swarm stopped and temporary worktrees cleaned up."
+      text: cleanupOutcome.boardText
     });
 
     await schedulePersist(live);
@@ -1716,6 +1835,7 @@ export async function stopMagpieSwarm(swarmId, env = process.env) {
   if (!diskSnap) {
     throw new Error(`Swarm "${safeId}" not found.`);
   }
+  const wasAlreadyStopped = diskSnap.status === "stopped";
   diskSnap.status = "stopped";
   diskSnap.revision = (Number.isInteger(diskSnap.revision) ? diskSnap.revision : 0) + 1;
   diskSnap.updatedAt = new Date().toISOString();
@@ -1724,15 +1844,22 @@ export async function stopMagpieSwarm(swarmId, env = process.env) {
       w.status = "stopped";
     }
   }
-  const worktrees = (diskSnap.workers || [])
-    .filter((w) => w.isolatedWorktree && w.worktreePath)
-    .map((w) => ({
-      worktreePath: w.worktreePath,
-      branch: getWorkerWorktreeBranch(safeId, w.name)
-    }));
-  if (worktrees.length > 0) {
-    await cleanupSwarmWorktrees({ workspaceRoot: diskSnap.workspaceRoot, worktrees }).catch(() => {});
+
+  const cleanupOutcome = await applyWorktreeCleanupOnStop({
+    workspaceRoot: diskSnap.workspaceRoot,
+    swarmId: safeId,
+    workers: diskSnap.workers,
+    cleanupWorktrees,
+    wasAlreadyStopped,
+    cleanupFn
+  });
+  if (cleanupOutcome.worktreesCleanedUp !== undefined) {
+    diskSnap.worktreesCleanedUp = cleanupOutcome.worktreesCleanedUp;
   }
+  if (cleanupOutcome.worktreeCleanupErrors !== undefined) {
+    diskSnap.worktreeCleanupErrors = cleanupOutcome.worktreeCleanupErrors;
+  }
+
   diskSnap.board = Array.isArray(diskSnap.board) ? diskSnap.board : [];
   diskSnap.board.push({
     seq: diskSnap.board.length + 1,
@@ -1740,7 +1867,7 @@ export async function stopMagpieSwarm(swarmId, env = process.env) {
     from: "system",
     to: ["@all"],
     kind: "system",
-    text: "Swarm stopped and temporary worktrees cleaned up."
+    text: cleanupOutcome.boardText
   });
   await persistSwarmSnapshot(getSwarmFilePath(safeId, env), diskSnap);
   return diskSnap;

@@ -952,6 +952,7 @@ async function executeWorkerJob(runtime, worker, reason) {
 
         // Run verifyCommand if configured and dirty or not yet passing
         if (
+          worker.allowShell &&
           worker.verifyCommand &&
           (ctx.tracker.dirtySinceVerify || !ctx.tracker.verifyResult || ctx.tracker.verifyResult.exitCode !== 0)
         ) {
@@ -1250,6 +1251,11 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
   const waitTimeoutSec = Math.max(1, Math.min(3600, Number(params.waitTimeoutSec) || DEFAULT_WAIT_TIMEOUT_SEC));
   const maxBoardMessages = Math.max(10, Math.min(500, Number(params.maxBoardMessages) || DEFAULT_MAX_BOARD_MESSAGES));
   const autoMergeWorktrees = Boolean(params.autoMergeWorktrees);
+  const topAllowShell = Boolean(params.allowShell);
+  const topVerifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
+  if (topVerifyCommand && !topAllowShell) {
+    throw new Error("'verifyCommand' requires 'allowShell: true'.");
+  }
 
   // Normalize worker definitions and validate DAG upfront
   const workerStates = rawWorkers.map((spec, idx) => {
@@ -1271,13 +1277,18 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
         )
       : [];
 
-    const workerAllowWrite = spec?.allowWrite ?? params.allowWrite ?? false;
+    const workerAllowWrite = Boolean(spec?.allowWrite ?? params.allowWrite ?? false);
+    const workerAllowShell = Boolean(spec?.allowShell ?? params.allowShell ?? false);
     const rawVerifyCommand =
       spec?.verifyCommand !== undefined
         ? spec.verifyCommand
-        : workerAllowWrite
-          ? params.verifyCommand
+        : workerAllowWrite && workerAllowShell
+          ? topVerifyCommand
           : "";
+    const verifyCommand = typeof rawVerifyCommand === "string" ? rawVerifyCommand.trim() : "";
+    if (verifyCommand && !workerAllowShell) {
+      throw new Error(`Worker "${rawName}" specifies 'verifyCommand' but 'allowShell' is false.`);
+    }
 
     return {
       name: rawName,
@@ -1291,7 +1302,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       seedFiles: Array.isArray(spec?.seedFiles) ? [...spec.seedFiles] : [],
       customWorkspaceRoot: spec?.workspaceRoot ? canonicalizeExistingPath(spec.workspaceRoot) : null,
       allowWrite: workerAllowWrite,
-      allowShell: spec?.allowShell ?? params.allowShell ?? false,
+      allowShell: workerAllowShell,
       isolatedWorktree: Boolean(
         spec?.isolatedWorktree !== undefined
           ? spec.isolatedWorktree
@@ -1302,7 +1313,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       worktreePath: null,
       branch: null,
       baseCommit: null,
-      verifyCommand: typeof rawVerifyCommand === "string" ? rawVerifyCommand.trim() : "",
+      verifyCommand,
       maxSteps: Math.max(1, Math.min(50, Number(spec?.maxSteps ?? params.maxSteps) || 16)),
       maxWakeups: Math.max(1, Math.min(20, Number(spec?.maxWakeups) || DEFAULT_MAX_WAKEUPS)),
       endpoint: spec?.endpoint ?? params.endpoint,

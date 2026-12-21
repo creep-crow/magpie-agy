@@ -124,6 +124,23 @@ function normalizeWorkerDefinitions(rawWorkers) {
   });
 }
 
+function assertVerifyCommandAllowedForSwarm(allowShell, verifyCommand, workers) {
+  const topAllowShell = Boolean(allowShell);
+  const topVerify = typeof verifyCommand === "string" ? verifyCommand.trim() : "";
+  if (topVerify && !topAllowShell) {
+    throw new Error("'verifyCommand' requires 'allowShell: true'.");
+  }
+  for (let i = 0; i < workers.length; i++) {
+    const w = workers[i];
+    const workerAllowShell = w.allowShell !== undefined ? Boolean(w.allowShell) : topAllowShell;
+    const workerVerify = typeof w.verifyCommand === "string" ? w.verifyCommand.trim() : "";
+    if (workerVerify && !workerAllowShell) {
+      const label = w.name || `worker-${i + 1}`;
+      throw new Error(`Worker "${label}" specifies 'verifyCommand' but 'allowShell' is false.`);
+    }
+  }
+}
+
 function truncateText(text, maxChars) {
   if (typeof text !== "string") return text;
   if (text.length <= maxChars) return text;
@@ -1319,6 +1336,7 @@ class MagpieMcpServer {
 
     if (name === "magpie_swarm") {
       const workers = normalizeWorkerDefinitions(args.workers);
+      assertVerifyCommandAllowedForSwarm(args.allowShell, args.verifyCommand, workers);
       const swarmParams = {
         title: args.title,
         workers,
@@ -1618,6 +1636,7 @@ class MagpieMcpServer {
 
     if (name === "magpie_ui_start_swarm") {
       const workers = normalizeWorkerDefinitions(args.workers);
+      assertVerifyCommandAllowedForSwarm(args.allowShell, args.verifyCommand, workers);
       const { swarmId, snapshot } = await startMagpieSwarm(
         {
           title: args.title,
@@ -1756,6 +1775,16 @@ class MagpieMcpServer {
         throw new Error("'task' is required for magpie_agent_task.");
       }
       const isResume = Boolean(args.resumeAgentId && String(args.resumeAgentId).trim());
+      const resolvedAllowShell =
+        args.allowShell !== undefined
+          ? Boolean(args.allowShell)
+          : isResume
+            ? undefined
+            : false;
+      const trimmedVerifyCommand = typeof args.verifyCommand === "string" ? args.verifyCommand.trim() : "";
+      if (trimmedVerifyCommand && resolvedAllowShell === false) {
+        throw new Error("'verifyCommand' requires 'allowShell: true'.");
+      }
       const res = await runMagpieAgentTask(
         {
           task: args.task,
@@ -1775,12 +1804,7 @@ class MagpieMcpServer {
               : isResume
                 ? undefined
                 : false,
-          allowShell:
-            args.allowShell !== undefined
-              ? Boolean(args.allowShell)
-              : isResume
-                ? undefined
-                : false,
+          allowShell: resolvedAllowShell,
           verifyCommand: args.verifyCommand,
           maxSteps: args.maxSteps,
           reasoningEffort: args.reasoningEffort,

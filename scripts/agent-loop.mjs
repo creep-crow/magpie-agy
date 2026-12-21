@@ -1025,6 +1025,9 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
       : priorSession?.inheritWorkspaceRules !== false;
   const defaultEndpoint = params.endpoint || priorSession?.endpoint || "auto";
   const verifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
+  if (verifyCommand && !allowShell) {
+    throw new Error("'verifyCommand' requires 'allowShell: true'.");
+  }
   const defaultMaxSteps = Math.max(
     1,
     Math.min(MAX_ALLOWED_STEPS, Number(params.maxSteps) || DEFAULT_MAX_STEPS)
@@ -1168,6 +1171,9 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
           ? customCommand.trim()
           : verifyCommand;
       if (!cmd) return null;
+      if (!allowShell) {
+        throw new Error("'verifyCommand' requires 'allowShell: true'.");
+      }
       const vRes = await runBoundedShellCommand(cmd, workspaceRoot, 90, signal);
       tracker.verifyResult = { command: cmd, ...vRes };
       tracker.commandsRun.push({ command: cmd, exitCode: vRes.exitCode, durationMs: vRes.durationMs });
@@ -1287,6 +1293,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         if (!turn.toolCalls || turn.toolCalls.length === 0) {
           if (
             !skipAutoVerify() &&
+            allowShell &&
             verifyCommand &&
             (tracker.dirtySinceVerify || verifyAttempts === 0) &&
             verifyAttempts < 2 &&

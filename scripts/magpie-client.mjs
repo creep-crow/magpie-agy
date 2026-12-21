@@ -1,9 +1,11 @@
+import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import {
   getSessionsDir,
   isTosBlockedModel,
+  normalizeBlockedProviders,
   resolveRuntimeConfig
 } from "./config.mjs";
 import {
@@ -34,15 +36,69 @@ const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const MODEL_FRESH_TTL_MS = 60_000;   // 0ms hot hit without background fetch
 const MODEL_STALE_MAX_MS = 600_000;  // 0ms SWR hit + background refresh
 const MODEL_DISK_MAX_MS = 3_600_000; // 1h L2 disk cache for cold CLI/server startup
+const MAX_MODEL_CACHE_ENTRIES = 64;
 const PROTOCOL_FALLBACK_STATUSES = new Set([400, 404, 415, 501]);
 
-let modelCache = {
-  baseUrl: "",
-  fetchedAt: 0,
-  allowedModels: [],
-  blockedModels: []
-};
-let inflightModelsPromise = null;
+const modelCache = new Map();
+const inflightModelsPromises = new Map();
+
+function normalizeCacheBaseUrl(rawUrl) {
+  const trimmed = String(rawUrl || "").trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    let pathname = parsed.pathname.replace(/\/+$/, "");
+    if (pathname === "/v1" || pathname.endsWith("/v1")) {
+      pathname = pathname.slice(0, -3).replace(/\/+$/, "");
+    }
+    return `${parsed.origin}${pathname}`;
+  } catch {
+    return trimmed.replace(/\/+$/, "");
+  }
+}
+
+function computeApiKeyFingerprint(apiKey) {
+  const normalized = apiKey === undefined || apiKey === null ? "" : String(apiKey);
+  return crypto.createHash("sha256").update(normalized, "utf8").digest("hex");
+}
+
+function canonicalizeBlockedProviders(tosBlockedProviders) {
+  return JSON.stringify(normalizeBlockedProviders(tosBlockedProviders));
+}
+
+function getModelCacheKeys(cfg) {
+  const baseUrl = normalizeCacheBaseUrl(cfg?.baseUrl);
+  const apiKeyHash = computeApiKeyFingerprint(cfg?.apiKey);
+  const rawKey = `${baseUrl}\0${apiKeyHash}`;
+  const blockedKey = canonicalizeBlockedProviders(cfg?.tosBlockedProviders);
+  const partitionedKey = `${rawKey}\0${blockedKey}`;
+  return { baseUrl, apiKeyHash, rawKey, blockedKey, partitionedKey };
+}
+
+function getModelCacheEntry(partitionedKey) {
+  const entry = modelCache.get(partitionedKey);
+  if (!entry) return null;
+  // Refresh LRU recency
+  modelCache.delete(partitionedKey);
+  modelCache.set(partitionedKey, entry);
+  return entry;
+}
+
+function setModelCacheEntry(partitionedKey, entry) {
+  if (modelCache.has(partitionedKey)) {
+    modelCache.delete(partitionedKey);
+  }
+  modelCache.set(partitionedKey, entry);
+  while (modelCache.size > MAX_MODEL_CACHE_ENTRIES) {
+    const oldestKey = modelCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    modelCache.delete(oldestKey);
+  }
+}
+
+export function clearModelCache() {
+  modelCache.clear();
+}
 
 function partitionModels(rawList, tosBlockedProviders) {
   const allowedModels = [];
@@ -58,23 +114,32 @@ function partitionModels(rawList, tosBlockedProviders) {
   return { allowedModels, blockedModels };
 }
 
-function tryLoadDiskModelsSync(cfg) {
+function tryLoadDiskModelsSync(cfg, keys = getModelCacheKeys(cfg)) {
+  if (!cfg?.modelsCachePath) return false;
   try {
     const raw = JSON.parse(fs.readFileSync(cfg.modelsCachePath, "utf8"));
+    const savedAt = Number(raw?.savedAt || 0);
     if (
       raw &&
-      raw.baseUrl === cfg.baseUrl &&
+      typeof raw === "object" &&
+      !Array.isArray(raw) &&
+      normalizeCacheBaseUrl(raw.baseUrl) === keys.baseUrl &&
+      typeof raw.apiKeyFingerprint === "string" &&
+      raw.apiKeyFingerprint === keys.apiKeyHash &&
       Array.isArray(raw.data) &&
-      Date.now() - Number(raw.savedAt || 0) < MODEL_DISK_MAX_MS
+      Number.isFinite(savedAt) &&
+      savedAt > 0 &&
+      Date.now() - savedAt < MODEL_DISK_MAX_MS
     ) {
       const { allowedModels, blockedModels } = partitionModels(raw.data, cfg.tosBlockedProviders);
       if (allowedModels.length > 0) {
-        modelCache = {
-          baseUrl: cfg.baseUrl,
-          fetchedAt: Number(raw.savedAt),
+        setModelCacheEntry(keys.partitionedKey, {
+          baseUrl: keys.baseUrl,
+          apiKeyHash: keys.apiKeyHash,
+          fetchedAt: savedAt,
           allowedModels,
           blockedModels
-        };
+        });
         return true;
       }
     }
@@ -84,11 +149,13 @@ function tryLoadDiskModelsSync(cfg) {
   return false;
 }
 
-async function refreshModelsNetwork(cfg) {
-  if (inflightModelsPromise) return inflightModelsPromise;
+async function refreshModelsNetwork(cfg, keys = getModelCacheKeys(cfg)) {
+  const existing = inflightModelsPromises.get(keys.partitionedKey);
+  if (existing) return existing;
 
-  inflightModelsPromise = (async () => {
-    const payload = await requestJson(`${cfg.baseUrl}/v1/models`, {
+  const requestBaseUrl = keys.baseUrl || cfg.baseUrl;
+  const promise = (async () => {
+    const payload = await requestJson(`${requestBaseUrl}/v1/models`, {
       method: "GET",
       headers: cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {},
       timeoutMs: Math.min(cfg.timeoutMs, 10_000)
@@ -97,23 +164,28 @@ async function refreshModelsNetwork(cfg) {
     const { allowedModels, blockedModels } = partitionModels(rawList, cfg.tosBlockedProviders);
     const now = Date.now();
 
-    modelCache = {
-      baseUrl: cfg.baseUrl,
+    setModelCacheEntry(keys.partitionedKey, {
+      baseUrl: keys.baseUrl,
+      apiKeyHash: keys.apiKeyHash,
       fetchedAt: now,
       allowedModels,
       blockedModels
-    };
+    });
 
-    fsp
-      .mkdir(path.dirname(cfg.modelsCachePath), { recursive: true })
-      .then(() =>
-        fsp.writeFile(
-          cfg.modelsCachePath,
-          JSON.stringify({ baseUrl: cfg.baseUrl, savedAt: now, data: rawList }),
-          "utf8"
-        )
-      )
-      .catch(() => {});
+    if (cfg.modelsCachePath) {
+      const diskPayload = JSON.stringify({
+        baseUrl: keys.baseUrl,
+        apiKeyFingerprint: keys.apiKeyHash,
+        savedAt: now,
+        data: rawList
+      });
+      const tmpPath = `${cfg.modelsCachePath}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
+      fsp
+        .mkdir(path.dirname(cfg.modelsCachePath), { recursive: true })
+        .then(() => fsp.writeFile(tmpPath, diskPayload, "utf8"))
+        .then(() => fsp.rename(tmpPath, cfg.modelsCachePath))
+        .catch(() => fsp.rm(tmpPath, { force: true }).catch(() => {}));
+    }
 
     return {
       allowedModels,
@@ -123,47 +195,60 @@ async function refreshModelsNetwork(cfg) {
     };
   })();
 
+  inflightModelsPromises.set(keys.partitionedKey, promise);
   try {
-    return await inflightModelsPromise;
+    return await promise;
   } finally {
-    inflightModelsPromise = null;
+    if (inflightModelsPromises.get(keys.partitionedKey) === promise) {
+      inflightModelsPromises.delete(keys.partitionedKey);
+    }
   }
 }
 
 export async function fetchMagpieModels(options = {}) {
   const cfg = options.config || resolveRuntimeConfig(options.overrides || {});
+  const keys = getModelCacheKeys(cfg);
   const now = Date.now();
 
   if (!options.forceRefresh) {
-    if (modelCache.baseUrl !== cfg.baseUrl || modelCache.allowedModels.length === 0) {
-      tryLoadDiskModelsSync(cfg);
+    let entry = getModelCacheEntry(keys.partitionedKey);
+    if (entry && now - entry.fetchedAt >= MODEL_STALE_MAX_MS) {
+      modelCache.delete(keys.partitionedKey);
+      entry = null;
     }
 
-    if (modelCache.baseUrl === cfg.baseUrl && modelCache.allowedModels.length > 0) {
-      const age = now - modelCache.fetchedAt;
+    if (!entry || entry.allowedModels.length === 0) {
+      if (tryLoadDiskModelsSync(cfg, keys)) {
+        entry = getModelCacheEntry(keys.partitionedKey);
+      }
+    }
+
+    if (entry && entry.allowedModels.length > 0) {
+      const age = now - entry.fetchedAt;
       if (age < MODEL_FRESH_TTL_MS) {
         return {
-          allowedModels: modelCache.allowedModels,
-          blockedModels: modelCache.blockedModels,
+          allowedModels: entry.allowedModels,
+          blockedModels: entry.blockedModels,
           cached: true,
           cacheMode: "memory-fresh",
           baseUrl: cfg.baseUrl
         };
       }
       if (age < MODEL_STALE_MAX_MS) {
-        void refreshModelsNetwork(cfg).catch(() => {});
+        void refreshModelsNetwork(cfg, keys).catch(() => {});
         return {
-          allowedModels: modelCache.allowedModels,
-          blockedModels: modelCache.blockedModels,
+          allowedModels: entry.allowedModels,
+          blockedModels: entry.blockedModels,
           cached: true,
           cacheMode: "swr",
           baseUrl: cfg.baseUrl
         };
       }
+      modelCache.delete(keys.partitionedKey);
     }
   }
 
-  return refreshModelsNetwork(cfg);
+  return refreshModelsNetwork(cfg, keys);
 }
 
 /**
@@ -599,7 +684,8 @@ async function executeProtocolAttempt({
   baseNotes,
   maxTokens,
   temperature,
-  responseFormat
+  responseFormat,
+  signal
 }) {
   const startedAt = Date.now();
   const provider = modelMeta?.owned_by || String(modelId || "").split("/")[0] || "unknown";
@@ -624,6 +710,7 @@ async function executeProtocolAttempt({
       maxTokens,
       temperature,
       responseFormat,
+      signal,
       startedAt
     });
     return buildProtocolAttemptResult(res, { ...resultContext, protocolUsed: "responses" });
@@ -641,6 +728,7 @@ async function executeProtocolAttempt({
       maxTokens,
       temperature,
       responseFormat,
+      signal,
       startedAt
     });
     return buildProtocolAttemptResult(res, { ...resultContext, protocolUsed: "messages" });
@@ -670,7 +758,8 @@ async function executeProtocolAttempt({
       body,
       startedAt,
       timeoutMs: cfg.timeoutMs,
-      firstByteTimeoutMs
+      firstByteTimeoutMs,
+      signal
     });
 
     return buildProtocolAttemptResult(streamed, { ...resultContext, protocolUsed: "chat" });
@@ -680,7 +769,8 @@ async function executeProtocolAttempt({
     method: "POST",
     headers: authHeaders,
     body,
-    timeoutMs: cfg.timeoutMs
+    timeoutMs: cfg.timeoutMs,
+    signal
   });
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     throw new Error(
@@ -709,7 +799,8 @@ async function executeSingleAttempt({
   maxTokens,
   temperature,
   responseFormat,
-  endpoint
+  endpoint,
+  signal
 }) {
   if (
     isTosBlockedModel(modelId, cfg.tosBlockedProviders) ||
@@ -723,7 +814,8 @@ async function executeSingleAttempt({
   let effectiveMeta = modelMeta || null;
   if (!effectiveMeta) {
     const idLower = String(modelId || "").toLowerCase();
-    const pool = Array.isArray(allowedModels) && allowedModels.length > 0 ? allowedModels : modelCache.allowedModels;
+    const cachedPool = modelCache.get(getModelCacheKeys(cfg).partitionedKey)?.allowedModels || [];
+    const pool = Array.isArray(allowedModels) && allowedModels.length > 0 ? allowedModels : cachedPool;
     effectiveMeta = pool.find((m) => m?.id?.toLowerCase() === idLower) || null;
   }
 
@@ -749,7 +841,8 @@ async function executeSingleAttempt({
     baseNotes,
     maxTokens,
     temperature,
-    responseFormat
+    responseFormat,
+    signal
   };
 
   const provider = effectiveMeta?.owned_by || String(modelId || "").split("/")[0] || "unknown";
@@ -764,6 +857,9 @@ async function executeSingleAttempt({
       modelMeta: effectiveMeta,
       resolvedTier
     });
+    if (signal?.aborted || err?.name === "AbortError") {
+      throw attachFailedAttemptsToError(err, [failedRecord]);
+    }
     const status = Number(err?.status || 0);
     if (
       isAuto &&
@@ -801,6 +897,9 @@ export async function invokeMagpieRaw(options) {
   try {
     return await executeSingleAttempt({ ...options, cfg });
   } catch (err) {
+    if (options?.signal?.aborted || err?.name === "AbortError") {
+      throw err;
+    }
     const primaryFailedAttempts = Array.isArray(err?.failedAttempts) ? err.failedAttempts : [];
     if (cfg.autoFallback !== false && err?.retryable && Array.isArray(options.allowedModels)) {
       const alt = findFallbackCandidate(options.modelId, options.allowedModels);

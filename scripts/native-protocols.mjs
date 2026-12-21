@@ -487,6 +487,7 @@ export async function invokeResponsesEndpoint({
   maxTokens,
   temperature,
   responseFormat,
+  signal,
   startedAt = Date.now()
 }) {
   const url = `${cfg.baseUrl}/v1/responses`;
@@ -511,7 +512,8 @@ export async function invokeResponsesEndpoint({
       method: "POST",
       headers,
       body,
-      timeoutMs: cfg.timeoutMs
+      timeoutMs: cfg.timeoutMs,
+      signal
     });
     const latencyMs = Date.now() - startedAt;
     const parsed = finalizeResponsesTurn(
@@ -542,6 +544,7 @@ export async function invokeResponsesEndpoint({
       startedAt,
       timeoutMs: cfg.timeoutMs,
       firstByteTimeoutMs: Math.min(cfg.timeoutMs, 120_000),
+      signal,
       onEvent: ({ event, data: evt, done, markFirstContent }) => {
         if (done || !evt || typeof evt !== "object") return;
         const type = evt.type || event;
@@ -1096,6 +1099,7 @@ export async function invokeAnthropicMessagesEndpoint({
   maxTokens,
   temperature,
   responseFormat,
+  signal,
   startedAt = Date.now()
 }) {
   const url = `${cfg.baseUrl}/v1/messages`;
@@ -1123,7 +1127,8 @@ export async function invokeAnthropicMessagesEndpoint({
       method: "POST",
       headers,
       body,
-      timeoutMs: cfg.timeoutMs
+      timeoutMs: cfg.timeoutMs,
+      signal
     });
     const latencyMs = Date.now() - startedAt;
     const parsed = finalizeAnthropicTurn(
@@ -1152,6 +1157,7 @@ export async function invokeAnthropicMessagesEndpoint({
       startedAt,
       timeoutMs: cfg.timeoutMs,
       firstByteTimeoutMs: Math.min(cfg.timeoutMs, 120_000),
+      signal,
       onEvent: ({ event, data: evt, done, markFirstContent }) => {
         if (done || !evt || typeof evt !== "object") return;
         const type = evt.type || event;

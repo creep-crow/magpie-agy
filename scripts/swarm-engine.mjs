@@ -1395,6 +1395,42 @@ async function cleanupWorkerWorktreeOnStop(runtime, worker) {
   }
 }
 
+async function stopWorkerOnSwarmStop(
+  runtime,
+  worker,
+  { requireDrainTimeout = true, persist = true } = {}
+) {
+  const shouldCleanup = requireDrainTimeout
+    ? runtime._stopDrainTimedOut && runtime.cleanupWorktreesOnStop
+    : runtime.cleanupWorktreesOnStop;
+  if (shouldCleanup) {
+    await cleanupWorkerWorktreeOnStop(runtime, worker);
+  }
+  worker.status = "stopped";
+  if (persist) {
+    schedulePersist(runtime);
+  }
+}
+
+function wakeReworkRequesterIfWaiting(runtime, worker, wokePeers) {
+  if (!worker.reworkRequester) return;
+  const reqName = worker.reworkRequester;
+  worker.reworkRequester = null;
+  const requester = runtime.workerMap.get(reqName);
+  if (
+    requester &&
+    requester.status === "waiting" &&
+    !wokePeers.has(reqName) &&
+    requester.wakeups < requester.maxWakeups
+  ) {
+    const latestMsg = runtime.board[runtime.board.length - 1];
+    if (latestMsg) {
+      requester.inbox.push(latestMsg);
+      enqueueWorkerExecution(runtime, requester, "wakeup");
+    }
+  }
+}
+
 async function drainActiveWorkers(runtime, timeoutMs) {
   const pending = Array.from(runtime.activeWorkerPromises || []);
   if (pending.length === 0) {
@@ -1511,11 +1547,7 @@ async function executeWorkerJob(runtime, worker, reason) {
           effectiveWorkspace = wt.effectiveWorkdir || wt.worktreePath;
 
           if (isSwarmStopped(runtime)) {
-            if (runtime.cleanupWorktreesOnStop) {
-              await cleanupWorkerWorktreeOnStop(runtime, worker);
-            }
-            worker.status = "stopped";
-            schedulePersist(runtime);
+            await stopWorkerOnSwarmStop(runtime, worker, { requireDrainTimeout: false });
             return;
           }
           schedulePersist(runtime);
@@ -1554,11 +1586,7 @@ async function executeWorkerJob(runtime, worker, reason) {
     }
 
     if (isSwarmStopped(runtime)) {
-      if (runtime._stopDrainTimedOut && runtime.cleanupWorktreesOnStop) {
-        await cleanupWorkerWorktreeOnStop(runtime, worker);
-      }
-      worker.status = "stopped";
-      schedulePersist(runtime);
+      await stopWorkerOnSwarmStop(runtime, worker);
       return;
     }
 
@@ -1711,11 +1739,7 @@ async function executeWorkerJob(runtime, worker, reason) {
     syncActorStatsToWorker(worker, turnRes);
 
     if (turnRes.stopped || isSwarmStopped(runtime)) {
-      if (runtime._stopDrainTimedOut && runtime.cleanupWorktreesOnStop) {
-        await cleanupWorkerWorktreeOnStop(runtime, worker);
-      }
-      worker.status = "stopped";
-      schedulePersist(runtime);
+      await stopWorkerOnSwarmStop(runtime, worker);
       return;
     }
 
@@ -1731,11 +1755,7 @@ async function executeWorkerJob(runtime, worker, reason) {
     }
 
     if (isSwarmStopped(runtime)) {
-      if (runtime._stopDrainTimedOut && runtime.cleanupWorktreesOnStop) {
-        await cleanupWorkerWorktreeOnStop(runtime, worker);
-      }
-      worker.status = "stopped";
-      schedulePersist(runtime);
+      await stopWorkerOnSwarmStop(runtime, worker);
       return;
     }
 
@@ -1744,11 +1764,7 @@ async function executeWorkerJob(runtime, worker, reason) {
         await worker.actor.runVerification(null, runtime.abortController.signal);
         syncActorStatsToWorker(worker, worker.actor.getStats());
         if (isSwarmStopped(runtime)) {
-          if (runtime._stopDrainTimedOut && runtime.cleanupWorktreesOnStop) {
-            await cleanupWorkerWorktreeOnStop(runtime, worker);
-          }
-          worker.status = "stopped";
-          schedulePersist(runtime);
+          await stopWorkerOnSwarmStop(runtime, worker);
           return;
         }
       }
@@ -1776,32 +1792,12 @@ async function executeWorkerJob(runtime, worker, reason) {
     if (turnFlags.finishedViaTool) {
       await snapshotIsolatedWorker(runtime, worker);
       if (isSwarmStopped(runtime)) {
-        if (runtime._stopDrainTimedOut && runtime.cleanupWorktreesOnStop) {
-          await cleanupWorkerWorktreeOnStop(runtime, worker);
-        }
-        worker.status = "stopped";
-        schedulePersist(runtime);
+        await stopWorkerOnSwarmStop(runtime, worker);
         return;
       }
       worker.status = "done";
       // If this worker was doing rework for a waiting verifier and didn't explicitly mention it, wake the verifier back up!
-      if (worker.reworkRequester) {
-        const reqName = worker.reworkRequester;
-        worker.reworkRequester = null;
-        const requester = runtime.workerMap.get(reqName);
-        if (
-          requester &&
-          requester.status === "waiting" &&
-          !turnFlags.wokePeers.has(reqName) &&
-          requester.wakeups < requester.maxWakeups
-        ) {
-          const latestMsg = runtime.board[runtime.board.length - 1];
-          if (latestMsg) {
-            requester.inbox.push(latestMsg);
-            enqueueWorkerExecution(runtime, requester, "wakeup");
-          }
-        }
-      }
+      wakeReworkRequesterIfWaiting(runtime, worker, turnFlags.wokePeers);
     } else if (turnFlags.postedPeerRequest) {
       // Worker intentionally paused after sending a fix_request/handoff to an active peer
       worker.status = "waiting";
@@ -1814,11 +1810,7 @@ async function executeWorkerJob(runtime, worker, reason) {
       worker.lastSummary = turnRes.finalAnswer || worker.lastSummary || "Completed.";
       await snapshotIsolatedWorker(runtime, worker);
       if (isSwarmStopped(runtime)) {
-        if (runtime._stopDrainTimedOut && runtime.cleanupWorktreesOnStop) {
-          await cleanupWorkerWorktreeOnStop(runtime, worker);
-        }
-        worker.status = "stopped";
-        schedulePersist(runtime);
+        await stopWorkerOnSwarmStop(runtime, worker);
         return;
       }
       worker.status = "done";
@@ -1836,32 +1828,13 @@ async function executeWorkerJob(runtime, worker, reason) {
       }
 
       // Notify waiting rework requester if applicable
-      if (worker.reworkRequester) {
-        const reqName = worker.reworkRequester;
-        worker.reworkRequester = null;
-        const requester = runtime.workerMap.get(reqName);
-        if (
-          requester &&
-          requester.status === "waiting" &&
-          !turnFlags.wokePeers.has(reqName) &&
-          requester.wakeups < requester.maxWakeups
-        ) {
-          const latestMsg = runtime.board[runtime.board.length - 1];
-          if (latestMsg) {
-            requester.inbox.push(latestMsg);
-            enqueueWorkerExecution(runtime, requester, "wakeup");
-          }
-        }
-      }
+      wakeReworkRequesterIfWaiting(runtime, worker, turnFlags.wokePeers);
     }
 
     schedulePersist(runtime);
   } catch (err) {
     if (isSwarmStopped(runtime)) {
-      if (runtime._stopDrainTimedOut && runtime.cleanupWorktreesOnStop) {
-        await cleanupWorkerWorktreeOnStop(runtime, worker);
-      }
-      worker.status = "stopped";
+      await stopWorkerOnSwarmStop(runtime, worker, { persist: false });
     } else {
       worker.status = "failed";
       worker.error = err instanceof Error ? err.message : String(err);

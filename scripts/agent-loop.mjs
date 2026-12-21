@@ -1314,7 +1314,8 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
               reasoningEffort: params.reasoningEffort,
               serviceTier: params.serviceTier,
               maxTokens: params.maxTokens,
-              endpoint: turnEndpoint
+              endpoint: turnEndpoint,
+              signal
             }),
             signal
           );
@@ -1571,7 +1572,8 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
               messages,
               reasoningEffort: params.reasoningEffort,
               serviceTier: params.serviceTier,
-              endpoint: turnEndpoint
+              endpoint: turnEndpoint,
+              signal
             }),
             signal
           );

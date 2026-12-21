@@ -430,6 +430,9 @@ class MiniElement extends MiniNode {
       const sel = opts.find((o) => o.selected) || opts[0];
       return sel ? sel.value : "";
     }
+    if (this.tagName === "TEXTAREA") {
+      return this.textContent;
+    }
     return this._attrs.get("value") || "";
   }
 
@@ -534,6 +537,12 @@ class MiniElement extends MiniNode {
     return this.insertBefore(node, null);
   }
 
+  remove() {
+    if (this.parentNode) {
+      this.parentNode.removeChild(this);
+    }
+  }
+
   focus() {
     if (!this.isConnected || this.disabled) return;
     this.ownerDocument.activeElement = this;
@@ -570,6 +579,11 @@ class MiniElement extends MiniNode {
   }
 
   querySelectorAll(selector) {
+    const trimmed = String(selector || "").trim();
+    if (trimmed.startsWith(":scope >")) {
+      const childSelector = trimmed.slice(":scope >".length).trim();
+      return this.children.filter((child) => matchesSelector(child, childSelector));
+    }
     const out = [];
     const walk = (node) => {
       for (const child of node.childNodes) {
@@ -1172,6 +1186,123 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
       document.activeElement,
       newSwarmBtn,
       "Closing #launcher-drawer with Escape must return focus to #btn-new-swarm"
+    );
+
+    // -------------------------------------------------------------------------
+    // 4. Consecutive blank preset switches preserve original draft for Undo
+    //    (input custom tasks -> preset A -> preset B -> undo restores role,
+    //    dependsOn, and task content)
+    // -------------------------------------------------------------------------
+    newSwarmBtn.click();
+    assert.equal(
+      drawer.classList.contains("hidden"),
+      false,
+      "#launcher-drawer should reopen for preset-undo regression test"
+    );
+
+    const drawerForm = drawer.querySelector(".launch-form");
+    assert.ok(drawerForm, "Expected .launch-form inside #launcher-drawer");
+
+    let draftRows = drawerForm.querySelectorAll(".worker-draft-row");
+    assert.equal(draftRows.length, 2, "Default draft should start with 2 worker rows");
+
+    // Populate custom names, roles, dependencies, and tasks
+    draftRows[0].querySelector('[data-field="name"]').value = "lead";
+    draftRows[0].querySelector('[data-field="role"]').value = "researcher";
+    draftRows[0].querySelector('[data-field="dependsOn"]').value = "";
+    draftRows[0].querySelector('[data-field="task"]').value = "调研鉴权链路并输出改动方案";
+
+    draftRows[1].querySelector('[data-field="name"]').value = "auditor";
+    draftRows[1].querySelector('[data-field="role"]').value = "verifier";
+    draftRows[1].querySelector('[data-field="dependsOn"]').value = "lead";
+    draftRows[1].querySelector('[data-field="task"]').value = "核对 @lead 的方案并补充边界用例";
+
+    // Switch to Preset A (single blank worker) -> snapshots custom draft
+    const presetSingleBtn = drawerForm.querySelector('[data-action="preset-single"]');
+    const presetParallelBtn = drawerForm.querySelector('[data-action="preset-parallel"]');
+    assert.ok(presetSingleBtn && presetParallelBtn, "Expected preset buttons in launch form");
+
+    presetSingleBtn.click();
+    draftRows = drawerForm.querySelectorAll(".worker-draft-row");
+    assert.equal(draftRows.length, 1, "preset-single should replace draft with 1 worker");
+    assert.equal(
+      draftRows[0].querySelector('[data-field="task"]').value,
+      "",
+      "preset-single must leave task empty"
+    );
+    let undoBanner = drawerForm.querySelector(".preset-undo-banner");
+    assert.ok(undoBanner, "Undo banner must appear after replacing non-empty custom draft");
+    assert.ok(
+      undoBanner.textContent.includes("单 Worker"),
+      "Undo banner should mention Preset A label"
+    );
+
+    // Switch to Preset B (parallel blank workers) without clicking dismiss -> must keep original snapshot
+    presetParallelBtn.click();
+    draftRows = drawerForm.querySelectorAll(".worker-draft-row");
+    assert.equal(draftRows.length, 2, "preset-parallel should replace draft with 2 workers");
+    assert.equal(
+      draftRows[0].querySelector('[data-field="task"]').value,
+      "",
+      "preset-parallel worker 1 must leave task empty"
+    );
+    assert.equal(
+      draftRows[1].querySelector('[data-field="task"]').value,
+      "",
+      "preset-parallel worker 2 must leave task empty"
+    );
+    undoBanner = drawerForm.querySelector(".preset-undo-banner");
+    assert.ok(
+      undoBanner,
+      "Undo banner must remain available after switching consecutively to another blank preset"
+    );
+    assert.ok(
+      undoBanner.textContent.includes("并行调研"),
+      "Undo banner should update label to Preset B while keeping original snapshot"
+    );
+
+    // Click Undo -> original custom names, roles, dependencies, and tasks must all be restored
+    const undoBtn = drawerForm.querySelector('[data-action="undo-preset"]');
+    assert.ok(undoBtn, "Expected undo-preset button inside undo banner");
+    undoBtn.click();
+
+    draftRows = drawerForm.querySelectorAll(".worker-draft-row");
+    assert.equal(draftRows.length, 2, "Undo must restore original 2 custom workers");
+    assert.equal(draftRows[0].querySelector('[data-field="name"]').value, "lead");
+    assert.equal(draftRows[0].querySelector('[data-field="role"]').value, "researcher");
+    assert.equal(draftRows[0].querySelector('[data-field="dependsOn"]').value, "");
+    assert.equal(
+      draftRows[0].querySelector('[data-field="task"]').value,
+      "调研鉴权链路并输出改动方案"
+    );
+    assert.equal(draftRows[1].querySelector('[data-field="name"]').value, "auditor");
+    assert.equal(draftRows[1].querySelector('[data-field="role"]').value, "verifier");
+    assert.equal(draftRows[1].querySelector('[data-field="dependsOn"]').value, "lead");
+    assert.equal(
+      draftRows[1].querySelector('[data-field="task"]').value,
+      "核对 @lead 的方案并补充边界用例"
+    );
+    assert.equal(
+      drawerForm.querySelector(".preset-undo-banner"),
+      null,
+      "Undo banner must clear after restoring the original draft"
+    );
+
+    // Dismissing the banner explicitly should prevent later blank preset switches from resurrecting it
+    presetSingleBtn.click();
+    const dismissBtn = drawerForm.querySelector('[data-action="dismiss-preset-undo"]');
+    assert.ok(dismissBtn, "Expected dismiss-preset-undo button after switching preset");
+    dismissBtn.click();
+    assert.equal(
+      drawerForm.querySelector(".preset-undo-banner"),
+      null,
+      "Dismissing undo banner must hide it"
+    );
+    presetParallelBtn.click();
+    assert.equal(
+      drawerForm.querySelector(".preset-undo-banner"),
+      null,
+      "Switching between blank presets after explicit dismiss must not resurrect undo banner"
     );
   } finally {
     for (const id of timers) clearTimeout(id);

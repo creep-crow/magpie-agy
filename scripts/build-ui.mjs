@@ -575,13 +575,49 @@ input[type="checkbox"]:focus-visible {
   border-bottom-color: var(--bd-info);
 }
 
-/* Drawer */
+/* Slide-Over Drawer Overlay */
 .drawer-panel {
-  border-bottom: 1px solid var(--bd-1);
-  background: var(--bg-2);
-  padding: 12px;
-  max-height: 70vh;
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  display: flex;
+  justify-content: flex-end;
+  background: transparent;
+  padding: 0;
+  border: none;
+  max-height: none;
+  overflow: hidden;
+}
+
+.drawer-backdrop {
+  position: absolute;
+  inset: 0;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.drawer-sheet {
+  position: relative;
+  z-index: 1;
+  width: min(640px, 94vw);
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  border-radius: 0;
+  border: none;
+  border-left: 1px solid var(--bd-1);
+  background: var(--bg-1);
+  box-shadow: -8px 0 28px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+}
+
+.drawer-sheet .panel-card-head {
+  flex-shrink: 0;
+}
+
+.drawer-sheet .panel-card-body {
+  flex: 1 1 auto;
   overflow-y: auto;
+  min-height: 0;
 }
 
 .hidden {
@@ -1400,6 +1436,28 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   margin-bottom: 10px;
 }
 
+.preset-undo-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+  padding: 7px 10px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--bd-info);
+  background: var(--bg-info);
+  color: var(--tx-info);
+  font-size: 12px;
+}
+
+.preset-undo-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
 .worker-draft-list {
   display: flex;
   flex-direction: column;
@@ -1605,6 +1663,7 @@ const state = {
   lastFilterWorkerKey: "",
   lastFilterKindsKey: "",
   busyAction: null,
+  presetUndo: null,
   draft: {
     title: "",
     model: "",
@@ -1620,6 +1679,7 @@ const state = {
         dependsOn: "",
         verifyCommand: "",
         task: "",
+        taskPlaceholder: "",
       },
       {
         name: "verifier",
@@ -1628,6 +1688,7 @@ const state = {
         dependsOn: "author",
         verifyCommand: "",
         task: "",
+        taskPlaceholder: "",
       },
     ],
   },
@@ -2622,6 +2683,34 @@ async function openFileInAuxPane(filePath, baseDir) {
   }
 }
 
+function cloneDraft(draft) {
+  const d = draft || {};
+  return {
+    title: String(d.title || ""),
+    model: String(d.model || ""),
+    workspaceRoot: String(d.workspaceRoot || ""),
+    allowWrite: Boolean(d.allowWrite),
+    allowShell: Boolean(d.allowShell),
+    isolatedWorktree: Boolean(d.isolatedWorktree),
+    workers: Array.isArray(d.workers)
+      ? d.workers.map((w) => ({
+          name: String((w && w.name) || ""),
+          role: String((w && w.role) || "author"),
+          model: String((w && w.model) || ""),
+          dependsOn: String((w && w.dependsOn) || ""),
+          verifyCommand: String((w && w.verifyCommand) || ""),
+          task: String((w && w.task) || ""),
+          taskPlaceholder: String((w && w.taskPlaceholder) || ""),
+        }))
+      : [],
+  };
+}
+
+function hasNonEmptyUserTasks(draft) {
+  if (!draft || !Array.isArray(draft.workers)) return false;
+  return draft.workers.some((w) => w && String(w.task || "").trim().length > 0);
+}
+
 function clearLaunchFieldError(control) {
   if (!control) return;
   control.removeAttribute("aria-invalid");
@@ -2633,6 +2722,17 @@ function clearLaunchFieldError(control) {
       errEl.classList.add("hidden");
     }
     control.removeAttribute("aria-describedby");
+  }
+  const formRoot = control.closest ? control.closest(".launch-form") : null;
+  if (formRoot) {
+    const remaining = formRoot.querySelectorAll('[aria-invalid="true"]').length;
+    if (remaining === 0) {
+      const summary = formRoot.querySelector(".form-error-summary");
+      if (summary && summary.getAttribute("data-has-fieldless") !== "true") {
+        summary.innerHTML = "";
+        summary.classList.remove("has-errors");
+      }
+    }
   }
 }
 
@@ -2649,6 +2749,7 @@ function clearLaunchValidation(formRoot) {
   if (summary) {
     summary.innerHTML = "";
     summary.classList.remove("has-errors");
+    summary.removeAttribute("data-has-fieldless");
   }
 }
 
@@ -2659,6 +2760,7 @@ function applyLaunchValidation(formRoot, errors) {
   let firstInvalidControl = null;
   const boundFields = new Set();
   const summaryItems = [];
+  let hasFieldless = false;
 
   for (const err of errors) {
     if (err.fieldId) {
@@ -2685,6 +2787,7 @@ function applyLaunchValidation(formRoot, errors) {
           "</a></li>"
       );
     } else {
+      hasFieldless = true;
       summaryItems.push("<li>" + escapeHtml(err.message) + "</li>");
     }
   }
@@ -2692,6 +2795,11 @@ function applyLaunchValidation(formRoot, errors) {
   const summary = formRoot.querySelector(".form-error-summary");
   if (summary) {
     summary.classList.add("has-errors");
+    if (hasFieldless) {
+      summary.setAttribute("data-has-fieldless", "true");
+    } else {
+      summary.removeAttribute("data-has-fieldless");
+    }
     summary.innerHTML =
       '<div class="form-error-summary-title">请修正以下 ' +
       errors.length +
@@ -2701,22 +2809,35 @@ function applyLaunchValidation(formRoot, errors) {
   }
 
   if (firstInvalidControl) {
+    if (typeof firstInvalidControl.scrollIntoView === "function") {
+      firstInvalidControl.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
     firstInvalidControl.focus();
   }
 }
 
-async function handleLaunchSwarm(formRoot) {
-  syncDraftFromForm(formRoot);
-  const scope = (formRoot && formRoot.getAttribute("data-launch-scope")) || "idle";
-  const d = state.draft;
+function validateDraft(draft, scope) {
+  const d = draft || { workers: [] };
+  const workersList = Array.isArray(d.workers) ? d.workers : [];
   const cleanedWorkers = [];
-  const nameSet = new Set();
+  const byName = new Map();
   const errors = [];
+  const depErrorFields = new Set();
 
-  for (let i = 0; i < d.workers.length; i++) {
-    const w = d.workers[i];
+  if (workersList.length === 0) {
+    errors.push({
+      fieldId: null,
+      message: "请至少添加 1 个 Worker。",
+    });
+    return { ok: false, errors, workers: [] };
+  }
+
+  const parsedEntries = [];
+  for (let i = 0; i < workersList.length; i++) {
+    const w = workersList[i] || {};
     const name = String(w.name || "").trim();
     const task = String(w.task || "").trim();
+    let nameValid = true;
     let workerValid = true;
 
     if (!name) {
@@ -2724,21 +2845,22 @@ async function handleLaunchSwarm(formRoot) {
         fieldId: getLaunchFieldId(scope, "name", i),
         message: "第 " + (i + 1) + " 个 Worker 缺少名称。",
       });
+      nameValid = false;
       workerValid = false;
     } else if (!/^[a-zA-Z0-9_-]+$/.test(name)) {
       errors.push({
         fieldId: getLaunchFieldId(scope, "name", i),
         message: "Worker 名称 '" + name + "' 无效（仅支持字母、数字、-、_）。",
       });
+      nameValid = false;
       workerValid = false;
-    } else if (nameSet.has(name)) {
+    } else if (byName.has(name)) {
       errors.push({
         fieldId: getLaunchFieldId(scope, "name", i),
         message: "Worker 名称重复：" + name,
       });
+      nameValid = false;
       workerValid = false;
-    } else {
-      nameSet.add(name);
     }
 
     if (!task) {
@@ -2753,66 +2875,114 @@ async function handleLaunchSwarm(formRoot) {
       .split(",")
       .map((s) => s.trim().replace(/^@/, ""))
       .filter(Boolean);
+
+    const entry = { idx: i, name, nameValid, deps };
+    parsedEntries.push(entry);
+    if (nameValid) {
+      byName.set(name, entry);
+    }
+
     const spec = {
       name,
       role: w.role || "author",
       task,
-      _idx: i,
     };
-    if (w.model && w.model.trim()) spec.model = w.model.trim();
+    if (w.model && String(w.model).trim()) spec.model = String(w.model).trim();
     if (deps.length > 0) spec.dependsOn = deps;
-    if (w.verifyCommand && w.verifyCommand.trim()) {
-      spec.verifyCommand = w.verifyCommand.trim();
+    if (w.verifyCommand && String(w.verifyCommand).trim()) {
+      spec.verifyCommand = String(w.verifyCommand).trim();
     }
     if (workerValid) {
       cleanedWorkers.push(spec);
     }
   }
 
-  if (d.workers.length === 0) {
-    errors.push({
-      fieldId: null,
-      message: "请至少添加 1 个 Worker。",
-    });
-  }
-
-  // Validate dependsOn references
-  for (let i = 0; i < d.workers.length; i++) {
-    const w = d.workers[i];
-    const name = String(w.name || "").trim();
-    const deps = String(w.dependsOn || "")
-      .split(",")
-      .map((s) => s.trim().replace(/^@/, ""))
-      .filter(Boolean);
-    for (const dep of deps) {
-      if (name && dep === name) {
+  // Validate dependsOn references (self-dependency and unknown dependency)
+  for (const entry of parsedEntries) {
+    const depFieldId = getLaunchFieldId(scope, "dependsOn", entry.idx);
+    for (const dep of entry.deps) {
+      if (entry.name && dep === entry.name) {
         errors.push({
-          fieldId: getLaunchFieldId(scope, "dependsOn", i),
-          message: "Worker @" + name + " 不能依赖自身。",
+          fieldId: depFieldId,
+          message: "Worker @" + entry.name + " 不能依赖自身。",
         });
+        depErrorFields.add(depFieldId);
         break;
       }
-      if (!nameSet.has(dep)) {
+      if (!byName.has(dep)) {
         errors.push({
-          fieldId: getLaunchFieldId(scope, "dependsOn", i),
-          message: "@" + (name || "Worker " + (i + 1)) + " 引用了未知的依赖 @" + dep,
+          fieldId: depFieldId,
+          message: "@" + (entry.name || "Worker " + (entry.idx + 1)) + " 引用了未知的依赖 @" + dep,
         });
+        depErrorFields.add(depFieldId);
         break;
       }
     }
   }
 
-  if (errors.length > 0) {
-    applyLaunchValidation(formRoot, errors);
+  // DFS multi-node DAG cycle detection matching scripts/swarm-engine.mjs validateAndPhaseDag
+  const visitState = new Map(); // 0=unvisited, 1=visiting, 2=visited
+  function visit(name, stack) {
+    const st = visitState.get(name) || 0;
+    if (st === 1) {
+      const cycleStart = stack.indexOf(name);
+      const cyclePath = [...stack.slice(cycleStart), name].join(" -> ");
+      const closingName = stack.length > 0 ? stack[stack.length - 1] : name;
+      const targetEntry = byName.get(closingName) || byName.get(name);
+      if (targetEntry) {
+        const depFieldId = getLaunchFieldId(scope, "dependsOn", targetEntry.idx);
+        if (!depErrorFields.has(depFieldId)) {
+          depErrorFields.add(depFieldId);
+          errors.push({
+            fieldId: depFieldId,
+            message: "检测到 Worker 依赖循环：" + cyclePath + "（请移除其中一个依赖以打破循环）。",
+          });
+        }
+      }
+      return;
+    }
+    if (st === 2) {
+      return;
+    }
+
+    visitState.set(name, 1);
+    const entry = byName.get(name);
+    if (entry) {
+      const nextStack = [...stack, name];
+      for (const dep of entry.deps) {
+        if (dep === name || !byName.has(dep)) continue;
+        visit(dep, nextStack);
+      }
+    }
+    visitState.set(name, 2);
+  }
+
+  for (const name of byName.keys()) {
+    if ((visitState.get(name) || 0) === 0) {
+      visit(name, []);
+    }
+  }
+
+  return {
+    ok: errors.length === 0,
+    errors,
+    workers: errors.length === 0 ? cleanedWorkers : [],
+  };
+}
+
+async function handleLaunchSwarm(formRoot) {
+  syncDraftFromForm(formRoot);
+  const scope = (formRoot && formRoot.getAttribute("data-launch-scope")) || "idle";
+  const d = state.draft;
+  const validation = validateDraft(d, scope);
+
+  if (!validation.ok) {
+    applyLaunchValidation(formRoot, validation.errors);
     return;
   }
 
   clearLaunchValidation(formRoot);
-  const finalWorkers = cleanedWorkers.map((spec) => {
-    const copy = Object.assign({}, spec);
-    delete copy._idx;
-    return copy;
-  });
+  const finalWorkers = validation.workers;
 
   const payload = {
     title: d.title.trim() || "Magpie 蜂群（" + finalWorkers.length + " 个 Worker）",
@@ -2827,13 +2997,14 @@ async function handleLaunchSwarm(formRoot) {
   }
 
   state.busyAction = "launch";
-  renderLauncherPanels();
+  renderLauncherPanels({ busyOnly: true });
   try {
     const res = await callServerToolSafe("magpie_ui_start_swarm", payload);
     if (res && res.isError) {
       showToast(extractTextFromResult(res) || "启动蜂群失败", "danger");
       return;
     }
+    state.presetUndo = null;
     state.drawerOpen = false;
     if (res && res.structuredContent) {
       applyStructuredData(res.structuredContent);
@@ -2843,7 +3014,7 @@ async function handleLaunchSwarm(formRoot) {
     showToast("启动失败：" + err.message, "danger");
   } finally {
     state.busyAction = null;
-    renderLauncherPanels();
+    renderLauncherPanels({ busyOnly: true });
   }
 }
 
@@ -4017,6 +4188,26 @@ function renderFormField(opts) {
   );
 }
 
+function getWorkerTaskPlaceholder(w) {
+  if (w && w.taskPlaceholder) return String(w.taskPlaceholder);
+  return "给 @" + ((w && w.name) || "worker") + " 的任务说明（明确负责的文件与完成标准）";
+}
+
+function renderPresetUndoBannerHtml() {
+  if (!state.presetUndo) return "";
+  return (
+    '<div class="preset-undo-banner" role="status" aria-live="polite">' +
+    "<span>已切换为「" +
+    escapeHtml(state.presetUndo.presetLabel) +
+    "」模板，已暂存之前的自定义任务草稿。</span>" +
+    '<span class="preset-undo-actions">' +
+    '<button type="button" class="btn btn-sm" data-action="undo-preset">撤销恢复草稿</button>' +
+    '<button type="button" class="btn btn-sm btn-ghost" data-action="dismiss-preset-undo">忽略</button>' +
+    "</span>" +
+    "</div>"
+  );
+}
+
 function renderWorkerFieldset(scope, w, idx, totalWorkers, listId) {
   const nameId = getLaunchFieldId(scope, "name", idx);
   const roleId = getLaunchFieldId(scope, "role", idx);
@@ -4025,10 +4216,13 @@ function renderWorkerFieldset(scope, w, idx, totalWorkers, listId) {
   const taskId = getLaunchFieldId(scope, "task", idx);
   const verifyId = getLaunchFieldId(scope, "verifyCommand", idx);
   const workerLabel = "Worker " + (idx + 1) + (w.name ? " (@" + w.name + ")" : "");
+  const taskPh = getWorkerTaskPlaceholder(w);
 
   return (
     '<fieldset class="worker-draft-row" data-draft-idx="' +
     idx +
+    '" data-task-placeholder="' +
+    escapeHtml(w.taskPlaceholder || "") +
     '">' +
     '<legend class="worker-draft-legend">' +
     escapeHtml(workerLabel) +
@@ -4098,9 +4292,9 @@ function renderWorkerFieldset(scope, w, idx, totalWorkers, listId) {
       controlHtml:
         '<textarea id="' +
         escapeHtml(taskId) +
-        '" class="textarea" data-field="task" placeholder="给 @' +
-        escapeHtml(w.name || "worker") +
-        ' 的任务说明（明确负责的文件与完成标准）">' +
+        '" class="textarea" data-field="task" placeholder="' +
+        escapeHtml(taskPh) +
+        '">' +
         escapeHtml(w.task) +
         "</textarea>",
     }) +
@@ -4156,6 +4350,9 @@ function buildLaunchFormHtml(scope) {
     '<button type="button" class="btn btn-sm" data-action="preset-dag">开发 &#8594; 验收 DAG</button>' +
     '<button type="button" class="btn btn-sm" data-action="preset-parallel">并行调研</button>' +
     '<button type="button" class="btn btn-sm" data-action="preset-single">单 Worker</button>' +
+    "</div>" +
+    '<div class="preset-undo-slot">' +
+    renderPresetUndoBannerHtml() +
     "</div>" +
     '<div class="form-grid">' +
     renderFormField({
@@ -4258,31 +4455,227 @@ function syncDraftFromForm(formRoot) {
         dependsOn: (row.querySelector('[data-field="dependsOn"]') || {}).value || "",
         task: (row.querySelector('[data-field="task"]') || {}).value || "",
         verifyCommand: (row.querySelector('[data-field="verifyCommand"]') || {}).value || "",
+        taskPlaceholder: row.getAttribute("data-task-placeholder") || "",
       });
     });
     state.draft.workers = nextWorkers;
   }
 }
 
-function renderLauncherPanels() {
+function patchWorkerRowElement(rowEl, scope, w, idx, totalWorkers, listId, forceSyncValues) {
+  rowEl.setAttribute("data-draft-idx", String(idx));
+  rowEl.setAttribute("data-task-placeholder", w.taskPlaceholder || "");
+  const legend = rowEl.querySelector(".worker-draft-legend");
+  if (legend) {
+    legend.textContent = "Worker " + (idx + 1) + (w.name ? " (@" + w.name + ")" : "");
+  }
+
+  const fieldNames = ["name", "role", "model", "dependsOn", "task", "verifyCommand"];
+  for (const fieldName of fieldNames) {
+    const control = rowEl.querySelector('[data-field="' + fieldName + '"]');
+    if (!control) continue;
+    const newId = getLaunchFieldId(scope, fieldName, idx);
+    const newErrId = getLaunchErrorId(newId);
+    const fieldWrap = control.closest(".field");
+    if (fieldWrap) {
+      const label = fieldWrap.querySelector("label");
+      if (label) label.setAttribute("for", newId);
+      const errEl = fieldWrap.querySelector(".field-error");
+      if (errEl) errEl.id = newErrId;
+    }
+    control.id = newId;
+    if (control.getAttribute("aria-invalid") === "true") {
+      control.setAttribute("aria-describedby", newErrId);
+    }
+    if (fieldName === "model") {
+      control.setAttribute("list", listId);
+    }
+    if (fieldName === "task") {
+      control.placeholder = getWorkerTaskPlaceholder(w);
+    }
+    if (forceSyncValues || document.activeElement !== control) {
+      const nextVal = fieldName === "role" ? w.role || "author" : String(w[fieldName] || "");
+      if (control.value !== nextVal) {
+        control.value = nextVal;
+      }
+    }
+  }
+
+  const removeBtn = rowEl.querySelector('[data-action="remove-worker"]');
+  if (removeBtn) {
+    removeBtn.setAttribute("data-idx", String(idx));
+    removeBtn.setAttribute("aria-label", "移除 Worker " + (idx + 1));
+    removeBtn.disabled = totalWorkers <= 1;
+  }
+}
+
+function patchLaunchForm(formRoot, scope, opts) {
+  if (!formRoot) return;
+  const o = opts || {};
+  const d = state.draft;
+  const listId = "magpie-models-" + scope;
+
+  // 1. Submit button busy / disabled state in place
+  const submitBtn = formRoot.querySelector('[data-action="submit-launch"]');
+  if (submitBtn) {
+    const launching = state.busyAction === "launch";
+    submitBtn.disabled = launching || !state.canCallTools;
+    submitBtn.textContent = launching ? "启动中..." : "启动蜂群";
+  }
+
+  // 2. Preset undo banner in place
+  const undoSlot = formRoot.querySelector(".preset-undo-slot");
+  if (undoSlot) {
+    const nextUndoHtml = renderPresetUndoBannerHtml();
+    if (undoSlot.innerHTML !== nextUndoHtml) {
+      undoSlot.innerHTML = nextUndoHtml;
+    }
+  }
+
+  if (o.busyOnly) return;
+
+  // 3. Dynamic datalist / placeholders
+  syncLaunchFormDynamicHints(formRoot, scope);
+
+  // 4. Optional top-level field sync
+  if (o.syncTopFields) {
+    const topFields = [
+      ["title", d.title],
+      ["model", d.model],
+      ["workspaceRoot", d.workspaceRoot],
+    ];
+    for (const [key, val] of topFields) {
+      const el = formRoot.querySelector('[data-top-field="' + key + '"]');
+      if (el && (o.forceSyncValues || document.activeElement !== el)) {
+        const strVal = String(val || "");
+        if (el.value !== strVal) el.value = strVal;
+      }
+    }
+    const topChecks = [
+      ["allowWrite", d.allowWrite],
+      ["allowShell", d.allowShell],
+      ["isolatedWorktree", d.isolatedWorktree],
+    ];
+    for (const [key, val] of topChecks) {
+      const el = formRoot.querySelector('[data-top-check="' + key + '"]');
+      if (el) el.checked = Boolean(val);
+    }
+  }
+
+  // 5. Reconcile worker rows in place
+  const listEl = formRoot.querySelector(".worker-draft-list");
+  if (!listEl) return;
+  const existingRows = Array.from(listEl.querySelectorAll(":scope > .worker-draft-row"));
+  if (!o.syncWorkers && existingRows.length === d.workers.length) return;
+
+  const total = d.workers.length;
+  const sharedCount = Math.min(existingRows.length, total);
+  for (let i = 0; i < sharedCount; i++) {
+    patchWorkerRowElement(existingRows[i], scope, d.workers[i], i, total, listId, Boolean(o.forceSyncValues));
+  }
+  if (total > existingRows.length) {
+    for (let i = existingRows.length; i < total; i++) {
+      const temp = document.createElement("div");
+      temp.innerHTML = renderWorkerFieldset(scope, d.workers[i], i, total, listId);
+      if (temp.firstElementChild) {
+        listEl.appendChild(temp.firstElementChild);
+      }
+    }
+  } else if (existingRows.length > total) {
+    for (let i = existingRows.length - 1; i >= total; i--) {
+      existingRows[i].remove();
+    }
+  }
+}
+
+function appendWorkerRowInPlace(formRoot, scope, worker) {
+  const listEl = formRoot && formRoot.querySelector(".worker-draft-list");
+  if (!listEl) {
+    renderLauncherPanels({ syncWorkers: true });
+    return;
+  }
+  const listId = "magpie-models-" + scope;
+  const total = state.draft.workers.length;
+  const idx = total - 1;
+
+  // Update remove button disabled state on existing rows without touching inputs
+  listEl.querySelectorAll(":scope > .worker-draft-row").forEach((rowEl) => {
+    const removeBtn = rowEl.querySelector('[data-action="remove-worker"]');
+    if (removeBtn) removeBtn.disabled = total <= 1;
+  });
+
+  const temp = document.createElement("div");
+  temp.innerHTML = renderWorkerFieldset(scope, worker, idx, total, listId);
+  if (temp.firstElementChild) {
+    listEl.appendChild(temp.firstElementChild);
+  }
+}
+
+function removeWorkerRowInPlace(formRoot, scope, idx) {
+  const listEl = formRoot && formRoot.querySelector(".worker-draft-list");
+  if (!listEl) {
+    renderLauncherPanels({ syncWorkers: true });
+    return;
+  }
+  const rows = Array.from(listEl.querySelectorAll(":scope > .worker-draft-row"));
+  const targetRow = rows[idx];
+  const hadFocusInRemoved = targetRow && targetRow.contains(document.activeElement);
+  if (targetRow) {
+    targetRow.remove();
+  }
+
+  const remainingRows = Array.from(listEl.querySelectorAll(":scope > .worker-draft-row"));
+  const total = state.draft.workers.length;
+  const listId = "magpie-models-" + scope;
+  for (let i = 0; i < remainingRows.length && i < total; i++) {
+    patchWorkerRowElement(remainingRows[i], scope, state.draft.workers[i], i, total, listId, false);
+  }
+
+  if (hadFocusInRemoved) {
+    const nextIdx = Math.min(idx, remainingRows.length - 1);
+    const focusTarget =
+      (remainingRows[nextIdx] && remainingRows[nextIdx].querySelector('[data-field="name"]')) ||
+      formRoot.querySelector('[data-action="add-worker"]');
+    if (focusTarget) focusTarget.focus();
+  }
+}
+
+function buildDrawerShellHtml() {
+  return (
+    '<div class="drawer-backdrop" data-action="close-drawer" aria-hidden="true"></div>' +
+    '<section class="drawer-sheet panel-card" aria-labelledby="launcher-drawer-title">' +
+    '<div class="panel-card-head"><h2 id="launcher-drawer-title" class="panel-card-title">新建 Magpie 蜂群</h2>' +
+    '<button type="button" class="btn btn-sm btn-ghost" data-action="close-drawer">关闭</button></div>' +
+    '<div class="panel-card-body">' +
+    buildLaunchFormHtml("drawer") +
+    "</div></section>"
+  );
+}
+
+function renderLauncherPanels(opts) {
+  const o = opts || {};
   const drawer = document.getElementById("launcher-drawer");
   if (drawer) {
     const showDrawer = Boolean(state.drawerOpen && state.activeSwarm);
     drawer.classList.toggle("hidden", !showDrawer);
     if (showDrawer) {
-      drawer.innerHTML =
-        '<section class="panel-card" aria-labelledby="launcher-drawer-title">' +
-        '<div class="panel-card-head"><h2 id="launcher-drawer-title" class="panel-card-title">新建 Magpie 蜂群</h2>' +
-        '<button type="button" class="btn btn-sm btn-ghost" data-action="close-drawer">关闭</button></div>' +
-        '<div class="panel-card-body">' +
-        buildLaunchFormHtml("drawer") +
-        "</div></section>";
+      const existingForm = drawer.querySelector(".launch-form");
+      if (!existingForm) {
+        drawer.innerHTML = buildDrawerShellHtml();
+      } else {
+        patchLaunchForm(existingForm, "drawer", o);
+      }
     }
   }
 
   const idleLaunch = document.getElementById("idle-launch-body");
   if (idleLaunch && !state.activeSwarm) {
-    idleLaunch.innerHTML = buildLaunchFormHtml("idle");
+    const existingForm = idleLaunch.querySelector(".launch-form");
+    if (!existingForm) {
+      idleLaunch.innerHTML = buildLaunchFormHtml("idle");
+    } else {
+      patchLaunchForm(existingForm, "idle", o);
+    }
   }
 }
 
@@ -4305,7 +4698,7 @@ function focusFirstControl(root) {
 function openLauncherDrawer() {
   state.drawerOpen = true;
   renderHeader();
-  renderLauncherPanels();
+  renderLauncherPanels({ syncTopFields: true, syncWorkers: true, forceSyncValues: true });
   const drawer = document.getElementById("launcher-drawer");
   if (drawer && !drawer.classList.contains("hidden")) {
     if (!focusFirstControl(drawer)) {
@@ -4584,12 +4977,14 @@ function wireEvents() {
     chatBtn.addEventListener("click", handleSendSummaryToChat);
   }
 
-  document.addEventListener("input", (ev) => {
+  const handleLaunchFieldEdit = (ev) => {
     const target = ev.target;
     if (target && target.closest && target.closest(".launch-form") && target.getAttribute("aria-invalid") === "true") {
       clearLaunchFieldError(target);
     }
-  });
+  };
+  document.addEventListener("input", handleLaunchFieldEdit);
+  document.addEventListener("change", handleLaunchFieldEdit);
 
   document.addEventListener("click", (ev) => {
     const focusLink = ev.target.closest("a[data-focus-target]");
@@ -4660,87 +5055,130 @@ function wireEvents() {
 
     const formRoot = btn.closest(".launch-form");
     if (formRoot) {
+      const scope = formRoot.getAttribute("data-launch-scope") || "idle";
       if (action === "add-worker") {
         syncDraftFromForm(formRoot);
-        state.draft.workers.push({
+        const nextWorker = {
           name: "worker-" + (state.draft.workers.length + 1),
           role: "author",
           model: "",
           dependsOn: "",
           verifyCommand: "",
           task: "",
-        });
-        renderLauncherPanels();
+          taskPlaceholder: "",
+        };
+        state.draft.workers.push(nextWorker);
+        appendWorkerRowInPlace(formRoot, scope, nextWorker);
         return;
       }
       if (action === "remove-worker") {
         syncDraftFromForm(formRoot);
         const idx = Number(btn.getAttribute("data-idx"));
-        if (state.draft.workers.length > 1 && idx >= 0) {
+        if (state.draft.workers.length > 1 && idx >= 0 && idx < state.draft.workers.length) {
           state.draft.workers.splice(idx, 1);
-          renderLauncherPanels();
+          removeWorkerRowInPlace(formRoot, scope, idx);
         }
         return;
       }
-      if (action === "preset-dag") {
+      if (action === "preset-dag" || action === "preset-parallel" || action === "preset-single") {
         syncDraftFromForm(formRoot);
-        state.draft.workers = [
-          {
-            name: "author",
-            role: "author",
-            model: "",
-            dependsOn: "",
-            verifyCommand: "",
-            task: "按需求完成代码修改，完成后在留言板向 @verifier 发送简明交接说明。",
+        const presetConfigs = {
+          "preset-dag": {
+            label: "开发 → 验收 DAG",
+            workers: [
+              {
+                name: "author",
+                role: "author",
+                model: "",
+                dependsOn: "",
+                verifyCommand: "",
+                task: "",
+                taskPlaceholder: "例如：按需求完成代码修改，完成后在留言板向 @verifier 发送简明交接说明。",
+              },
+              {
+                name: "verifier",
+                role: "verifier",
+                model: "",
+                dependsOn: "author",
+                verifyCommand: "",
+                task: "",
+                taskPlaceholder: "例如：审查 @author 的改动并验证正确性；如发现问题请向 @author 发送返工要求（fix_request），确认无误后调用 finish_task。",
+              },
+            ],
           },
-          {
-            name: "verifier",
-            role: "verifier",
-            model: "",
-            dependsOn: "author",
-            verifyCommand: "",
-            task: "审查 @author 的改动并验证正确性；如发现问题请向 @author 发送返工要求（fix_request），确认无误后调用 finish_task。",
+          "preset-parallel": {
+            label: "并行调研",
+            workers: [
+              {
+                name: "analyst-a",
+                role: "researcher",
+                model: "",
+                dependsOn: "",
+                verifyCommand: "",
+                task: "",
+                taskPlaceholder: "例如：检查工作区内的架构设计、接口契约与边界条件，并将关键结论发布到留言板。",
+              },
+              {
+                name: "analyst-b",
+                role: "researcher",
+                model: "",
+                dependsOn: "",
+                verifyCommand: "",
+                task: "",
+                taskPlaceholder: "例如：审计工作区内的错误处理、性能瓶颈与测试覆盖率，并与 @analyst-a 交叉核对。",
+              },
+            ],
           },
-        ];
-        renderLauncherPanels();
+          "preset-single": {
+            label: "单 Worker",
+            workers: [
+              {
+                name: "worker",
+                role: "author",
+                model: "",
+                dependsOn: "",
+                verifyCommand: "",
+                task: "",
+                taskPlaceholder: "例如：描述该 Worker 负责的文件、改动目标与完成标准。",
+              },
+            ],
+          },
+        };
+        const chosen = presetConfigs[action];
+        if (hasNonEmptyUserTasks(state.draft)) {
+          state.presetUndo = {
+            presetLabel: chosen.label,
+            snapshot: cloneDraft(state.draft),
+          };
+        } else if (state.presetUndo && state.presetUndo.snapshot) {
+          state.presetUndo = {
+            presetLabel: chosen.label,
+            snapshot: state.presetUndo.snapshot,
+          };
+        } else {
+          state.presetUndo = null;
+        }
+        state.draft.workers = chosen.workers;
+        clearLaunchValidation(formRoot);
+        patchLaunchForm(formRoot, scope, { syncWorkers: true, forceSyncValues: true });
         return;
       }
-      if (action === "preset-parallel") {
-        syncDraftFromForm(formRoot);
-        state.draft.workers = [
-          {
-            name: "analyst-a",
-            role: "researcher",
-            model: "",
-            dependsOn: "",
-            verifyCommand: "",
-            task: "检查工作区内的架构设计、接口契约与边界条件，并将关键结论发布到留言板。",
-          },
-          {
-            name: "analyst-b",
-            role: "researcher",
-            model: "",
-            dependsOn: "",
-            verifyCommand: "",
-            task: "审计工作区内的错误处理、性能瓶颈与测试覆盖率，并与 @analyst-a 交叉核对。",
-          },
-        ];
-        renderLauncherPanels();
+      if (action === "undo-preset") {
+        if (state.presetUndo && state.presetUndo.snapshot) {
+          state.draft = cloneDraft(state.presetUndo.snapshot);
+          state.presetUndo = null;
+          clearLaunchValidation(formRoot);
+          patchLaunchForm(formRoot, scope, {
+            syncTopFields: true,
+            syncWorkers: true,
+            forceSyncValues: true,
+          });
+        }
         return;
       }
-      if (action === "preset-single") {
-        syncDraftFromForm(formRoot);
-        state.draft.workers = [
-          {
-            name: "worker",
-            role: "author",
-            model: "",
-            dependsOn: "",
-            verifyCommand: "",
-            task: "",
-          },
-        ];
-        renderLauncherPanels();
+      if (action === "dismiss-preset-undo") {
+        state.presetUndo = null;
+        patchLaunchForm(formRoot, scope, { busyOnly: true });
         return;
       }
       if (action === "submit-launch") {

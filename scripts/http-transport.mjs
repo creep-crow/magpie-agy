@@ -380,6 +380,45 @@ export function streamSseRequest(rawUrl, options = {}) {
   });
 }
 
+function buildChatAssistantMessage(content, reasoning, toolCalls) {
+  return {
+    role: "assistant",
+    content: content || (toolCalls.length > 0 ? null : ""),
+    ...(reasoning ? { reasoning_content: reasoning } : {}),
+    ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {})
+  };
+}
+
+/**
+ * Parses a non-SSE OpenAI-compatible /v1/chat/completions JSON response payload
+ * into the normalized 9-field chat result object.
+ */
+export function parseChatCompletionResponse(data, fallbackModel, timing = {}) {
+  const payload = data && typeof data === "object" ? data : {};
+  const choice = Array.isArray(payload.choices) ? payload.choices[0] : null;
+  const msg = choice?.message || {};
+  const content =
+    typeof msg.content === "string"
+      ? msg.content
+      : Array.isArray(msg.content)
+        ? msg.content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("")
+        : "";
+  const reasoningRaw = msg.reasoning_content || msg.reasoning || null;
+  const reasoning = typeof reasoningRaw === "string" && reasoningRaw ? reasoningRaw : null;
+  const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
+  return {
+    model: payload.model || fallbackModel,
+    content,
+    reasoning,
+    assistantMessage: buildChatAssistantMessage(content, reasoning, toolCalls),
+    toolCalls,
+    finishReason: choice?.finish_reason || "stop",
+    usage: payload.usage || null,
+    ttftMs: timing?.ttftMs,
+    latencyMs: timing?.latencyMs
+  };
+}
+
 /**
  * Streams an OpenAI-compatible /v1/chat/completions response over SSE using a pooled keep-alive socket.
  * Automatically handles non-SSE JSON fallback if an upstream ignores stream=true.
@@ -458,34 +497,10 @@ export async function streamChatCompletion(rawUrl, options = {}) {
   });
 
   if (!sseRes.isSse) {
-    const data = sseRes.json || {};
-    const choice = Array.isArray(data?.choices) ? data.choices[0] : null;
-    const msg = choice?.message || {};
-    const content =
-      typeof msg.content === "string"
-        ? msg.content
-        : Array.isArray(msg.content)
-          ? msg.content.map((p) => (typeof p === "string" ? p : p?.text || "")).join("")
-          : "";
-    const reasoningRaw = msg.reasoning_content || msg.reasoning || null;
-    const reasoning = typeof reasoningRaw === "string" && reasoningRaw ? reasoningRaw : null;
-    const toolCalls = Array.isArray(msg.tool_calls) ? msg.tool_calls : [];
-    return {
-      model: data.model || bodyObj.model,
-      content,
-      reasoning,
-      assistantMessage: {
-        role: "assistant",
-        content: content || (toolCalls.length > 0 ? null : ""),
-        ...(reasoning ? { reasoning_content: reasoning } : {}),
-        ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {})
-      },
-      toolCalls,
-      finishReason: choice?.finish_reason || "stop",
-      usage: data.usage || null,
+    return parseChatCompletionResponse(sseRes.json, bodyObj.model, {
       ttftMs: sseRes.ttftMs,
       latencyMs: sseRes.latencyMs
-    };
+    });
   }
 
   const content = contentParts.join("");
@@ -498,12 +513,7 @@ export async function streamChatCompletion(rawUrl, options = {}) {
     model: resolvedModel,
     content,
     reasoning,
-    assistantMessage: {
-      role: "assistant",
-      content: content || (toolCalls.length > 0 ? null : ""),
-      ...(reasoning ? { reasoning_content: reasoning } : {}),
-      ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {})
-    },
+    assistantMessage: buildChatAssistantMessage(content, reasoning, toolCalls),
     toolCalls,
     finishReason,
     usage,

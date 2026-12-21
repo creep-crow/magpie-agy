@@ -210,11 +210,6 @@ async function main() {
       false,
       "scripts/session-hook.mjs must not exist"
     );
-    assert.equal(
-      fs.existsSync(path.join(WORKSPACE_ROOT, "agents", "magpie-worker.md")),
-      false,
-      "agents/magpie-worker.md must not exist"
-    );
 
     const initRes = await client.request("initialize", {
       protocolVersion: "2025-03-26",

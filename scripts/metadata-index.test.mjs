@@ -403,17 +403,20 @@ describe("Atomic metadata index for list endpoints", () => {
           workers: [{ name: "author", status: "working" }]
         })
       );
-      await listMagpieSwarms(env);
+      const afterInitialList = await listMagpieSwarms(env);
+      assert.equal(afterInitialList[0].status, "stopped");
+      assert.equal(afterInitialList[0].boardCount, 1);
 
       await postToMagpieSwarm("swarm_disk", { text: "Hello worker" }, env);
       let swarms = await listMagpieSwarms(env);
-      assert.equal(swarms[0].boardCount, 1);
+      assert.equal(swarms[0].status, "stopped");
+      assert.equal(swarms[0].boardCount, 2);
       await assertNoTmpFiles(swarmsDir);
 
       await stopMagpieSwarm("swarm_disk", env);
       swarms = await listMagpieSwarms(env);
       assert.equal(swarms[0].status, "stopped");
-      assert.equal(swarms[0].boardCount, 2);
+      assert.equal(swarms[0].boardCount, 3);
       await assertNoTmpFiles(swarmsDir);
 
       // Agent single clear and wildcard clear

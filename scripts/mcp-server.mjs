@@ -31,6 +31,7 @@ import {
   listMagpieSwarms,
   postToMagpieSwarm,
   stopMagpieSwarm,
+  stopAllActiveMagpieSwarms,
   mergeMagpieSwarmWorktrees
 } from "./swarm-engine.mjs";
 import { runCli } from "./cli.mjs";
@@ -52,6 +53,7 @@ const MAX_UI_HTML_BYTES = 10 * 1024 * 1024;
 const MAX_STRUCTURED_SNAPSHOT_BYTES = 450 * 1024;
 const MAX_SNAPSHOT_CACHE_ENTRIES = 32;
 const MAX_SWARM_LIST_ITEMS = 50;
+const DEFAULT_SHUTDOWN_TIMEOUT_MS = 3000;
 
 function normalizeStringArrayArg(val) {
   if (val === undefined || val === null) return [];
@@ -1172,6 +1174,7 @@ class MagpieMcpServer {
     this.pendingClientRequests = new Map();
     this.buffer = Buffer.alloc(0);
     this.snapshotCache = new Map();
+    this._shutdownPromise = null;
     this.stats = {
       cacheHits: 0,
       cacheMisses: 0,
@@ -1230,12 +1233,17 @@ class MagpieMcpServer {
   }
 
   sendRaw(obj) {
+    if (this._shutdownPromise) return;
     const json = JSON.stringify(obj);
-    if (this.useContentLength) {
-      const byteLen = Buffer.byteLength(json, "utf8");
-      process.stdout.write(`Content-Length: ${byteLen}\r\n\r\n${json}`);
-    } else {
-      process.stdout.write(`${json}\n`);
+    try {
+      if (this.useContentLength) {
+        const byteLen = Buffer.byteLength(json, "utf8");
+        process.stdout.write(`Content-Length: ${byteLen}\r\n\r\n${json}`);
+      } else {
+        process.stdout.write(`${json}\n`);
+      }
+    } catch {
+      // Ignore write errors during disconnect/shutdown
     }
   }
 
@@ -1384,10 +1392,12 @@ class MagpieMcpServer {
           { from: "coordinator", to, kind, text },
           process.env
         );
+        const headerNote =
+          snapshot.status !== "running"
+            ? `Posted \`${kind}\` to ${to.join(", ")}. Swarm is \`${snapshot.status}\`; no live worker is running to process this message.`
+            : `Posted \`${kind}\` to ${to.join(", ")}.`;
         return {
-          text: formatSwarmSnapshotMarkdown(snapshot, {
-            headerNote: `Posted \`${kind}\` to ${to.join(", ")}.`
-          }),
+          text: formatSwarmSnapshotMarkdown(snapshot, { headerNote }),
           structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
         };
       }
@@ -1573,8 +1583,12 @@ class MagpieMcpServer {
         { from: "user", to, kind, text },
         process.env
       );
+      const replyText =
+        swarm.status !== "running"
+          ? `Posted ${kind} to ${to.join(", ")} in ${swarmId}, but swarm is ${swarm.status} and no live worker is running to process this message.`
+          : `Posted ${kind} to ${to.join(", ")} in ${swarmId}.`;
       return {
-        text: `Posted ${kind} to ${to.join(", ")} in ${swarmId}.`,
+        text: replyText,
         structuredContent: { swarm: trimSnapshotForPayload(swarm) }
       };
     }
@@ -2142,15 +2156,54 @@ class MagpieMcpServer {
     }
   }
 
+  async shutdown(reason = "shutdown", options = {}) {
+    if (this._shutdownPromise) return this._shutdownPromise;
+    const rawTimeout = Number(options?.timeoutMs);
+    const timeoutMs =
+      Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_SHUTDOWN_TIMEOUT_MS;
+
+    this._shutdownPromise = (async () => {
+      let timer;
+      let timedOut = false;
+      const timeoutPromise = new Promise((resolve) => {
+        timer = setTimeout(() => {
+          timedOut = true;
+          resolve({ stoppedIds: [], errors: [], timedOut: true });
+        }, timeoutMs);
+        timer.unref?.();
+      });
+      try {
+        const result = await Promise.race([
+          stopAllActiveMagpieSwarms({ cleanupWorktrees: false, reason }),
+          timeoutPromise
+        ]);
+        return { reason, timedOut, ...result };
+      } catch {
+        return { reason, timedOut, stoppedIds: [], errors: [] };
+      } finally {
+        clearTimeout(timer);
+      }
+    })();
+
+    return this._shutdownPromise;
+  }
+
   listen() {
     warmupMagpieGateway();
-    process.stdin.on("data", (chunk) => this.feedChunk(chunk));
-    process.stdin.on("end", () => process.exit(0));
-    process.stdout.on("error", (err) => {
-      if (err.code === "EPIPE" || err.code === "EOF" || err.code === "ECONNRESET") {
+    const triggerGracefulExit = (reason) => {
+      void this.shutdown(reason).finally(() => {
         process.exit(0);
+      });
+    };
+    process.stdin.on("data", (chunk) => this.feedChunk(chunk));
+    process.stdin.on("end", () => triggerGracefulExit("stdin:end"));
+    process.stdout.on("error", (err) => {
+      if (err && (err.code === "EPIPE" || err.code === "EOF" || err.code === "ECONNRESET")) {
+        triggerGracefulExit(`stdout:${err.code}`);
       }
     });
+    process.on("SIGTERM", () => triggerGracefulExit("SIGTERM"));
+    process.on("SIGINT", () => triggerGracefulExit("SIGINT"));
   }
 }
 

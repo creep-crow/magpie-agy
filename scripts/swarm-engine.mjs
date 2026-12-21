@@ -33,9 +33,99 @@ const VALID_KINDS = new Set([
 const DEFAULT_MAX_WAKEUPS = 6;
 const DEFAULT_MAX_BOARD_MESSAGES = 80;
 const DEFAULT_WAIT_TIMEOUT_SEC = 480;
+const MAX_RECENT_TERMINAL_SNAPSHOTS = 16;
+const TERMINAL_SWARM_STATUSES = new Set(["completed", "failed", "stopped"]);
 
-// In-memory store for live/recently created swarms
+// In-memory store for live running swarms (evicted once terminal persistence settles)
 const activeSwarms = new Map();
+
+// Bounded LRU of plain snapshots for recently settled terminal swarms so immediate
+// post-terminal delta polls remain lightweight without retaining runtime/actor histories
+const recentTerminalSnapshots = new Map();
+
+// Per-file in-flight deduplication for dead-owner disk reconciliation
+const reconcileInFlight = new Map();
+
+/**
+ * Checks whether an OS process with the given PID is still alive using standard
+ * Node.js `process.kill(pid, 0)` semantics (treats EPERM as alive, ESRCH as dead).
+ */
+export function isProcessAlive(pid, killFn = process.kill) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    killFn(pid, 0);
+    return true;
+  } catch (err) {
+    if (err && err.code === "EPERM") return true;
+    return false;
+  }
+}
+
+function getTerminalCacheKey(dataDir, swarmId) {
+  return `${dataDir}::${swarmId}`;
+}
+
+function rememberRecentTerminalSnapshot(dataDir, snap) {
+  if (!dataDir || !snap || !snap.swarmId) return;
+  const key = getTerminalCacheKey(dataDir, snap.swarmId);
+  if (recentTerminalSnapshots.has(key)) {
+    recentTerminalSnapshots.delete(key);
+  }
+  recentTerminalSnapshots.set(key, snap);
+  while (recentTerminalSnapshots.size > MAX_RECENT_TERMINAL_SNAPSHOTS) {
+    const oldestKey = recentTerminalSnapshots.keys().next().value;
+    if (oldestKey === undefined) break;
+    recentTerminalSnapshots.delete(oldestKey);
+  }
+}
+
+function updateRecentTerminalSnapshotIfCached(dataDir, snap) {
+  if (!dataDir || !snap || !snap.swarmId) return;
+  const key = getTerminalCacheKey(dataDir, snap.swarmId);
+  if (recentTerminalSnapshots.has(key)) {
+    rememberRecentTerminalSnapshot(dataDir, snap);
+  }
+}
+
+function getRecentTerminalSnapshot(dataDir, swarmId) {
+  const key = getTerminalCacheKey(dataDir, swarmId);
+  const snap = recentTerminalSnapshots.get(key);
+  if (!snap) return null;
+  // Refresh LRU order
+  recentTerminalSnapshots.delete(key);
+  recentTerminalSnapshots.set(key, snap);
+  return snap;
+}
+
+function evictSettledTerminalRuntime(runtime, prebuiltSnap = null) {
+  if (!runtime || !TERMINAL_SWARM_STATUSES.has(runtime.status)) return false;
+  if (runtime._persistDirty || runtime._persistInFlight) return false;
+  const snap = prebuiltSnap || buildSnapshot(runtime);
+  rememberRecentTerminalSnapshot(runtime.dataDir, snap);
+  runtime._evicted = true;
+  if (activeSwarms.get(runtime.swarmId) === runtime) {
+    activeSwarms.delete(runtime.swarmId);
+  }
+  for (const w of runtime.workers || []) {
+    w.actor = null;
+    w.inbox = [];
+  }
+  return true;
+}
+
+/**
+ * Returns the number of currently active in-memory swarm runtimes.
+ */
+export function getActiveSwarmCount() {
+  return activeSwarms.size;
+}
+
+/**
+ * Returns the IDs of all currently active in-memory swarm runtimes.
+ */
+export function getActiveSwarmIds() {
+  return Array.from(activeSwarms.keys());
+}
 
 function extractSwarmSummary(raw) {
   if (!raw || typeof raw !== "object" || !raw.swarmId) return null;
@@ -394,6 +484,8 @@ function buildSnapshot(runtime) {
     title: runtime.title,
     status: runtime.status,
     revision: Number.isInteger(runtime.revision) ? runtime.revision : 1,
+    ownerPid: isRunning ? (runtime.ownerPid ?? process.pid) : null,
+    ownerStartedAt: isRunning ? (runtime.ownerStartedAt ?? runtime.createdAt) : null,
     workspaceRoot: runtime.workspaceRoot,
     createdAt: runtime.createdAt,
     updatedAt: runtime.updatedAt,
@@ -408,6 +500,9 @@ function buildSnapshot(runtime) {
 }
 
 function schedulePersist(runtime) {
+  if (!runtime || runtime._evicted) {
+    return runtime?._persistInFlight || Promise.resolve();
+  }
   bumpRevision(runtime);
   runtime.updatedAt = new Date().toISOString();
   runtime._persistDirty = true;
@@ -764,8 +859,11 @@ async function finalizeSwarmIfIdle(runtime) {
   if (!isSwarmStopped(runtime)) {
     runtime.status = hasFailures ? "failed" : "completed";
     runtime.finalWallTimeMs = Date.now() - runtime.startedAtMs;
+    runtime.ownerPid = null;
+    runtime.ownerStartedAt = null;
   }
   await schedulePersist(runtime);
+  evictSettledTerminalRuntime(runtime);
   runtime.resolveCompletion?.();
 }
 
@@ -1211,6 +1309,7 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env) {
         : `Merged worktrees with ${mergeResult.conflicts.length} conflict(s); ${mergeResult.filesApplied.length} non-conflicting file(s) applied.`
     });
     await persistSwarmSnapshot(getSwarmFilePath(runtimeOrSnapshot.swarmId, env), runtimeOrSnapshot);
+    updateRecentTerminalSnapshotIfCached(resolveDataDir(env), runtimeOrSnapshot);
   }
 
   return mergeResult;
@@ -1230,6 +1329,98 @@ async function readSnapshotFromDisk(swarmId, env = process.env) {
   } catch {
     return null;
   }
+}
+
+/**
+ * Checks whether a disk-only `"running"` snapshot is owned by a dead or missing process
+ * and, if so, reconciles it to `"stopped"` while preserving isolated worktrees on disk.
+ */
+async function reconcileDiskSnapshotIfDead(snap, swarmId, env = process.env) {
+  if (!snap || typeof snap !== "object" || snap.status !== "running") {
+    return { snapshot: snap, reconciled: false };
+  }
+
+  const ownerPid = snap.ownerPid;
+  // A disk-only swarm (absent from activeSwarms) whose ownerPid equals our own PID
+  // cannot actually be running in this process; treat missing, self, or dead PIDs as dead.
+  const ownerAlive =
+    Number.isInteger(ownerPid) &&
+    ownerPid > 0 &&
+    ownerPid !== process.pid &&
+    isProcessAlive(ownerPid);
+
+  if (ownerAlive) {
+    return { snapshot: snap, reconciled: false };
+  }
+
+  const filePath = getSwarmFilePath(swarmId, env);
+  if (reconcileInFlight.has(filePath)) {
+    const existing = await reconcileInFlight.get(filePath);
+    return { snapshot: existing || snap, reconciled: Boolean(existing) };
+  }
+
+  const runPromise = (async () => {
+    // Re-read latest on-disk state inside serialized critical section
+    const latest = (await readSnapshotFromDisk(swarmId, env)) || snap;
+    if (latest.status !== "running") {
+      return latest;
+    }
+
+    const prevOwnerPid = Number.isInteger(latest.ownerPid) && latest.ownerPid > 0 ? latest.ownerPid : null;
+    const nowIso = new Date().toISOString();
+    latest.status = "stopped";
+    latest.ownerPid = null;
+    latest.ownerStartedAt = null;
+    latest.revision = (Number.isInteger(latest.revision) ? latest.revision : 1) + 1;
+    latest.updatedAt = nowIso;
+
+    let preservedWorktreeCount = 0;
+    for (const w of latest.workers || []) {
+      if (!w || typeof w !== "object") continue;
+      if (w.status === "pending" || w.status === "working" || w.status === "waiting") {
+        w.status = "stopped";
+      }
+      if (w.isolatedWorktree && w.worktreePath) {
+        preservedWorktreeCount++;
+      }
+    }
+    if (preservedWorktreeCount > 0 && latest.worktreesCleanedUp !== true) {
+      latest.worktreesCleanedUp = false;
+    }
+
+    const ownerDesc = prevOwnerPid
+      ? `owner process (PID ${prevOwnerPid}) is no longer running`
+      : "owning process metadata (ownerPid) is missing";
+    const wtNote =
+      preservedWorktreeCount > 0
+        ? ` Preserved ${preservedWorktreeCount} isolated worktree(s) on disk for inspection or merge.`
+        : "";
+    const recoveryText = `Swarm reconciled to stopped because ${ownerDesc}.${wtNote} No live workers are active to process new messages.`;
+
+    latest.board = Array.isArray(latest.board) ? latest.board : [];
+    latest.board.push({
+      seq: latest.board.length + 1,
+      timestamp: nowIso,
+      from: "system",
+      to: ["@all"],
+      kind: "system",
+      text: recoveryText
+    });
+
+    try {
+      await persistSwarmSnapshot(filePath, latest);
+    } catch {
+      // Non-fatal persistence error; still return reconciled snapshot in memory
+    }
+    updateRecentTerminalSnapshotIfCached(resolveDataDir(env), latest);
+    return latest;
+  })().finally(() => {
+    reconcileInFlight.delete(filePath);
+  });
+
+  reconcileInFlight.set(filePath, runPromise);
+  const reconciledSnap = await runPromise;
+  return { snapshot: reconciledSnap, reconciled: true };
 }
 
 /**
@@ -1383,6 +1574,8 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     title,
     status: "running",
     revision: 1,
+    ownerPid: process.pid,
+    ownerStartedAt: nowIso,
     workspaceRoot,
     dataDir: cfg.dataDir,
     filePath: getSwarmFilePath(swarmId, env),
@@ -1414,10 +1607,12 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     completionSettled: false,
     resolveCompletion: null,
     _persistDirty: false,
-    _persistInFlight: null
+    _persistInFlight: null,
+    _evicted: false
   };
 
   ensureCompletionDeferred(runtime);
+  recentTerminalSnapshots.delete(getTerminalCacheKey(cfg.dataDir, swarmId));
   activeSwarms.set(swarmId, runtime);
 
   // Post initial #1 coordinator brief on the shared board
@@ -1482,26 +1677,41 @@ export function getMagpieSwarmLiveMeta(swarmId, env = process.env) {
   } catch {
     return null;
   }
+  const dataDir = resolveDataDir(env);
   const live = activeSwarms.get(safeId);
-  if (!live || live.dataDir !== resolveDataDir(env)) {
-    return null;
+  if (live && live.dataDir === dataDir) {
+    const boardLen = live.board.length;
+    return {
+      swarmId: live.swarmId,
+      revision: Number.isInteger(live.revision) ? live.revision : 1,
+      updatedAt: live.updatedAt,
+      status: live.status,
+      boardLength: boardLen,
+      firstBoardSeq: boardLen > 0 ? live.board[0].seq : 0,
+      lastBoardSeq: boardLen > 0 ? live.board[boardLen - 1].seq : 0
+    };
   }
-  const boardLen = live.board.length;
-  return {
-    swarmId: live.swarmId,
-    revision: Number.isInteger(live.revision) ? live.revision : 1,
-    updatedAt: live.updatedAt,
-    status: live.status,
-    boardLength: boardLen,
-    firstBoardSeq: boardLen > 0 ? live.board[0].seq : 0,
-    lastBoardSeq: boardLen > 0 ? live.board[boardLen - 1].seq : 0
-  };
+  const recent = getRecentTerminalSnapshot(dataDir, safeId);
+  if (recent) {
+    const board = Array.isArray(recent.board) ? recent.board : [];
+    const boardLen = board.length;
+    return {
+      swarmId: recent.swarmId,
+      revision: Number.isInteger(recent.revision) ? recent.revision : 1,
+      updatedAt: recent.updatedAt,
+      status: recent.status,
+      boardLength: boardLen,
+      firstBoardSeq: boardLen > 0 ? board[0].seq : 0,
+      lastBoardSeq: boardLen > 0 ? board[boardLen - 1].seq : 0
+    };
+  }
+  return null;
 }
 
 /**
- * Builds an incremental delta payload for a live swarm containing updated swarm fields,
- * worker records, and only board entries with `seq > sinceSeq`.
- * Returns null if the swarm is not live in memory or if `sinceSeq` cannot be merged cleanly.
+ * Builds an incremental delta payload for a live or recently settled swarm containing updated
+ * swarm fields, worker records, and only board entries with `seq > sinceSeq`.
+ * Returns null if the swarm is not in memory/recent cache or if `sinceSeq` cannot be merged cleanly.
  */
 export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env) {
   if (!swarmId) return null;
@@ -1512,54 +1722,100 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
   } catch {
     return null;
   }
+  const dataDir = resolveDataDir(env);
   const live = activeSwarms.get(safeId);
-  if (!live || live.dataDir !== resolveDataDir(env)) {
-    return null;
+  if (live && live.dataDir === dataDir) {
+    const boardLen = live.board.length;
+    const firstBoardSeq = boardLen > 0 ? live.board[0].seq : 0;
+    const lastBoardSeq = boardLen > 0 ? live.board[boardLen - 1].seq : 0;
+
+    // Reject invalid/out-of-range cursors or sequence gaps caused by trimming
+    if (sinceSeq > lastBoardSeq) return null;
+    if (boardLen > 0 && sinceSeq > 0 && firstBoardSeq > sinceSeq + 1) return null;
+
+    const isRunning = live.status === "running";
+    const wallTimeMs = isRunning
+      ? Date.now() - live.startedAtMs
+      : live.finalWallTimeMs ?? Date.now() - live.startedAtMs;
+
+    const newEntries = live.board.filter((m) => m.seq > sinceSeq);
+    const workers = buildWorkerSnapshots(live);
+
+    return {
+      revision: Number.isInteger(live.revision) ? live.revision : 1,
+      firstBoardSeq,
+      lastBoardSeq,
+      boardTotalCount: boardLen,
+      delta: {
+        swarmId: live.swarmId,
+        title: live.title,
+        status: live.status,
+        revision: Number.isInteger(live.revision) ? live.revision : 1,
+        workspaceRoot: live.workspaceRoot,
+        createdAt: live.createdAt,
+        updatedAt: live.updatedAt,
+        wallTimeMs,
+        boardDelta: cloneBoardEntries(newEntries),
+        boardTotalCount: boardLen,
+        workers,
+        overlappingFiles: computeOverlappingFiles(workers),
+        worktreesCleanedUp: Boolean(live.worktreesCleanedUp),
+        worktreeCleanupErrors: [...(live.worktreeCleanupErrors || [])],
+        worktreeMergeSummary: buildMergeSummarySnapshot(live.worktreeMergeSummary)
+      }
+    };
   }
 
-  const boardLen = live.board.length;
-  const firstBoardSeq = boardLen > 0 ? live.board[0].seq : 0;
-  const lastBoardSeq = boardLen > 0 ? live.board[boardLen - 1].seq : 0;
-
-  // Reject invalid/out-of-range cursors or sequence gaps caused by trimming
+  const recent = getRecentTerminalSnapshot(dataDir, safeId);
+  if (!recent) return null;
+  const board = Array.isArray(recent.board) ? recent.board : [];
+  const boardLen = board.length;
+  const firstBoardSeq = boardLen > 0 ? board[0].seq : 0;
+  const lastBoardSeq = boardLen > 0 ? board[boardLen - 1].seq : 0;
   if (sinceSeq > lastBoardSeq) return null;
   if (boardLen > 0 && sinceSeq > 0 && firstBoardSeq > sinceSeq + 1) return null;
 
-  const isRunning = live.status === "running";
-  const wallTimeMs = isRunning
-    ? Date.now() - live.startedAtMs
-    : live.finalWallTimeMs ?? Date.now() - live.startedAtMs;
-
-  const newEntries = live.board.filter((m) => m.seq > sinceSeq);
-  const workers = buildWorkerSnapshots(live);
+  const newEntries = board.filter((m) => m.seq > sinceSeq);
+  const workers = Array.isArray(recent.workers)
+    ? recent.workers.map((w) => ({
+        ...w,
+        protocolsUsed: [...(w.protocolsUsed || [])],
+        dependsOn: [...(w.dependsOn || [])],
+        filesRead: [...(w.filesRead || [])],
+        filesModified: [...(w.filesModified || [])],
+        verifyResult: w.verifyResult ? { ...w.verifyResult } : null,
+        tokens: w.tokens ? { ...w.tokens } : { prompt: 0, completion: 0 }
+      }))
+    : [];
 
   return {
-    revision: Number.isInteger(live.revision) ? live.revision : 1,
+    revision: Number.isInteger(recent.revision) ? recent.revision : 1,
     firstBoardSeq,
     lastBoardSeq,
     boardTotalCount: boardLen,
     delta: {
-      swarmId: live.swarmId,
-      title: live.title,
-      status: live.status,
-      revision: Number.isInteger(live.revision) ? live.revision : 1,
-      workspaceRoot: live.workspaceRoot,
-      createdAt: live.createdAt,
-      updatedAt: live.updatedAt,
-      wallTimeMs,
+      swarmId: recent.swarmId,
+      title: recent.title,
+      status: recent.status,
+      revision: Number.isInteger(recent.revision) ? recent.revision : 1,
+      workspaceRoot: recent.workspaceRoot,
+      createdAt: recent.createdAt,
+      updatedAt: recent.updatedAt,
+      wallTimeMs: recent.wallTimeMs ?? 0,
       boardDelta: cloneBoardEntries(newEntries),
       boardTotalCount: boardLen,
       workers,
       overlappingFiles: computeOverlappingFiles(workers),
-      worktreesCleanedUp: Boolean(live.worktreesCleanedUp),
-      worktreeCleanupErrors: [...(live.worktreeCleanupErrors || [])],
-      worktreeMergeSummary: buildMergeSummarySnapshot(live.worktreeMergeSummary)
+      worktreesCleanedUp: Boolean(recent.worktreesCleanedUp),
+      worktreeCleanupErrors: [...(recent.worktreeCleanupErrors || [])],
+      worktreeMergeSummary: buildMergeSummarySnapshot(recent.worktreeMergeSummary)
     }
   };
 }
 
 /**
  * Returns the exact SwarmSnapshot object (memory first, falls back to disk JSON), or null if not found.
+ * Disk-only `"running"` swarms whose owning process is dead or missing are reconciled to `"stopped"`.
  */
 export async function getMagpieSwarmSnapshot(swarmId, env = process.env) {
   if (!swarmId) return null;
@@ -1568,11 +1824,15 @@ export async function getMagpieSwarmSnapshot(swarmId, env = process.env) {
   if (live && live.dataDir === resolveDataDir(env)) {
     return buildSnapshot(live);
   }
-  return readSnapshotFromDisk(safeId, env);
+  const diskSnap = await readSnapshotFromDisk(safeId, env);
+  if (!diskSnap) return null;
+  const { snapshot } = await reconcileDiskSnapshotIfDead(diskSnap, safeId, env);
+  return snapshot;
 }
 
 /**
  * Returns summaries of all persisted and active swarms for the resolved dataDir, sorted newest first.
+ * Reconciles any disk-only `"running"` swarms whose owning process is dead or missing.
  */
 export async function listMagpieSwarms(env = process.env, options = {}) {
   const dataDir = resolveDataDir(env);
@@ -1580,9 +1840,11 @@ export async function listMagpieSwarms(env = process.env, options = {}) {
   const byId = new Map();
 
   // Prepare live overlays so any index rebuild skips reading active swarm files from disk
+  const liveIdsForDir = new Set();
   const liveOverrides = new Map();
   for (const runtime of activeSwarms.values()) {
     if (runtime.dataDir !== dataDir) continue;
+    liveIdsForDir.add(runtime.swarmId);
     const summary = buildSwarmSummaryFromRuntime(runtime);
     try {
       liveOverrides.set(`${sanitizeSwarmId(runtime.swarmId)}.json`, summary);
@@ -1593,9 +1855,33 @@ export async function listMagpieSwarms(env = process.env, options = {}) {
 
   // Load persisted swarm summaries from atomic index (self-heals if missing/corrupt/stale)
   const indexed = await swarmIndex.list(dir, { liveOverrides });
+  const staleRunningIds = [];
   for (const entry of indexed) {
     if (!entry || typeof entry !== "object" || !entry.swarmId) continue;
     byId.set(entry.swarmId, { ...entry });
+    if (entry.status === "running" && !liveIdsForDir.has(entry.swarmId)) {
+      staleRunningIds.push(entry.swarmId);
+    }
+  }
+
+  // Check owner liveness for any disk-only "running" swarms and reconcile dead owners
+  if (staleRunningIds.length > 0) {
+    await Promise.all(
+      staleRunningIds.map(async (id) => {
+        try {
+          const safeId = sanitizeSwarmId(id);
+          const diskSnap = await readSnapshotFromDisk(safeId, env);
+          if (!diskSnap) return;
+          const { snapshot, reconciled } = await reconcileDiskSnapshotIfDead(diskSnap, safeId, env);
+          if (reconciled && snapshot) {
+            const summary = extractSwarmSummary(snapshot);
+            if (summary) byId.set(summary.swarmId, summary);
+          }
+        } catch {
+          // ignore unreadable/invalid swarm file
+        }
+      })
+    );
   }
 
   // Overlay fresher in-memory state matching this dataDir
@@ -1621,6 +1907,7 @@ export async function listMagpieSwarms(env = process.env, options = {}) {
 /**
  * Posts a `#seq` message to a swarm's shared board, waking targeted waiting/done workers
  * (unless the swarm is stopped), and returns the updated SwarmSnapshot.
+ * Reconciles dead-owner disk-only `"running"` swarms before posting so callers never observe `"running"`.
  */
 export async function postToMagpieSwarm(
   swarmId,
@@ -1645,6 +1932,8 @@ export async function postToMagpieSwarm(
       const routed = routeBoardMessageToTargets(live, entry, { allowExtraWakeup: true });
       if (wasTerminal && routed.awakened.length > 0) {
         live.status = "running";
+        live.ownerPid = process.pid;
+        live.ownerStartedAt = new Date().toISOString();
         live.finalWallTimeMs = null;
         ensureCompletionDeferred(live);
         pumpScheduler(live);
@@ -1655,11 +1944,12 @@ export async function postToMagpieSwarm(
     return buildSnapshot(live);
   }
 
-  // Fallback: swarm exists only on disk (e.g., separate CLI invocation)
-  const diskSnap = await readSnapshotFromDisk(safeId, env);
-  if (!diskSnap) {
+  // Fallback: swarm exists only on disk (e.g., separate CLI invocation or post-crash)
+  const rawDiskSnap = await readSnapshotFromDisk(safeId, env);
+  if (!rawDiskSnap) {
     throw new Error(`Swarm "${safeId}" not found.`);
   }
+  const { snapshot: diskSnap } = await reconcileDiskSnapshotIfDead(rawDiskSnap, safeId, env);
   const knownNames = new Set((diskSnap.workers || []).map((w) => w.name));
   diskSnap.board = Array.isArray(diskSnap.board) ? diskSnap.board : [];
   diskSnap.board.push({
@@ -1673,6 +1963,7 @@ export async function postToMagpieSwarm(
   diskSnap.revision = (Number.isInteger(diskSnap.revision) ? diskSnap.revision : 0) + 1;
   diskSnap.updatedAt = new Date().toISOString();
   await persistSwarmSnapshot(getSwarmFilePath(safeId, env), diskSnap);
+  updateRecentTerminalSnapshotIfCached(dataDir, diskSnap);
   return diskSnap;
 }
 
@@ -1789,6 +2080,8 @@ export async function stopMagpieSwarm(swarmId, env = process.env, options = {}) 
   if (live && live.dataDir === dataDir) {
     const wasAlreadyStopped = live.status === "stopped";
     live.status = "stopped";
+    live.ownerPid = null;
+    live.ownerStartedAt = null;
     if (live.finalWallTimeMs == null) {
       live.finalWallTimeMs = Date.now() - live.startedAtMs;
     }
@@ -1827,8 +2120,10 @@ export async function stopMagpieSwarm(swarmId, env = process.env, options = {}) 
     });
 
     await schedulePersist(live);
+    const finalSnap = buildSnapshot(live);
+    evictSettledTerminalRuntime(live, finalSnap);
     live.resolveCompletion?.();
-    return buildSnapshot(live);
+    return finalSnap;
   }
 
   const diskSnap = await readSnapshotFromDisk(safeId, env);
@@ -1837,6 +2132,8 @@ export async function stopMagpieSwarm(swarmId, env = process.env, options = {}) 
   }
   const wasAlreadyStopped = diskSnap.status === "stopped";
   diskSnap.status = "stopped";
+  diskSnap.ownerPid = null;
+  diskSnap.ownerStartedAt = null;
   diskSnap.revision = (Number.isInteger(diskSnap.revision) ? diskSnap.revision : 0) + 1;
   diskSnap.updatedAt = new Date().toISOString();
   for (const w of diskSnap.workers || []) {
@@ -1870,7 +2167,42 @@ export async function stopMagpieSwarm(swarmId, env = process.env, options = {}) 
     text: cleanupOutcome.boardText
   });
   await persistSwarmSnapshot(getSwarmFilePath(safeId, env), diskSnap);
+  updateRecentTerminalSnapshotIfCached(dataDir, diskSnap);
   return diskSnap;
+}
+
+/**
+ * Stops every active in-memory swarm (preserving isolated worktrees by default)
+ * so graceful server shutdown persists terminal state before exiting.
+ */
+export async function stopAllActiveMagpieSwarms(options = {}) {
+  const cleanupWorktrees = options?.cleanupWorktrees === true;
+  const runtimes = Array.from(activeSwarms.values());
+  const stoppedIds = [];
+  const errors = [];
+
+  await Promise.allSettled(
+    runtimes.map(async (runtime) => {
+      try {
+        if (runtime.status === "running") {
+          await stopMagpieSwarm(runtime.swarmId, runtime.env || process.env, {
+            cleanupWorktrees
+          });
+          stoppedIds.push(runtime.swarmId);
+        } else if (runtime._persistInFlight) {
+          await runtime._persistInFlight;
+          evictSettledTerminalRuntime(runtime);
+        }
+      } catch (err) {
+        errors.push({
+          swarmId: runtime.swarmId,
+          error: err instanceof Error ? err.message : String(err)
+        });
+      }
+    })
+  );
+
+  return { stoppedIds, errors };
 }
 
 /**

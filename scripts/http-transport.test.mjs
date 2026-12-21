@@ -578,6 +578,7 @@ test("askMagpieModel rejects non-streaming JSON null without modifying saveToFil
             model: "openai/gpt-5",
             prompt: "hello",
             endpoint: "chat",
+            cwd: tmpDir,
             sessionId,
             saveToFile: outFile,
             configOverrides: {

@@ -1,5 +1,6 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { canonicalizeExistingPath, resolveConfinedPath } from "./workspace-paths.mjs";
 
 const IMAGE_MIME_BY_EXT = {
   ".png": "image/png",
@@ -66,13 +67,20 @@ export function parseFileSpec(rawSpec, baseCwd = process.cwd()) {
     }
   }
 
-  const resolvedPath = path.isAbsolute(filePart)
-    ? path.resolve(filePart)
-    : path.resolve(baseCwd, filePart);
+  if (!filePart.trim()) {
+    throw new Error(`Empty file path in "${trimmed}".`);
+  }
 
   if (startLine !== null && (startLine < 1 || endLine < startLine)) {
     throw new Error(`Invalid line range in "${trimmed}" (start=${startLine}, end=${endLine}).`);
   }
+
+  const canonicalRoot = canonicalizeExistingPath(baseCwd);
+  const resolvedPath = resolveConfinedPath(filePart, canonicalRoot, {
+    forWrite: false,
+    checkAllSegments: true,
+    rejectEmpty: true
+  });
 
   return {
     raw: trimmed,
@@ -208,8 +216,8 @@ async function readSingleSpec(rawSpec, cwd) {
  */
 export async function preloadRawContextSpecs(fileSpecs = [], cwd = process.cwd()) {
   if (!Array.isArray(fileSpecs) || fileSpecs.length === 0) return [];
-  const resolvedCwd = path.resolve(cwd);
-  return Promise.all(fileSpecs.map((spec) => readSingleSpec(spec, resolvedCwd)));
+  const canonicalRoot = canonicalizeExistingPath(cwd);
+  return Promise.all(fileSpecs.map((spec) => readSingleSpec(spec, canonicalRoot)));
 }
 
 /**

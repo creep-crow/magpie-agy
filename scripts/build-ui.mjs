@@ -2849,9 +2849,11 @@ function handleCloneSwarm() {
       role: String((w && w.role) || "author"),
       model: String((w && w.model) || ""),
       dependsOn: Array.isArray(w && w.dependsOn) ? w.dependsOn.join(", ") : "",
-      verifyCommand: String(
-        (w && w.verifyCommand) || (w && w.verifyResult && w.verifyResult.command) || ""
-      ),
+      verifyCommand: shellPerm.value
+        ? String(
+            (w && w.verifyCommand) || (w && w.verifyResult && w.verifyResult.command) || ""
+          )
+        : "",
       task: String(
         (w && w.task) ||
           (w && w.lastSummary
@@ -3239,7 +3241,7 @@ function validateDraft(draft, scope) {
     };
     if (w.model && String(w.model).trim()) spec.model = String(w.model).trim();
     if (deps.length > 0) spec.dependsOn = deps;
-    if (w.verifyCommand && String(w.verifyCommand).trim()) {
+    if (d.allowShell && w.verifyCommand && String(w.verifyCommand).trim()) {
       spec.verifyCommand = String(w.verifyCommand).trim();
     }
     if (workerValid) {

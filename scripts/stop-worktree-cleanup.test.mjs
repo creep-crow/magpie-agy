@@ -952,6 +952,31 @@ test("mergeSwarmWorktrees fails closed with unresolved-base-commit when git merg
     );
     assert.equal(fs.existsSync(path.join(repoDir, "uncommitted.txt")), false);
     assert.equal(fs.existsSync(path.join(repoDir, "orphan-committed.txt")), false);
+    assert.equal(fs.existsSync(wt.worktreePath), true);
+    assert.equal(fs.existsSync(path.join(wt.worktreePath, "orphan-committed.txt")), true);
+
+    // Whitespace-only baseCommit should also fail closed and preserve the worktree
+    const whitespaceMergeResult = await mergeSwarmWorktrees({
+      workspaceRoot: repoDir,
+      workers: [
+        {
+          name: "orphan_worker",
+          worktreePath: wt.worktreePath,
+          branch: "orphan-history",
+          baseCommit: "   "
+        }
+      ]
+    });
+    assert.equal(whitespaceMergeResult.ok, false);
+    assert.deepEqual(whitespaceMergeResult.mergedWorkers, []);
+    assert.deepEqual(whitespaceMergeResult.filesApplied, []);
+    assert.ok(
+      whitespaceMergeResult.conflicts.some(
+        (c) => c.reason === "unresolved-base-commit" && c.workers.includes("orphan_worker")
+      )
+    );
+    assert.equal(fs.existsSync(wt.worktreePath), true);
+    assert.equal(fs.existsSync(path.join(wt.worktreePath, "orphan-committed.txt")), true);
   } finally {
     await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }

@@ -4891,6 +4891,11 @@ function wireEvents() {
             presetLabel: chosen.label,
             snapshot: cloneDraft(state.draft),
           };
+        } else if (state.presetUndo && state.presetUndo.snapshot) {
+          state.presetUndo = {
+            presetLabel: chosen.label,
+            snapshot: state.presetUndo.snapshot,
+          };
         } else {
           state.presetUndo = null;
         }

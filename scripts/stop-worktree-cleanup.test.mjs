@@ -10,12 +10,16 @@ import { fileURLToPath } from "node:url";
 import {
   startMagpieSwarm,
   stopMagpieSwarm,
+  mergeMagpieSwarmWorktrees,
   getMagpieSwarmSnapshot,
   getMagpieSwarmDeltaSnapshot
 } from "./swarm-engine.mjs";
 import { createWorkerWorktree, mergeSwarmWorktrees } from "./worktree-manager.mjs";
 import { MagpieMcpServer } from "./mcp-server.mjs";
-import { runSwarmUiClonePermissionsRegressionTest } from "./ui-a11y-test.mjs";
+import {
+  runSwarmUiClonePermissionsRegressionTest,
+  runSwarmUiMergeStateRegressionTest
+} from "./ui-a11y-test.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SWARM_ENGINE_PATH = path.join(__dirname, "swarm-engine.mjs");
@@ -217,6 +221,7 @@ test("live-runtime stop handles partial cleanup failure, persists remaining path
         model: "codex/gpt-6.2-astra",
         allowWrite: true,
         isolatedWorktree: true,
+        background: true,
         workers: [
           { name: "worker_ok", task: "Edit file A", isolatedWorktree: true },
           { name: "worker_busy", task: "Edit file B", isolatedWorktree: true }
@@ -385,6 +390,7 @@ test("live-runtime stop does not swallow cleanupSwarmWorktrees thrown exceptions
         model: "codex/gpt-6.2-astra",
         allowWrite: true,
         isolatedWorktree: true,
+        background: true,
         workers: [{ name: "worker_a", task: "Edit file A", isolatedWorktree: true }]
       },
       env
@@ -1067,4 +1073,144 @@ test("mergeSwarmWorktrees fails closed with unresolved-base-commit when git merg
   } finally {
     await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
+});
+
+test("mergeMagpieSwarmWorktrees clears worktreePath on cleanly merged workers and stopMagpieSwarm preserves completed/failed status on discard", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-terminal-discard-");
+  const env = { ...process.env, PLUGIN_DATA: dataDir };
+
+  try {
+    // 1. Failed swarm with one done worker and one failed worker: partial merge clears done worker's worktreePath, then discard preserves status "failed"
+    const failedSwarmId = "swarm_failed_partial_discard";
+    const doneWt = await createWorkerWorktree({
+      swarmId: failedSwarmId,
+      workerName: "good",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    const failedWt = await createWorkerWorktree({
+      swarmId: failedSwarmId,
+      workerName: "crasher",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    await fsp.writeFile(path.join(doneWt.worktreePath, "good.txt"), "clean-merge\n", "utf8");
+    await fsp.writeFile(path.join(failedWt.worktreePath, "crasher.txt"), "partial-work\n", "utf8");
+
+    const failedSnapPath = path.join(dataDir, "swarms", `${failedSwarmId}.json`);
+    await fsp.mkdir(path.dirname(failedSnapPath), { recursive: true });
+    await fsp.writeFile(
+      failedSnapPath,
+      JSON.stringify(
+        {
+          swarmId: failedSwarmId,
+          title: "Failed Partial Merge Discard",
+          status: "failed",
+          workspaceRoot: repoDir,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          revision: 1,
+          workers: [
+            {
+              name: "good",
+              role: "author",
+              status: "done",
+              isolatedWorktree: true,
+              worktreePath: doneWt.worktreePath,
+              branch: doneWt.branch,
+              baseCommit: doneWt.baseCommit,
+              phase: 0
+            },
+            {
+              name: "crasher",
+              role: "verifier",
+              status: "failed",
+              isolatedWorktree: true,
+              worktreePath: failedWt.worktreePath,
+              branch: failedWt.branch,
+              baseCommit: failedWt.baseCommit,
+              phase: 1
+            }
+          ],
+          board: []
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const { snapshot: mergedSnap, mergeResult } = await mergeMagpieSwarmWorktrees(failedSwarmId, env);
+    assert.equal(mergeResult.ok, true);
+    assert.deepEqual(mergeResult.mergedWorkers, ["good"]);
+    assert.equal(mergeResult.skippedWorkers.length, 1);
+    assert.equal(mergeResult.skippedWorkers[0].name, "crasher");
+    assert.equal(mergedSnap.workers.find((w) => w.name === "good")?.worktreePath, null);
+    assert.equal(mergedSnap.workers.find((w) => w.name === "crasher")?.worktreePath, failedWt.worktreePath);
+    assert.equal(fs.existsSync(doneWt.worktreePath), false);
+    assert.equal(fs.existsSync(failedWt.worktreePath), true);
+
+    // Discard leftover skipped worktree on failed swarm: must preserve status === "failed"
+    const discardedFailed = await stopMagpieSwarm(failedSwarmId, env, { cleanupWorktrees: true });
+    assert.equal(discardedFailed.status, "failed", "Discarding worktrees on a failed swarm must preserve status='failed'");
+    assert.equal(discardedFailed.worktreesCleanedUp, true);
+    assert.equal(discardedFailed.workers.find((w) => w.name === "crasher")?.worktreePath, null);
+    assert.equal(fs.existsSync(failedWt.worktreePath), false);
+
+    // 2. Completed swarm with preserved worktree: discard removes worktree and preserves status === "completed"
+    const completedSwarmId = "swarm_completed_discard";
+    const completedWt = await createWorkerWorktree({
+      swarmId: completedSwarmId,
+      workerName: "author",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    const completedSnapPath = path.join(dataDir, "swarms", `${completedSwarmId}.json`);
+    await fsp.writeFile(
+      completedSnapPath,
+      JSON.stringify(
+        {
+          swarmId: completedSwarmId,
+          title: "Completed Swarm Discard",
+          status: "completed",
+          workspaceRoot: repoDir,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          revision: 1,
+          workers: [
+            {
+              name: "author",
+              role: "author",
+              status: "done",
+              isolatedWorktree: true,
+              worktreePath: completedWt.worktreePath,
+              branch: completedWt.branch,
+              baseCommit: completedWt.baseCommit,
+              phase: 0
+            }
+          ],
+          board: []
+        },
+        null,
+        2
+      ),
+      "utf8"
+    );
+
+    const discardedCompleted = await stopMagpieSwarm(completedSwarmId, env, { cleanupWorktrees: true });
+    assert.equal(
+      discardedCompleted.status,
+      "completed",
+      "Discarding worktrees on a completed swarm must preserve status='completed'"
+    );
+    assert.equal(discardedCompleted.worktreesCleanedUp, true);
+    assert.equal(discardedCompleted.workers.find((w) => w.name === "author")?.worktreePath, null);
+    assert.equal(fs.existsSync(completedWt.worktreePath), false);
+  } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("UI aligns merge/discard gating, partial-merge telemetry badge/banner, and skipped-merge warning without retry", async () => {
+  await runSwarmUiMergeStateRegressionTest();
 });

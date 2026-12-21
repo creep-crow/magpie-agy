@@ -10,11 +10,14 @@ import { fileURLToPath } from "node:url";
 import {
   startMagpieSwarm,
   stopMagpieSwarm,
-  getMagpieSwarmSnapshot
+  getMagpieSwarmSnapshot,
+  getMagpieSwarmDeltaSnapshot
 } from "./swarm-engine.mjs";
+import { MagpieMcpServer } from "./mcp-server.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SWARM_ENGINE_PATH = path.join(__dirname, "swarm-engine.mjs");
+const MCP_SERVER_PATH = path.join(__dirname, "mcp-server.mjs");
 
 function runGit(args, cwd) {
   return execFileSync("git", args, {
@@ -125,10 +128,13 @@ test("live-runtime stop handles partial cleanup failure, persists remaining path
     );
 
     const runningSnap = await waitForWorktrees(swarmId, env, 2);
+    const runningRevision = runningSnap.revision;
+    const runningLastSeq = runningSnap.board.at(-1)?.seq || 0;
     const wtOkPath = runningSnap.workers.find((w) => w.name === "worker_ok").worktreePath;
     const wtBusyPath = runningSnap.workers.find((w) => w.name === "worker_busy").worktreePath;
     assert.ok(wtOkPath && fs.existsSync(wtOkPath));
     assert.ok(wtBusyPath && fs.existsSync(wtBusyPath));
+    assert.ok(Number.isInteger(runningRevision) && runningRevision >= 1);
 
     // Lock worker_busy directory so real cleanupSwarmWorktrees fails on it
     const canEnforceChmod = typeof process.getuid === "function" && process.getuid() !== 0;
@@ -158,6 +164,10 @@ test("live-runtime stop handles partial cleanup failure, persists remaining path
     );
 
     assert.equal(stoppedLive.status, "stopped");
+    assert.ok(
+      Number.isInteger(stoppedLive.revision) && stoppedLive.revision > runningRevision,
+      `Expected revision to increment on stop (got ${stoppedLive.revision} vs ${runningRevision})`
+    );
     assert.equal(stoppedLive.worktreesCleanedUp, false);
     assert.ok(stoppedLive.worktreeCleanupErrors.length > 0);
     assert.equal(stoppedLive.workers.find((w) => w.name === "worker_ok")?.worktreePath, null);
@@ -165,37 +175,77 @@ test("live-runtime stop handles partial cleanup failure, persists remaining path
     assert.equal(fs.existsSync(wtOkPath), false);
     assert.equal(fs.existsSync(wtBusyPath), true);
 
+    // Live delta snapshot must expose the updated revision, cleanup failure state, and remaining worktree path
+    const liveDelta = getMagpieSwarmDeltaSnapshot(swarmId, runningLastSeq, env);
+    assert.ok(liveDelta && liveDelta.delta, "Expected live delta snapshot after stop");
+    assert.equal(liveDelta.revision, stoppedLive.revision);
+    assert.equal(liveDelta.delta.revision, stoppedLive.revision);
+    assert.equal(liveDelta.delta.status, "stopped");
+    assert.equal(liveDelta.delta.worktreesCleanedUp, false);
+    assert.ok(liveDelta.delta.worktreeCleanupErrors.length > 0);
+    assert.equal(liveDelta.delta.workers.find((w) => w.name === "worker_ok")?.worktreePath, null);
+    assert.equal(liveDelta.delta.workers.find((w) => w.name === "worker_busy")?.worktreePath, wtBusyPath);
+
     // Unlock the directory before simulating a full process restart
     if (lockedSubDir) {
       await fsp.chmod(lockedSubDir, 0o755);
       lockedSubDir = null;
     }
 
-    // Spawn a fresh Node process (empty activeSwarms) to verify post-restart disk recovery
+    // Spawn a fresh Node process (empty activeSwarms) to verify post-restart disk recovery and incremental polling
     const childScript = `
       import { pathToFileURL } from "node:url";
       const mod = await import(pathToFileURL(${JSON.stringify(SWARM_ENGINE_PATH)}).href);
+      const mcp = await import(pathToFileURL(${JSON.stringify(MCP_SERVER_PATH)}).href);
+      const server = new mcp.MagpieMcpServer();
       const before = await mod.getMagpieSwarmSnapshot(${JSON.stringify(swarmId)}, process.env);
+      const beforeSeq = before.board?.at(-1)?.seq || 0;
+      const pollBeforeRetry = await server.handleToolCall("magpie_ui_get_swarm", {
+        swarmId: ${JSON.stringify(swarmId)},
+        sinceRevision: before.revision,
+        sinceSeq: beforeSeq
+      });
       const after = await mod.stopMagpieSwarm(${JSON.stringify(swarmId)}, process.env, { cleanupWorktrees: true });
-      process.stdout.write(JSON.stringify({ before, after }));
+      const pollAfterRetry = await server.handleToolCall("magpie_ui_get_swarm", {
+        swarmId: ${JSON.stringify(swarmId)},
+        sinceRevision: before.revision,
+        sinceSeq: beforeSeq
+      });
+      process.stdout.write(JSON.stringify({ before, after, pollBeforeRetry, pollAfterRetry }));
     `;
     const childOut = execFileSync(process.execPath, ["--input-type=module", "-e", childScript], {
       env,
       encoding: "utf8"
     });
-    const { before, after } = JSON.parse(childOut);
+    const { before, after, pollBeforeRetry, pollAfterRetry } = JSON.parse(childOut);
 
-    // Before retry (immediately after restart), failed path & error are still intact
+    // Before retry (immediately after restart), failed path, error, and revision are intact
+    assert.equal(before.revision, stoppedLive.revision);
     assert.equal(before.worktreesCleanedUp, false);
     assert.ok(before.worktreeCleanupErrors.length > 0);
     assert.equal(before.workers.find((w) => w.name === "worker_ok")?.worktreePath, null);
     assert.equal(before.workers.find((w) => w.name === "worker_busy")?.worktreePath, wtBusyPath);
+    assert.equal(pollBeforeRetry.structuredContent?.unchanged, true);
+    assert.equal(pollBeforeRetry.structuredContent?.revision, before.revision);
 
-    // After retry in the fresh process, remaining worktree is removed & errors cleared
+    // After retry in the fresh process, revision increments, remaining worktree is removed, and incremental poll sees recovery
+    assert.ok(
+      Number.isInteger(after.revision) && after.revision > before.revision,
+      `Expected post-restart retry revision to increment (got ${after.revision} vs ${before.revision})`
+    );
     assert.equal(after.worktreesCleanedUp, true);
     assert.deepEqual(after.worktreeCleanupErrors, []);
     assert.equal(after.workers.find((w) => w.name === "worker_busy")?.worktreePath, null);
     assert.equal(fs.existsSync(wtBusyPath), false);
+
+    assert.notEqual(pollAfterRetry.structuredContent?.unchanged, true);
+    assert.equal(pollAfterRetry.structuredContent?.swarm?.revision, after.revision);
+    assert.equal(pollAfterRetry.structuredContent?.swarm?.worktreesCleanedUp, true);
+    assert.deepEqual(pollAfterRetry.structuredContent?.swarm?.worktreeCleanupErrors, []);
+    assert.equal(
+      pollAfterRetry.structuredContent?.swarm?.workers?.find((w) => w.name === "worker_busy")?.worktreePath,
+      null
+    );
   } finally {
     if (lockedSubDir) {
       await fsp.chmod(lockedSubDir, 0o755).catch(() => {});
@@ -243,6 +293,8 @@ test("live-runtime stop does not swallow cleanupSwarmWorktrees thrown exceptions
     );
 
     const runningSnap = await waitForWorktrees(swarmId, env, 1);
+    const runningRevision = runningSnap.revision;
+    const runningLastSeq = runningSnap.board.at(-1)?.seq || 0;
     const wtPath = runningSnap.workers[0].worktreePath;
     assert.ok(wtPath && fs.existsSync(wtPath));
 
@@ -254,17 +306,56 @@ test("live-runtime stop does not swallow cleanupSwarmWorktrees thrown exceptions
     });
 
     assert.equal(stopped.status, "stopped");
+    assert.ok(Number.isInteger(stopped.revision) && stopped.revision > runningRevision);
     assert.equal(stopped.worktreesCleanedUp, false);
     assert.ok(stopped.worktreeCleanupErrors.some((e) => e.includes("EPERM: simulated worktree lock")));
     assert.equal(stopped.workers[0].worktreePath, wtPath);
     assert.equal(fs.existsSync(wtPath), true);
 
-    // Retry on the live runtime recovers cleanly
-    const recovered = await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: true });
-    assert.equal(recovered.worktreesCleanedUp, true);
-    assert.deepEqual(recovered.worktreeCleanupErrors, []);
-    assert.equal(recovered.workers[0].worktreePath, null);
-    assert.equal(fs.existsSync(wtPath), false);
+    // Verify incremental delta polling via MagpieMcpServer observes the cleanup failure
+    const prevPluginData = process.env.PLUGIN_DATA;
+    process.env.PLUGIN_DATA = dataDir;
+    try {
+      const server = new MagpieMcpServer();
+      const pollFailure = await server.handleToolCall("magpie_ui_get_swarm", {
+        swarmId,
+        sinceRevision: runningRevision,
+        sinceSeq: runningLastSeq
+      });
+      assert.equal(pollFailure.structuredContent?.delta, true);
+      assert.equal(pollFailure.structuredContent?.swarm?.revision, stopped.revision);
+      assert.equal(pollFailure.structuredContent?.swarm?.worktreesCleanedUp, false);
+      assert.ok(
+        pollFailure.structuredContent?.swarm?.worktreeCleanupErrors?.some((e) =>
+          e.includes("EPERM: simulated worktree lock")
+        )
+      );
+      assert.equal(pollFailure.structuredContent?.swarm?.workers?.[0]?.worktreePath, wtPath);
+
+      // Retry on the live runtime recovers cleanly and increments revision again
+      const stoppedLastSeq = stopped.board.at(-1)?.seq || 0;
+      const recovered = await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: true });
+      assert.ok(Number.isInteger(recovered.revision) && recovered.revision > stopped.revision);
+      assert.equal(recovered.worktreesCleanedUp, true);
+      assert.deepEqual(recovered.worktreeCleanupErrors, []);
+      assert.equal(recovered.workers[0].worktreePath, null);
+      assert.equal(fs.existsSync(wtPath), false);
+
+      // Incremental delta polling sees the recovery state
+      const pollRecovered = await server.handleToolCall("magpie_ui_get_swarm", {
+        swarmId,
+        sinceRevision: stopped.revision,
+        sinceSeq: stoppedLastSeq
+      });
+      assert.equal(pollRecovered.structuredContent?.delta, true);
+      assert.equal(pollRecovered.structuredContent?.swarm?.revision, recovered.revision);
+      assert.equal(pollRecovered.structuredContent?.swarm?.worktreesCleanedUp, true);
+      assert.deepEqual(pollRecovered.structuredContent?.swarm?.worktreeCleanupErrors, []);
+      assert.equal(pollRecovered.structuredContent?.swarm?.workers?.[0]?.worktreePath, null);
+    } finally {
+      if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+      else process.env.PLUGIN_DATA = prevPluginData;
+    }
   } finally {
     await gateway.close().catch(() => {});
     await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});

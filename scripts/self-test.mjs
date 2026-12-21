@@ -10,8 +10,15 @@ import zlib from "node:zlib";
 import { compactMessagesIfNeeded } from "./agent-loop.mjs";
 import { parseCliCommand } from "./cli.mjs";
 import { runPostEditSyntaxCheck, searchWorkspaceText } from "./code-intel.mjs";
+import { MagpieMcpServer, MAX_STRUCTURED_SNAPSHOT_BYTES } from "./mcp-server.mjs";
 import { runSwarmUiKeyboardRegressionTest } from "./ui-a11y-test.mjs";
 import * as swarmEngine from "./swarm-engine.mjs";
+import {
+  getMagpieSwarmLiveMeta,
+  postToMagpieSwarm,
+  startMagpieSwarm,
+  stopMagpieSwarm
+} from "./swarm-engine.mjs";
 import * as swarmRunner from "./swarm-runner.mjs";
 import { compileGlobMatcher, loadWorkspaceRules } from "./workspace-rules.mjs";
 import { createWorkerWorktree } from "./worktree-manager.mjs";
@@ -192,8 +199,205 @@ function generateSolidRgbPng(width, height, r, g, b) {
   ]);
 }
 
+async function runRevisionDeltaPollingTests() {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-polling-test-"));
+  const prevPluginData = process.env.PLUGIN_DATA;
+  process.env.PLUGIN_DATA = tmpDir;
+
+  // Local mock gateway so live swarm stays active in-memory without external LLM calls
+  const mockServer = http.createServer((req, res) => {
+    if (req.url && req.url.endsWith("/models")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "codex/gpt-6.1-terra",
+              owned_by: "codex",
+              tool_call: true,
+              reasoning: true
+            }
+          ]
+        })
+      );
+      return;
+    }
+    // Hold worker turn open until aborted by stopMagpieSwarm
+    req.on("close", () => {
+      if (!res.writableEnded) res.end();
+    });
+  });
+
+  await new Promise((resolve) => mockServer.listen(0, "127.0.0.1", resolve));
+  const { port } = mockServer.address();
+  const mockBaseUrl = `http://127.0.0.1:${port}`;
+  const env = { ...process.env, PLUGIN_DATA: tmpDir };
+  let swarmId = null;
+
+  try {
+    const mcp = new MagpieMcpServer();
+    const { swarmId: createdId, snapshot: initialSnap } = await startMagpieSwarm(
+      {
+        title: "Polling & Delta Regression Swarm",
+        model: "codex/gpt-6.1-terra",
+        workspaceRoot: tmpDir,
+        background: true,
+        configOverrides: { baseUrl: mockBaseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "author", role: "author", task: "Implement feature A." },
+          { name: "verifier", role: "verifier", dependsOn: ["author"], task: "Verify feature A." }
+        ]
+      },
+      env
+    );
+    swarmId = createdId;
+    assert.ok(Number.isInteger(initialSnap.revision) && initialSnap.revision >= 1, "Initial snapshot must have integer revision");
+
+    // 1. Backward compatibility: calling without sinceRevision returns full trimmed swarm
+    const full1 = await mcp.handleToolCall("magpie_ui_get_swarm", { swarmId });
+    assert.ok(full1.structuredContent?.swarm, "Full fetch missing swarm");
+    assert.equal(full1.structuredContent.delta, undefined, "Full fetch must not set delta");
+    assert.equal(full1.structuredContent.unchanged, undefined, "Full fetch must not set unchanged");
+    const rev1 = full1.structuredContent.swarm.revision;
+    const seq1 = full1.structuredContent.swarm.board[full1.structuredContent.swarm.board.length - 1].seq;
+    assert.equal(mcp.stats.cacheMisses, 1, "First full fetch should populate cache");
+    const trimsAfterFirstFull = mcp.stats.trimCalls;
+
+    // 2. Cache reuse on repeated read of same revision (0 extra trim calls)
+    const full2 = await mcp.handleToolCall("magpie_ui_get_swarm", { swarmId });
+    assert.equal(mcp.stats.cacheHits, 1, "Second full fetch at same revision must hit cache");
+    assert.equal(mcp.stats.trimCalls, trimsAfterFirstFull, "Cache hit must not re-run trimSnapshotForPayload");
+    assert.equal(full2.structuredContent.swarm.revision, rev1);
+
+    // 3. Unchanged poll: matching sinceRevision returns <512 bytes & 0 trim calls
+    const unchangedRes = await mcp.handleToolCall("magpie_ui_get_swarm", {
+      swarmId,
+      sinceRevision: rev1,
+      sinceSeq: seq1
+    });
+    assert.equal(unchangedRes.structuredContent?.unchanged, true, "Expected unchanged: true");
+    assert.equal(unchangedRes.structuredContent?.swarmId, swarmId);
+    assert.equal(unchangedRes.structuredContent?.revision, rev1);
+    assert.ok(typeof unchangedRes.structuredContent?.status === "string");
+    assert.ok(typeof unchangedRes.structuredContent?.updatedAt === "string");
+    assert.equal(unchangedRes.structuredContent?.swarm, undefined, "Unchanged response must omit full swarm");
+    assert.equal(mcp.stats.trimCalls, trimsAfterFirstFull, "Unchanged poll must trigger zero trimSnapshotForPayload calls");
+    const unchangedWireBytes = Buffer.byteLength(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        id: 1,
+        result: {
+          content: [{ type: "text", text: unchangedRes.text }],
+          structuredContent: unchangedRes.structuredContent
+        }
+      }),
+      "utf8"
+    );
+    assert.ok(unchangedWireBytes < 512, `Unchanged poll payload (${unchangedWireBytes} bytes) must be < 512 bytes`);
+
+    // 4. Mutation bumps revision, invalidates cache, and delta poll returns only seq > sinceSeq
+    await postToMagpieSwarm(swarmId, { from: "user", to: ["@author"], kind: "message", text: "Delta msg A" }, env);
+    await postToMagpieSwarm(swarmId, { from: "user", to: ["@verifier"], kind: "review", text: "Delta msg B" }, env);
+    const liveMetaAfterPost = getMagpieSwarmLiveMeta(swarmId, env);
+    assert.ok(liveMetaAfterPost && liveMetaAfterPost.revision > rev1, "Mutation must bump revision");
+
+    const deltaRes = await mcp.handleToolCall("magpie_ui_get_swarm", {
+      swarmId,
+      sinceRevision: rev1,
+      sinceSeq: seq1
+    });
+    assert.equal(deltaRes.structuredContent?.delta, true, "Expected delta: true on stale revision with valid sinceSeq");
+    const deltaEntries = deltaRes.structuredContent?.swarm?.boardDelta || [];
+    assert.equal(deltaEntries.length, 2, `Expected exactly 2 delta messages, got ${deltaEntries.length}`);
+    assert.ok(deltaEntries.every((m) => m.seq > seq1), "All delta messages must have seq > sinceSeq");
+    assert.equal(deltaEntries[0].text, "Delta msg A");
+    assert.equal(deltaEntries[1].text, "Delta msg B");
+
+    // Verify full fetch after mutation misses cache (invalidation) and matches delta order/count
+    const fullAfterMut = await mcp.handleToolCall("magpie_ui_get_swarm", { swarmId });
+    assert.equal(mcp.stats.cacheMisses, 2, "Cache must be invalidated after mutation");
+    const fullBoard = fullAfterMut.structuredContent.swarm.board;
+    assert.deepEqual(
+      fullBoard.filter((m) => m.seq > seq1),
+      deltaEntries,
+      "Delta messages must match full fetch board order and content"
+    );
+    const rev2 = fullAfterMut.structuredContent.swarm.revision;
+
+    // 5. Invalid / out-of-range sinceSeq falls back to full trimmed snapshot
+    const gapFallback = await mcp.handleToolCall("magpie_ui_get_swarm", {
+      swarmId,
+      sinceRevision: rev1,
+      sinceSeq: 99999
+    });
+    assert.equal(gapFallback.structuredContent?.delta, undefined, "Out-of-range sinceSeq must fall back to full snapshot");
+    assert.ok(Array.isArray(gapFallback.structuredContent?.swarm?.board), "Fallback must return full board array");
+
+    // 6. Trim fallback when oversized delta exceeds 450 KiB budget and slices board entries (>80 msgs)
+    const bigText = "X".repeat(6 * 1024);
+    for (let i = 0; i < 85; i++) {
+      await postToMagpieSwarm(
+        swarmId,
+        { from: "user", to: ["@all"], kind: "message", text: `BIG_${i}_${bigText}` },
+        env
+      );
+    }
+    const trimFallback = await mcp.handleToolCall("magpie_ui_get_swarm", {
+      swarmId,
+      sinceRevision: rev2,
+      sinceSeq: 1
+    });
+    assert.equal(trimFallback.structuredContent?.delta, undefined, "Oversized trimmed delta must fall back to full trimmed snapshot");
+    assert.ok(Array.isArray(trimFallback.structuredContent?.swarm?.board), "Trim fallback must return full trimmed board");
+    const trimBytes = Buffer.byteLength(JSON.stringify(trimFallback.structuredContent), "utf8");
+    assert.ok(
+      trimBytes <= MAX_STRUCTURED_SNAPSHOT_BYTES + 2048,
+      `Trimmed fallback (${trimBytes} bytes) exceeded budget`
+    );
+
+    // 7. Disk-only swarm fallback (no revision -> full; matching revision -> unchanged; stale -> full)
+    const diskId = "swarm_disk_only_test";
+    const swarmsDir = path.join(tmpDir, "swarms");
+    await fsp.mkdir(swarmsDir, { recursive: true });
+    await fsp.writeFile(
+      path.join(swarmsDir, `${diskId}.json`),
+      JSON.stringify({
+        swarmId: diskId,
+        title: "Disk Only Legacy",
+        status: "completed",
+        workspaceRoot: tmpDir,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+        wallTimeMs: 1200,
+        board: [{ seq: 1, timestamp: new Date().toISOString(), from: "coordinator", to: ["@all"], kind: "brief", text: "Hi" }],
+        workers: []
+      }),
+      "utf8"
+    );
+    const diskLegacyRes = await mcp.handleToolCall("magpie_ui_get_swarm", {
+      swarmId: diskId,
+      sinceRevision: 1,
+      sinceSeq: 1
+    });
+    assert.equal(diskLegacyRes.structuredContent?.unchanged, undefined, "Legacy disk swarm without revision must fall back to full snapshot");
+    assert.equal(diskLegacyRes.structuredContent?.swarm?.swarmId, diskId);
+
+    // Stop live swarm cleanly
+    await stopMagpieSwarm(swarmId, env);
+  } finally {
+    if (swarmId) {
+      await stopMagpieSwarm(swarmId, env).catch(() => {});
+    }
+    mockServer.close();
+    mockServer.closeAllConnections?.();
+    if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPluginData;
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+}
+
 async function main() {
-  const offline = process.argv.includes("--offline");
+  const offline = process.argv.includes("--offline") || process.argv.includes("--offline-only");
   const tmpDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-bridge-test-"));
   const tmpParityDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-parity-test-"));
   const tmpVisionDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-vision-test-"));
@@ -282,6 +486,15 @@ async function main() {
       "magpie_ui_stop_swarm must declare boolean cleanupWorktrees property"
     );
 
+    const uiGetSchemaProps = toolMap.get("magpie_ui_get_swarm")?.inputSchema?.properties || {};
+    assert.equal(uiGetSchemaProps.sinceRevision?.type, "integer", "magpie_ui_get_swarm missing integer sinceRevision");
+    assert.equal(uiGetSchemaProps.sinceSeq?.type, "integer", "magpie_ui_get_swarm missing integer sinceSeq");
+    assert.deepEqual(
+      toolMap.get("magpie_ui_get_swarm")?.inputSchema?.required,
+      ["swarmId"],
+      "magpie_ui_get_swarm must keep only swarmId required for backward compatibility"
+    );
+
     const resourcesList = await client.request("resources/list", {});
     const uiResMeta = resourcesList.resources.find((r) => r.uri === "ui://magpie/swarm.html");
     assert.ok(uiResMeta, "ui://magpie/swarm.html missing from resources/list");
@@ -362,6 +575,12 @@ async function main() {
 
     console.log(
       `   OK -> ${toolsRes.tools.length} tools verified (v${EXPECTED_VERSION}), ui://magpie/swarm.html ready (${(htmlBytes / 1024).toFixed(1)} KiB)`
+    );
+
+    console.log("1b. Testing revision/delta polling, trim fallback, and snapshot cache invalidation...");
+    await runRevisionDeltaPollingTests();
+    console.log(
+      "   OK -> unchanged polls (<512B, 0 trims), incremental deltas, 450 KiB trim fallback, disk fallback & cache invalidation verified"
     );
 
     console.log("2. Testing open_magpie_swarm({}) entrypoint launch & app-only UI tool...");

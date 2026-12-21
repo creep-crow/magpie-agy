@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import path from "node:path";
 import {
   maskSecret,
+  resolveDataDir,
   resolveRuntimeConfig,
   updateStoredConfig
 } from "./config.mjs";
@@ -25,6 +26,8 @@ import {
 import {
   startMagpieSwarm,
   getMagpieSwarmSnapshot,
+  getMagpieSwarmLiveMeta,
+  getMagpieSwarmDeltaSnapshot,
   listMagpieSwarms,
   postToMagpieSwarm,
   stopMagpieSwarm,
@@ -47,6 +50,7 @@ const UI_RESOURCE_MIME = "text/html;profile=mcp-app";
 const DEFAULT_UI_HTML_PATH = path.resolve(__dirname, "..", "assets", "swarm-ui.html");
 const MAX_UI_HTML_BYTES = 10 * 1024 * 1024;
 const MAX_STRUCTURED_SNAPSHOT_BYTES = 450 * 1024;
+const MAX_SNAPSHOT_CACHE_ENTRIES = 32;
 const MAX_SWARM_LIST_ITEMS = 50;
 
 function normalizeStringArrayArg(val) {
@@ -136,24 +140,28 @@ function trimVerifyResult(verifyResult, maxOutputChars) {
   };
 }
 
-function trimSnapshotForPayload(snapshot, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTES) {
-  if (!snapshot || typeof snapshot !== "object") return snapshot;
+const SNAPSHOT_TRIM_STAGES = [
+  { msgChars: 4000, summaryChars: 4000, verifyChars: 1500, maxBoard: 80, maxFilesRead: 120 },
+  { msgChars: 1600, summaryChars: 1600, verifyChars: 600, maxBoard: 50, maxFilesRead: 50 },
+  { msgChars: 700, summaryChars: 700, verifyChars: 250, maxBoard: 25, maxFilesRead: 25 },
+  { msgChars: 300, summaryChars: 300, verifyChars: 120, maxBoard: 12, maxFilesRead: 10 }
+];
+
+function trimSnapshotForPayloadWithMeta(snapshot, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTES) {
+  if (!snapshot || typeof snapshot !== "object") {
+    return { trimmed: snapshot, boardTrimmed: false, fitsBudget: true };
+  }
   const serialized = JSON.stringify(snapshot);
   if (Buffer.byteLength(serialized, "utf8") <= maxBytes) {
-    return snapshot;
+    return { trimmed: snapshot, boardTrimmed: false, fitsBudget: true };
   }
 
-  const stages = [
-    { msgChars: 4000, summaryChars: 4000, verifyChars: 1500, maxBoard: 80, maxFilesRead: 120 },
-    { msgChars: 1600, summaryChars: 1600, verifyChars: 600, maxBoard: 50, maxFilesRead: 50 },
-    { msgChars: 700, summaryChars: 700, verifyChars: 250, maxBoard: 25, maxFilesRead: 25 },
-    { msgChars: 300, summaryChars: 300, verifyChars: 120, maxBoard: 12, maxFilesRead: 10 }
-  ];
-
   let trimmed = snapshot;
-  for (const s of stages) {
+  let boardTrimmed = false;
+  for (const s of SNAPSHOT_TRIM_STAGES) {
     const rawBoard = Array.isArray(snapshot.board) ? snapshot.board : [];
-    const slicedBoard = rawBoard.length > s.maxBoard ? rawBoard.slice(-s.maxBoard) : rawBoard;
+    boardTrimmed = rawBoard.length > s.maxBoard;
+    const slicedBoard = boardTrimmed ? rawBoard.slice(-s.maxBoard) : rawBoard;
     const rawWorkers = Array.isArray(snapshot.workers) ? snapshot.workers : [];
 
     trimmed = {
@@ -180,11 +188,71 @@ function trimSnapshotForPayload(snapshot, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYT
     };
 
     if (Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes) {
-      return trimmed;
+      return { trimmed, boardTrimmed, fitsBudget: true };
     }
   }
 
-  return trimmed;
+  return {
+    trimmed,
+    boardTrimmed,
+    fitsBudget: Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes
+  };
+}
+
+function trimSnapshotForPayload(snapshot, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTES) {
+  return trimSnapshotForPayloadWithMeta(snapshot, maxBytes).trimmed;
+}
+
+function trimDeltaForPayload(deltaSwarm, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTES) {
+  if (!deltaSwarm || typeof deltaSwarm !== "object") {
+    return { trimmed: deltaSwarm, boardTrimmed: false, fitsBudget: true };
+  }
+  const serialized = JSON.stringify(deltaSwarm);
+  if (Buffer.byteLength(serialized, "utf8") <= maxBytes) {
+    return { trimmed: deltaSwarm, boardTrimmed: false, fitsBudget: true };
+  }
+
+  let trimmed = deltaSwarm;
+  let boardTrimmed = false;
+  for (const s of SNAPSHOT_TRIM_STAGES) {
+    const rawDelta = Array.isArray(deltaSwarm.boardDelta) ? deltaSwarm.boardDelta : [];
+    boardTrimmed = rawDelta.length > s.maxBoard;
+    const slicedDelta = boardTrimmed ? rawDelta.slice(-s.maxBoard) : rawDelta;
+    const rawWorkers = Array.isArray(deltaSwarm.workers) ? deltaSwarm.workers : [];
+
+    trimmed = {
+      ...deltaSwarm,
+      boardDelta: slicedDelta.map((m) => ({
+        ...m,
+        text: truncateText(String(m?.text ?? ""), s.msgChars)
+      })),
+      workers: rawWorkers.map((w) => ({
+        ...w,
+        task: typeof w?.task === "string" ? truncateText(w.task, s.summaryChars) : w?.task,
+        filesRead: Array.isArray(w?.filesRead) ? w.filesRead.slice(0, s.maxFilesRead) : [],
+        verifyResult: trimVerifyResult(w?.verifyResult, s.verifyChars),
+        lastSummary: typeof w?.lastSummary === "string" ? truncateText(w.lastSummary, s.summaryChars) : w?.lastSummary,
+        error: typeof w?.error === "string" ? truncateText(w.error, s.summaryChars) : w?.error
+      })),
+      ...(Array.isArray(deltaSwarm.worktreeCleanupErrors)
+        ? {
+            worktreeCleanupErrors: deltaSwarm.worktreeCleanupErrors.map((e) =>
+              truncateText(String(e ?? ""), s.summaryChars)
+            )
+          }
+        : {})
+    };
+
+    if (Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes) {
+      return { trimmed, boardTrimmed, fitsBudget: true };
+    }
+  }
+
+  return {
+    trimmed,
+    boardTrimmed,
+    fitsBudget: Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes
+  };
 }
 
 async function buildGatewaySummary() {
@@ -1003,12 +1071,21 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "magpie_ui_get_swarm",
-    description: "App-only: fetch the latest SwarmSnapshot for a given swarmId.",
+    description:
+      "App-only: fetch the latest SwarmSnapshot for a given swarmId, with optional revision/board-sequence delta polling.",
     _meta: APP_ONLY_META,
     inputSchema: {
       type: "object",
       properties: {
-        swarmId: { type: "string" }
+        swarmId: { type: "string" },
+        sinceRevision: {
+          type: "integer",
+          description: "Optional last-seen swarm revision for unchanged/delta polling."
+        },
+        sinceSeq: {
+          type: "integer",
+          description: "Optional highest board message seq already held by the client."
+        }
       },
       required: ["swarmId"]
     }
@@ -1097,6 +1174,62 @@ class MagpieMcpServer {
     this.nextClientReqId = 1;
     this.pendingClientRequests = new Map();
     this.buffer = Buffer.alloc(0);
+    this.snapshotCache = new Map();
+    this.stats = {
+      cacheHits: 0,
+      cacheMisses: 0,
+      unchangedPolls: 0,
+      deltaPolls: 0,
+      fullFallbackPolls: 0,
+      trimCalls: 0
+    };
+  }
+
+  setCachedSnapshot(cacheKey, entry) {
+    if (this.snapshotCache.has(cacheKey)) {
+      this.snapshotCache.delete(cacheKey);
+    }
+    this.snapshotCache.set(cacheKey, entry);
+    if (this.snapshotCache.size > MAX_SNAPSHOT_CACHE_ENTRIES) {
+      const oldestKey = this.snapshotCache.keys().next().value;
+      if (oldestKey !== undefined) this.snapshotCache.delete(oldestKey);
+    }
+  }
+
+  async getCachedTrimmedSnapshot(swarmId, env = process.env) {
+    const liveMeta = getMagpieSwarmLiveMeta(swarmId, env);
+    if (liveMeta) {
+      const cacheKey = `${resolveDataDir(env)}::${liveMeta.swarmId}`;
+      const cached = this.snapshotCache.get(cacheKey);
+      if (cached && cached.revision === liveMeta.revision) {
+        this.stats.cacheHits++;
+        return cached;
+      }
+      this.stats.cacheMisses++;
+      const snapshot = await getMagpieSwarmSnapshot(swarmId, env);
+      if (!snapshot) return null;
+      this.stats.trimCalls++;
+      const { trimmed, boardTrimmed } = trimSnapshotForPayloadWithMeta(snapshot);
+      const entry = {
+        revision: Number.isInteger(snapshot.revision) ? snapshot.revision : liveMeta.revision,
+        snapshot,
+        trimmed,
+        boardTrimmed
+      };
+      this.setCachedSnapshot(cacheKey, entry);
+      return entry;
+    }
+
+    const snapshot = await getMagpieSwarmSnapshot(swarmId, env);
+    if (!snapshot) return null;
+    this.stats.trimCalls++;
+    const { trimmed, boardTrimmed } = trimSnapshotForPayloadWithMeta(snapshot);
+    return {
+      revision: Number.isInteger(snapshot.revision) ? snapshot.revision : null,
+      snapshot,
+      trimmed,
+      boardTrimmed
+    };
   }
 
   sendRaw(obj) {
@@ -1349,11 +1482,85 @@ class MagpieMcpServer {
     if (name === "magpie_ui_get_swarm") {
       const swarmId = String(args.swarmId || "").trim();
       if (!swarmId) throw new Error("'swarmId' is required.");
-      const swarm = await getMagpieSwarmSnapshot(swarmId, process.env);
-      if (!swarm) throw new Error(`Swarm not found: ${swarmId}`);
+
+      const hasSinceRevision = Number.isInteger(args.sinceRevision);
+      const sinceRevision = hasSinceRevision ? args.sinceRevision : null;
+      const hasSinceSeq = Number.isInteger(args.sinceSeq) && args.sinceSeq >= 0;
+      const sinceSeq = hasSinceSeq ? args.sinceSeq : null;
+
+      if (hasSinceRevision) {
+        const liveMeta = getMagpieSwarmLiveMeta(swarmId, process.env);
+        if (liveMeta) {
+          if (sinceRevision === liveMeta.revision) {
+            this.stats.unchangedPolls++;
+            return {
+              text: `Swarm ${liveMeta.swarmId}: unchanged (rev ${liveMeta.revision})`,
+              structuredContent: {
+                unchanged: true,
+                swarmId: liveMeta.swarmId,
+                revision: liveMeta.revision,
+                updatedAt: liveMeta.updatedAt,
+                status: liveMeta.status
+              }
+            };
+          }
+
+          if (hasSinceSeq) {
+            const deltaRes = getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, process.env);
+            if (deltaRes && deltaRes.delta) {
+              this.stats.trimCalls++;
+              const { trimmed, boardTrimmed, fitsBudget } = trimDeltaForPayload(
+                deltaRes.delta,
+                MAX_STRUCTURED_SNAPSHOT_BYTES
+              );
+              if (!boardTrimmed && fitsBudget) {
+                this.stats.deltaPolls++;
+                return {
+                  text: `Swarm ${trimmed.swarmId}: ${trimmed.status} (rev ${trimmed.revision}, +${trimmed.boardDelta.length} board)`,
+                  structuredContent: {
+                    delta: true,
+                    sinceRevision,
+                    sinceSeq,
+                    swarm: trimmed
+                  }
+                };
+              }
+            }
+          }
+
+          this.stats.fullFallbackPolls++;
+        } else {
+          // Disk-only swarm: check for matching revision, otherwise fall back to full trimmed snapshot
+          const diskSnap = await getMagpieSwarmSnapshot(swarmId, process.env);
+          if (!diskSnap) throw new Error(`Swarm not found: ${swarmId}`);
+          if (Number.isInteger(diskSnap.revision) && diskSnap.revision === sinceRevision) {
+            this.stats.unchangedPolls++;
+            return {
+              text: `Swarm ${diskSnap.swarmId}: unchanged (rev ${diskSnap.revision})`,
+              structuredContent: {
+                unchanged: true,
+                swarmId: diskSnap.swarmId,
+                revision: diskSnap.revision,
+                updatedAt: diskSnap.updatedAt,
+                status: diskSnap.status
+              }
+            };
+          }
+          this.stats.fullFallbackPolls++;
+          this.stats.trimCalls++;
+          const trimmed = trimSnapshotForPayload(diskSnap);
+          return {
+            text: `Swarm ${trimmed.swarmId}: ${trimmed.status}`,
+            structuredContent: { swarm: trimmed }
+          };
+        }
+      }
+
+      const cached = await this.getCachedTrimmedSnapshot(swarmId, process.env);
+      if (!cached) throw new Error(`Swarm not found: ${swarmId}`);
       return {
-        text: `Swarm ${swarm.swarmId}: ${swarm.status}`,
-        structuredContent: { swarm: trimSnapshotForPayload(swarm) }
+        text: `Swarm ${cached.trimmed.swarmId}: ${cached.trimmed.status}`,
+        structuredContent: { swarm: cached.trimmed }
       };
     }
 
@@ -1943,26 +2150,40 @@ class MagpieMcpServer {
   }
 }
 
-if (process.argv[2] === "--cli") {
-  runCli(process.argv.slice(3), {
-    server: new MagpieMcpServer(),
-    version: SERVER_VERSION,
-    extractToolText
-  })
-    .then((code) => {
-      process.exitCode = code;
+export {
+  MagpieMcpServer,
+  MAX_STRUCTURED_SNAPSHOT_BYTES,
+  trimSnapshotForPayload,
+  trimSnapshotForPayloadWithMeta,
+  trimDeltaForPayload
+};
+
+const isMainModule =
+  Boolean(process.argv[1]) &&
+  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isMainModule) {
+  if (process.argv[2] === "--cli") {
+    runCli(process.argv.slice(3), {
+      server: new MagpieMcpServer(),
+      version: SERVER_VERSION,
+      extractToolText
     })
-    .catch((err) => {
-      process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
-      process.exitCode = 1;
+      .then((code) => {
+        process.exitCode = code;
+      })
+      .catch((err) => {
+        process.stderr.write(`Error: ${err instanceof Error ? err.message : String(err)}\n`);
+        process.exitCode = 1;
+      });
+  } else if (process.argv.includes("--help") || process.argv.includes("-h")) {
+    void runCli(["help"], {
+      server: new MagpieMcpServer(),
+      version: SERVER_VERSION,
+      extractToolText
     });
-} else if (process.argv.includes("--help") || process.argv.includes("-h")) {
-  void runCli(["help"], {
-    server: new MagpieMcpServer(),
-    version: SERVER_VERSION,
-    extractToolText
-  });
-} else {
-  const server = new MagpieMcpServer();
-  server.listen();
+  } else {
+    const server = new MagpieMcpServer();
+    server.listen();
+  }
 }

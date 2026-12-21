@@ -1,11 +1,12 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   startMagpieSwarm,
   getMagpieSwarmSnapshot,
@@ -981,5 +982,304 @@ test("CLI dispatches swarm-retry and swarm-stop --keep-worktrees to magpie_swarm
       swarmId: "sw-789"
     }
   });
+});
+
+const MCP_SERVER_SCRIPT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "mcp-server.mjs");
+
+function spawnLiveMcpServer(env) {
+  const child = spawn(process.execPath, [MCP_SERVER_SCRIPT], {
+    env,
+    stdio: ["pipe", "pipe", "pipe"]
+  });
+  let nextId = 1;
+  let stdoutBuf = "";
+  let stderrBuf = "";
+  const pending = new Map();
+
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk) => {
+    stdoutBuf += chunk;
+    let nlIdx;
+    while ((nlIdx = stdoutBuf.indexOf("\n")) !== -1) {
+      const line = stdoutBuf.slice(0, nlIdx).trim();
+      stdoutBuf = stdoutBuf.slice(nlIdx + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        continue;
+      }
+      if (msg && msg.id !== undefined && pending.has(msg.id)) {
+        const { resolve, reject, timer } = pending.get(msg.id);
+        pending.delete(msg.id);
+        clearTimeout(timer);
+        if (msg.error) {
+          reject(new Error(msg.error.message || JSON.stringify(msg.error)));
+        } else {
+          resolve(msg.result);
+        }
+      }
+    }
+  });
+
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk) => {
+    stderrBuf += chunk;
+  });
+
+  child.on("exit", (code, signal) => {
+    for (const [id, entry] of pending.entries()) {
+      clearTimeout(entry.timer);
+      entry.reject(new Error(`MCP server exited early (code=${code}, signal=${signal}): ${stderrBuf}`));
+      pending.delete(id);
+    }
+  });
+
+  function request(method, params = {}, timeoutMs = 15_000) {
+    return new Promise((resolve, reject) => {
+      const id = nextId++;
+      const timer = setTimeout(() => {
+        pending.delete(id);
+        reject(new Error(`Timed out waiting for MCP response to ${method} (stderr: ${stderrBuf})`));
+      }, timeoutMs);
+      pending.set(id, { resolve, reject, timer });
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    });
+  }
+
+  async function close() {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    await new Promise((resolve) => {
+      const killTimer = setTimeout(() => {
+        try {
+          child.kill("SIGKILL");
+        } catch {
+          // ignore
+        }
+        resolve();
+      }, 5000);
+      child.once("exit", () => {
+        clearTimeout(killTimer);
+        resolve();
+      });
+      try {
+        child.stdin.end();
+      } catch {
+        try {
+          child.kill("SIGTERM");
+        } catch {
+          clearTimeout(killTimer);
+          resolve();
+        }
+      }
+    });
+  }
+
+  return { child, request, close, getStderr: () => stderrBuf };
+}
+
+function runCliSubprocess(cliArgs, env, timeoutMs = 15_000) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [MCP_SERVER_SCRIPT, "--cli", ...cliArgs], {
+      env,
+      stdio: ["ignore", "pipe", "pipe"]
+    });
+    let stdout = "";
+    let stderr = "";
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // ignore
+      }
+      reject(new Error(`CLI subprocess timed out: ${cliArgs.join(" ")}`));
+    }, timeoutMs);
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (c) => {
+      stdout += c;
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (c) => {
+      stderr += c;
+    });
+    child.on("error", (err) => {
+      clearTimeout(timer);
+      reject(err);
+    });
+    child.on("close", (code) => {
+      clearTimeout(timer);
+      let json = null;
+      try {
+        json = stdout.trim() ? JSON.parse(stdout) : null;
+      } catch {
+        json = null;
+      }
+      resolve({ code, stdout, stderr, json });
+    });
+  });
+}
+
+test("Real cross-process CLI swarm-retry reaches live owning MCP server process without re-running done workers", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-retry-crossproc-"));
+  const gateway = await createMockSwarmGateway(({ workerName, callNumber }) => {
+    if (workerName === "api" && callNumber === 1) {
+      return { statusCode: 500, errorMessage: "Simulated transient 500 on @api" };
+    }
+    return `Done ${workerName} #${callNumber}`;
+  });
+  const procEnv = {
+    ...process.env,
+    PLUGIN_DATA: tmpDir,
+    MAGPIE_BASE_URL: gateway.baseUrl,
+    MAGPIE_API_KEY: "test-key"
+  };
+
+  const serverProc = spawnLiveMcpServer(procEnv);
+  try {
+    await serverProc.request("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "cross-proc-test", version: "1.0.0" }
+    });
+
+    const startRes = await serverProc.request("tools/call", {
+      name: "magpie_swarm",
+      arguments: {
+        title: "Cross-Process Live Retry Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: tmpDir,
+        background: false,
+        inheritWorkspaceRules: false,
+        workers: [
+          { name: "schema", role: "author", task: "Define schema." },
+          { name: "api", role: "author", dependsOn: ["schema"], task: "Implement API." },
+          { name: "tests", role: "verifier", dependsOn: ["api"], task: "Verify API." }
+        ]
+      }
+    });
+
+    const startedSwarm = startRes?.structuredContent?.swarm;
+    assert.ok(startedSwarm?.swarmId, "Expected swarmId from magpie_swarm");
+    assert.equal(startedSwarm.status, "failed");
+    assert.equal(startedSwarm.canRetryLive, true, "Owning server must report canRetryLive=true");
+    assert.equal(gateway.getCalls("schema"), 1);
+    assert.equal(gateway.getCalls("api"), 1);
+    assert.equal(gateway.getCalls("tests"), 0);
+
+    // Separate CLI process querying swarm-status should observe canRetryLive === true while owner is alive
+    const statusBefore = await runCliSubprocess(["swarm-status", "--id", startedSwarm.swarmId, "--json"], procEnv);
+    assert.equal(statusBefore.code, 0, statusBefore.stderr);
+    assert.equal(statusBefore.json?.ok, true);
+    assert.equal(statusBefore.json?.data?.swarm?.status, "failed");
+    assert.equal(statusBefore.json?.data?.swarm?.canRetryLive, true);
+
+    // Separate CLI process executing swarm-retry must reach the live owning server process
+    const retryRes = await runCliSubprocess(
+      ["swarm-retry", "--id", startedSwarm.swarmId, "--workers", "api", "--text", "CLI retry note", "--json"],
+      procEnv
+    );
+    assert.equal(retryRes.code, 0, `Expected CLI swarm-retry exit 0, got ${retryRes.code}: ${retryRes.stdout} ${retryRes.stderr}`);
+    assert.equal(retryRes.json?.ok, true);
+    assert.equal(retryRes.json?.command, "swarm-retry");
+    assert.ok(
+      retryRes.json?.data?.swarm?.status === "running" || retryRes.json?.data?.swarm?.status === "completed",
+      `Expected swarm status running or completed, got ${retryRes.json?.data?.swarm?.status}`
+    );
+
+    // Wait for the retried swarm inside the live owning server process to complete
+    const completed = await waitForSwarmStatus(startedSwarm.swarmId, procEnv, ["completed", "failed"]);
+    assert.equal(completed.status, "completed");
+    assert.equal(gateway.getCalls("schema"), 1, "Completed @schema must not be re-run");
+    assert.equal(gateway.getCalls("api"), 2, "Failed @api must execute retry turn");
+    assert.equal(gateway.getCalls("tests"), 1, "Cascade-failed @tests must run after @api succeeds");
+    assert.ok(
+      completed.board.some((m) => m.from === "coordinator" && m.text.includes("CLI retry note")),
+      "Expected CLI retry note on board"
+    );
+
+    // Retrying an already-completed swarm via CLI must return the owning process validation error (exit 1)
+    const retryCompleted = await runCliSubprocess(
+      ["swarm-retry", "--id", startedSwarm.swarmId, "--json"],
+      procEnv
+    );
+    assert.equal(retryCompleted.code, 1);
+    assert.equal(retryCompleted.json?.ok, false);
+    assert.match(retryCompleted.json?.error || "", /completed/i);
+  } finally {
+    await serverProc.close();
+    await gateway.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("Real cross-process CLI swarm-retry rejects disk-only failed swarm after owner exits without auto-executing", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-retry-diskonly-proc-"));
+  const gateway = await createMockSwarmGateway(({ workerName }) => {
+    if (workerName === "api") {
+      return { statusCode: 500, errorMessage: "Persistent 500 on @api" };
+    }
+    return `Done ${workerName}`;
+  });
+  const procEnv = {
+    ...process.env,
+    PLUGIN_DATA: tmpDir,
+    MAGPIE_BASE_URL: gateway.baseUrl,
+    MAGPIE_API_KEY: "test-key"
+  };
+
+  let swarmId = null;
+  const serverProc = spawnLiveMcpServer(procEnv);
+  try {
+    await serverProc.request("initialize", {
+      protocolVersion: "2025-03-26",
+      capabilities: {},
+      clientInfo: { name: "disk-only-test", version: "1.0.0" }
+    });
+
+    const startRes = await serverProc.request("tools/call", {
+      name: "magpie_swarm",
+      arguments: {
+        title: "Disk-Only Non-Execution Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: tmpDir,
+        background: false,
+        inheritWorkspaceRules: false,
+        workers: [
+          { name: "schema", role: "author", task: "Define schema." },
+          { name: "api", role: "author", dependsOn: ["schema"], task: "Fail on API." }
+        ]
+      }
+    });
+    swarmId = startRes?.structuredContent?.swarm?.swarmId;
+    assert.ok(swarmId);
+    assert.equal(startRes?.structuredContent?.swarm?.status, "failed");
+    assert.equal(gateway.getCalls("api"), 1);
+
+    // Shut down the owning MCP server process so the swarm exists only on disk
+    await serverProc.close();
+
+    // Separate CLI status check must report canRetryLive === false
+    const statusAfterExit = await runCliSubprocess(["swarm-status", "--id", swarmId, "--json"], procEnv);
+    assert.equal(statusAfterExit.code, 0, statusAfterExit.stderr);
+    assert.equal(statusAfterExit.json?.data?.swarm?.canRetryLive, false);
+
+    // Separate CLI swarm-retry must refuse disk-only execution and exit 1 without calling gateway
+    const retryDiskOnly = await runCliSubprocess(
+      ["swarm-retry", "--id", swarmId, "--workers", "api", "--json"],
+      procEnv
+    );
+    assert.equal(retryDiskOnly.code, 1);
+    assert.equal(retryDiskOnly.json?.ok, false);
+    assert.match(retryDiskOnly.json?.error || "", /exists only on disk/i);
+    assert.equal(gateway.getCalls("api"), 1, "Disk-only history must never be auto-executed");
+  } finally {
+    await serverProc.close();
+    await gateway.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
 });
 

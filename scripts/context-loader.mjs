@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { canonicalizeExistingPath, resolveConfinedPath } from "./workspace-paths.mjs";
@@ -99,8 +100,17 @@ function isProbablyBinaryBuffer(buf) {
   return false;
 }
 
-async function readSingleSpec(rawSpec, cwd) {
-  const spec = parseFileSpec(rawSpec, cwd);
+function computeSeedKey(spec) {
+  return spec.startLine !== null
+    ? `${spec.filePath}#L${spec.startLine}-L${spec.endLine}`
+    : spec.filePath;
+}
+
+function sha256Hex(text) {
+  return crypto.createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
+}
+
+async function readParsedSpec(spec) {
   let stat;
   try {
     stat = await fsp.stat(spec.filePath);
@@ -146,11 +156,12 @@ async function readSingleSpec(rawSpec, cwd) {
     let cached = getCachedFileEntry(spec.filePath, stat.mtimeMs, stat.size);
     if (!cached) {
       const buf = await fsp.readFile(spec.filePath);
+      const format = AUDIO_FORMAT_BY_EXT[ext];
       cached = {
         mtimeMs: stat.mtimeMs,
         size: stat.size,
         type: "audio",
-        format: AUDIO_FORMAT_BY_EXT[ext],
+        format,
         base64: buf.toString("base64")
       };
       setCachedFileEntry(spec.filePath, cached);
@@ -201,10 +212,13 @@ async function readSingleSpec(rawSpec, cwd) {
     spec.startLine !== null ? ` (lines ${sliceStart}-${sliceEnd} of ${allLines.length})` : ` (${allLines.length} lines)`;
   const lang = ext.replace(/^\./, "") || "text";
   const blockText = `### File: ${spec.displayPath}${rangeLabel}\n\`\`\`${lang}\n${numbered}${truncatedNote}\n\`\`\``;
+  const contentHash = sha256Hex(`${numbered}${truncatedNote}`);
 
   return {
     kind: "text",
     spec,
+    seedKey: computeSeedKey(spec),
+    contentHash,
     blockText,
     blockBytes: Buffer.byteLength(numbered, "utf8")
   };
@@ -212,13 +226,37 @@ async function readSingleSpec(rawSpec, cwd) {
 
 /**
  * Reads all requested workspace files concurrently (with mtime+size LRU caching)
- * so multi-model councils can share pre-loaded data without re-reading disk.
+ * after deduplicating repeated specifications by canonical resolved path and line range,
+ * so multi-model councils and agent seeds do 0 redundant disk I/O or duplicate prompt blocks.
  */
 export async function preloadRawContextSpecs(fileSpecs = [], cwd = process.cwd()) {
   if (!Array.isArray(fileSpecs) || fileSpecs.length === 0) return [];
   const canonicalRoot = canonicalizeExistingPath(cwd);
-  return Promise.all(fileSpecs.map((spec) => readSingleSpec(spec, canonicalRoot)));
+
+  const uniqueSpecs = [];
+  const seenKeys = new Set();
+  const seenFullFiles = new Set();
+
+  for (const rawSpec of fileSpecs) {
+    const spec = parseFileSpec(rawSpec, canonicalRoot);
+    const key = computeSeedKey(spec);
+    if (seenKeys.has(key)) {
+      continue;
+    }
+    if (spec.startLine !== null && seenFullFiles.has(spec.filePath)) {
+      continue;
+    }
+    seenKeys.add(key);
+    if (spec.startLine === null) {
+      seenFullFiles.add(spec.filePath);
+    }
+    uniqueSpecs.push(spec);
+  }
+
+  return Promise.all(uniqueSpecs.map((spec) => readParsedSpec(spec)));
 }
+
+export const preloadContextSpecs = preloadRawContextSpecs;
 
 /**
  * Projects preloaded context entries onto a specific model's modality capabilities.
@@ -228,6 +266,7 @@ export function materializeContextForModel(preloadedItems, options = {}) {
   const supportsAudio = Boolean(options.supportsAudio);
 
   const textBlocks = [];
+  const textEntries = [];
   const multimodalParts = [];
   const warnings = [];
   let totalTextBytes = 0;
@@ -268,11 +307,22 @@ export function materializeContextForModel(preloadedItems, options = {}) {
       }
       totalTextBytes += item.blockBytes;
       textBlocks.push(item.blockText);
+      textEntries.push({
+        key: item.seedKey || computeSeedKey(item.spec),
+        filePath: item.spec.filePath,
+        displayPath: item.spec.displayPath,
+        startLine: item.spec.startLine,
+        endLine: item.spec.endLine,
+        hash: item.contentHash || sha256Hex(item.blockText),
+        blockText: item.blockText,
+        blockBytes: item.blockBytes
+      });
     }
   }
 
   return {
     textBlocks,
+    textEntries,
     multimodalParts,
     warnings,
     totalTextBytes

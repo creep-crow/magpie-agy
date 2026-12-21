@@ -606,14 +606,16 @@ function buildWorkerSystemPrompt(runtime, worker) {
     .join("\n\n");
 }
 
-function buildInitialWorkerPrompt(runtime, worker) {
+export function buildInitialWorkerPrompt(runtime, worker) {
   const parts = [];
   parts.push(`Assigned Task for @${worker.name} (${worker.role}, Phase ${worker.phase}):\n${worker.task}`);
 
-  if (worker.dependsOn.length > 0) {
+  const includedDepNames = new Set();
+  if (Array.isArray(worker.dependsOn) && worker.dependsOn.length > 0) {
     const depSections = worker.dependsOn.map((depName) => {
       const dep = runtime.workerMap.get(depName);
       if (!dep) return `- @${depName}: (unknown)`;
+      includedDepNames.add(dep.name);
       const modStr =
         dep.filesModified.length > 0 ? `Modified files: ${dep.filesModified.join(", ")}` : "Modified files: (none)";
       const verStr = dep.verifyResult
@@ -633,7 +635,10 @@ function buildInitialWorkerPrompt(runtime, worker) {
     parts.push(`## Upstream Completed Dependencies\n\n${depSections.join("\n\n")}`);
   }
 
-  parts.push(`## Shared Swarm Board Transcript\n\n${formatBoardTranscript(runtime.board)}`);
+  const boardEntries = Array.isArray(runtime.board)
+    ? runtime.board.filter((entry) => !(entry?.kind === "done" && includedDepNames.has(entry.from)))
+    : [];
+  parts.push(`## Shared Swarm Board Transcript\n\n${formatBoardTranscript(boardEntries)}`);
   return parts.join("\n\n");
 }
 

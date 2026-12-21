@@ -4,6 +4,12 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
+import {
+  enforcePersistedHistoryBudget,
+  partitionAndGroupMessages,
+  serializedUtf8Bytes,
+  truncateUtf8Text
+} from "./history-budget.mjs";
 import { createMetadataIndex } from "./metadata-index.mjs";
 import { loadContextFiles, parseFileSpec } from "./context-loader.mjs";
 import {
@@ -36,11 +42,10 @@ const SHELL_FORCE_SETTLE_MS = 1_000;
 const DEFAULT_MAX_STEPS = 16;
 const MAX_ALLOWED_STEPS = 50;
 
-const COMPACTION_CHAR_THRESHOLD = 180_000;
-const COMPACTION_MIN_TOOL_MESSAGES = 8;
-const COMPACTION_KEEP_RECENT_TOOLS = 6;
-const COMPACTION_TOOL_OUTPUT_MIN_CHARS = 1_200;
-const COMPACTION_HEAD_CHARS = 400;
+const COMPACTION_BYTE_THRESHOLD = 180_000;
+const COMPACTION_KEEP_RECENT_GROUPS = 6;
+const COMPACTION_MAX_SUMMARY_BYTES = 12_000;
+const COMPACTION_EXCERPT_CHARS = 220;
 const MAX_PERSISTED_DATA_URL_CHARS = 512_000;
 
 const READ_ONLY_BUILTIN_TOOLS = new Set([
@@ -954,75 +959,215 @@ async function executeAgentToolCall(
   return `Error: unknown tool "${name}".`;
 }
 
+function extractMessageTextPreview(content, maxChars = COMPACTION_EXCERPT_CHARS) {
+  let text = "";
+  if (typeof content === "string") {
+    text = content;
+  } else if (Array.isArray(content)) {
+    text = content
+      .map((p) => {
+        if (typeof p === "string") return p;
+        if (p?.type === "text" && typeof p.text === "string") return p.text;
+        if (p?.type === "image_url") return "[image]";
+        if (p?.type === "input_audio") return "[audio]";
+        return "";
+      })
+      .filter(Boolean)
+      .join(" ");
+  } else if (content != null) {
+    text = String(content);
+  }
+  const normalized = text.replace(/\s+/g, " ").trim();
+  if (normalized.length <= maxChars) return normalized;
+  return `${normalized.slice(0, maxChars)}...`;
+}
+
+function buildCheckpointSummaryText(compactedMessages, compactedBytes, maxSummaryBytes) {
+  const header = `[Context Checkpoint: compacted ${compactedMessages.length} earlier message(s) (${compactedBytes} bytes)]`;
+  const lines = [header];
+
+  for (const msg of compactedMessages) {
+    if (!msg || typeof msg !== "object") continue;
+    if (msg.role === "user") {
+      if (typeof msg.content === "string" && msg.content.startsWith("[Context Checkpoint:")) {
+        const priorPreview = extractMessageTextPreview(msg.content, COMPACTION_EXCERPT_CHARS * 2);
+        lines.push(`- [prior-checkpoint] ${priorPreview}`);
+      } else {
+        const preview = extractMessageTextPreview(msg.content, COMPACTION_EXCERPT_CHARS);
+        lines.push(`- [user] ${preview || "(empty)"}`);
+      }
+      continue;
+    }
+    if (msg.role === "assistant") {
+      const toolNames = Array.isArray(msg.tool_calls)
+        ? msg.tool_calls.map((tc) => tc?.function?.name || tc?.name || "tool").filter(Boolean)
+        : [];
+      const preview = extractMessageTextPreview(msg.content, COMPACTION_EXCERPT_CHARS);
+      const parts = [];
+      if (preview) parts.push(preview);
+      if (toolNames.length > 0) parts.push(`tools: ${toolNames.join(", ")}`);
+      lines.push(`- [assistant] ${parts.join(" | ") || "(empty)"}`);
+      continue;
+    }
+    if (msg.role === "tool") {
+      const callId = msg.tool_call_id || msg.id || "tool";
+      const preview = extractMessageTextPreview(msg.content, COMPACTION_EXCERPT_CHARS);
+      lines.push(`- [tool:${callId}] ${preview || "(empty)"}`);
+      continue;
+    }
+    const preview = extractMessageTextPreview(msg.content, COMPACTION_EXCERPT_CHARS);
+    lines.push(`- [${msg.role || "message"}] ${preview || "(empty)"}`);
+  }
+
+  return truncateUtf8Text(
+    lines.join("\n"),
+    maxSummaryBytes,
+    "\n... [checkpoint summary truncated to stay within context budget]"
+  );
+}
+
 /**
- * Smart sliding tool-output compaction:
- * Triggers ONLY when total serialized `messages` exceeds `charThreshold` (default 180,000 chars)
- * AND there are at least `minToolMessages` (default 8) tool messages. Compacts `role: "tool"`
- * outputs older than the most recent `keepRecentTools` (default 6) that exceed `maxToolChars`
- * (default 1,200 chars), keeping the prefix static and cache-friendly on normal turns.
+ * Prefix-preserving append-only checkpoint compaction:
+ * Evaluates total serialized UTF-8 byte size across system, user, assistant, and tool
+ * messages. While at or below `byteThreshold` (default 180,000 bytes), performs zero
+ * modifications so the prompt-cache prefix stays 100% static. When over budget, never
+ * mutates any earlier message object's `.content` in-place; instead creates a deterministic
+ * local checkpoint summary message covering older user/assistant/tool messages and keeps
+ * a recent tail on atomic assistant-tool_calls/tool-result boundaries.
  */
 export function compactMessagesIfNeeded(messages, options = {}) {
   if (!Array.isArray(messages) || messages.length === 0) {
-    return { compactedCount: 0, charsSaved: 0 };
+    return {
+      compactedCount: 0,
+      bytesSaved: 0,
+      charsSaved: 0,
+      totalBytesBefore: 0,
+      totalBytesAfter: 0,
+      checkpointCreated: false
+    };
   }
 
-  const charThreshold = options.charThreshold ?? COMPACTION_CHAR_THRESHOLD;
-  const minToolMessages = options.minToolMessages ?? COMPACTION_MIN_TOOL_MESSAGES;
-  const keepRecentTools = options.keepRecentTools ?? COMPACTION_KEEP_RECENT_TOOLS;
-  const maxToolChars = options.maxToolChars ?? COMPACTION_TOOL_OUTPUT_MIN_CHARS;
-  const headChars = options.headChars ?? COMPACTION_HEAD_CHARS;
+  const rawThreshold = options.byteThreshold ?? options.charThreshold ?? COMPACTION_BYTE_THRESHOLD;
+  const byteThreshold =
+    Number.isFinite(Number(rawThreshold)) && Number(rawThreshold) > 0
+      ? Math.round(Number(rawThreshold))
+      : COMPACTION_BYTE_THRESHOLD;
+  const keepRecentGroups =
+    Number.isFinite(Number(options.keepRecentGroups)) && Number(options.keepRecentGroups) >= 0
+      ? Math.round(Number(options.keepRecentGroups))
+      : COMPACTION_KEEP_RECENT_GROUPS;
+  const maxSummaryBytes = Math.min(
+    options.maxSummaryBytes ?? COMPACTION_MAX_SUMMARY_BYTES,
+    Math.max(1024, Math.floor(byteThreshold * 0.25))
+  );
+  const targetBytes =
+    Number.isFinite(Number(options.targetBytes)) && Number(options.targetBytes) > 0
+      ? Math.min(byteThreshold, Math.round(Number(options.targetBytes)))
+      : Math.floor(byteThreshold * 0.65);
 
-  const toolIndices = [];
-  for (let i = 0; i < messages.length; i++) {
-    if (messages[i]?.role === "tool") {
-      toolIndices.push(i);
+  const rawSerializedBefore = JSON.stringify(messages);
+  const charsBefore = rawSerializedBefore.length;
+  const totalBytesBefore = Buffer.byteLength(rawSerializedBefore, "utf8");
+  if (totalBytesBefore <= byteThreshold) {
+    return {
+      compactedCount: 0,
+      bytesSaved: 0,
+      charsSaved: 0,
+      totalBytesBefore,
+      totalBytesAfter: totalBytesBefore,
+      checkpointCreated: false
+    };
+  }
+
+  const { systemMessages, groups } = partitionAndGroupMessages(messages, {
+    dropOrphanToolGroups: false
+  });
+  if (groups.length === 0) {
+    return {
+      compactedCount: 0,
+      bytesSaved: 0,
+      charsSaved: 0,
+      totalBytesBefore,
+      totalBytesAfter: totalBytesBefore,
+      checkpointCreated: false
+    };
+  }
+
+  const systemBytes = serializedUtf8Bytes(systemMessages);
+  const groupBytes = groups.map((g) => serializedUtf8Bytes(g));
+
+  // Keep as many recent atomic groups as fit within targetBytes (up to keepRecentGroups),
+  // leaving at least 1 older group to compact whenever possible.
+  const keptGroups = [];
+  let keptBytes = 0;
+  const reserveBytes = systemBytes + Math.min(maxSummaryBytes, 4096);
+  const tailLimit = Math.max(0, targetBytes - reserveBytes);
+
+  for (let i = groups.length - 1; i >= 1; i--) {
+    if (keptGroups.length >= keepRecentGroups) break;
+    const gBytes = groupBytes[i];
+    if (keptGroups.length === 0) {
+      // Keep the most recent group if it leaves room below byteThreshold
+      if (systemBytes + gBytes + 1024 <= byteThreshold) {
+        keptGroups.unshift(groups[i]);
+        keptBytes += gBytes;
+      } else {
+        break;
+      }
+    } else if (keptBytes + gBytes <= tailLimit) {
+      keptGroups.unshift(groups[i]);
+      keptBytes += gBytes;
+    } else {
+      break;
     }
   }
-  if (toolIndices.length < minToolMessages) {
-    return { compactedCount: 0, charsSaved: 0 };
+
+  const splitIndex = groups.length - keptGroups.length;
+  const compactedGroups = groups.slice(0, splitIndex);
+  const compactedMessages = compactedGroups.flat();
+  const compactedBytes = compactedGroups.reduce((acc, _, idx) => acc + groupBytes[idx], 0);
+
+  const summaryText = buildCheckpointSummaryText(compactedMessages, compactedBytes, maxSummaryBytes);
+  const checkpointMessage = {
+    role: "user",
+    content: summaryText
+  };
+
+  let keptFlat = keptGroups.flat();
+  let nextMessages = [...systemMessages, checkpointMessage, ...keptFlat];
+
+  // If still over byteThreshold and we kept more than 1 group, peel oldest kept groups into checkpoint
+  let mutableKeptGroups = [...keptGroups];
+  let mutableCompacted = [...compactedMessages];
+  let mutableCompactedBytes = compactedBytes;
+  while (mutableKeptGroups.length > 0 && serializedUtf8Bytes(nextMessages) > byteThreshold) {
+    const moved = mutableKeptGroups.shift();
+    mutableCompacted.push(...moved);
+    mutableCompactedBytes += serializedUtf8Bytes(moved);
+    const updatedSummary = buildCheckpointSummaryText(
+      mutableCompacted,
+      mutableCompactedBytes,
+      maxSummaryBytes
+    );
+    checkpointMessage.content = updatedSummary;
+    keptFlat = mutableKeptGroups.flat();
+    nextMessages = [...systemMessages, checkpointMessage, ...keptFlat];
   }
 
-  const serializedLen = JSON.stringify(messages).length;
-  if (serializedLen <= charThreshold) {
-    return { compactedCount: 0, charsSaved: 0 };
-  }
+  messages.splice(0, messages.length, ...nextMessages);
 
-  const cutoff = Math.max(0, toolIndices.length - keepRecentTools);
-  let compactedCount = 0;
-  let charsSaved = 0;
+  const rawSerializedAfter = JSON.stringify(messages);
+  const charsAfter = rawSerializedAfter.length;
+  const totalBytesAfter = Buffer.byteLength(rawSerializedAfter, "utf8");
 
-  for (let t = 0; t < cutoff; t++) {
-    const msg = messages[toolIndices[t]];
-    if (!msg) continue;
-
-    if (typeof msg.content === "string") {
-      if (msg.content.startsWith("[Compacted earlier tool output (")) continue;
-      if (msg.content.length > maxToolChars) {
-        const origLen = msg.content.length;
-        const head = msg.content.slice(0, headChars);
-        const replacement = `[Compacted earlier tool output (${origLen} chars) — first lines:\n${head}\n... Re-read slice if still needed]`;
-        msg.content = replacement;
-        compactedCount++;
-        charsSaved += Math.max(0, origLen - replacement.length);
-      }
-    } else if (Array.isArray(msg.content)) {
-      const rawSerialized = JSON.stringify(msg.content);
-      if (rawSerialized.length > maxToolChars) {
-        const origLen = rawSerialized.length;
-        const textJoined = msg.content
-          .filter((p) => p?.type === "text" && typeof p.text === "string")
-          .map((p) => p.text)
-          .join("\n");
-        const head = (textJoined || "[multimodal image output]").slice(0, headChars);
-        const replacement = `[Compacted earlier tool output (${origLen} chars) — first lines:\n${head}\n... Re-read slice if still needed]`;
-        msg.content = replacement;
-        compactedCount++;
-        charsSaved += Math.max(0, origLen - replacement.length);
-      }
-    }
-  }
-
-  return { compactedCount, charsSaved };
+  return {
+    compactedCount: mutableCompacted.length,
+    bytesSaved: Math.max(0, totalBytesBefore - totalBytesAfter),
+    charsSaved: Math.max(0, charsBefore - charsAfter),
+    totalBytesBefore,
+    totalBytesAfter,
+    checkpointCreated: true
+  };
 }
 
 function generateAgentId() {
@@ -1238,26 +1383,33 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
   const prelistedFiles = Array.isArray(params.prelistedFiles) ? [...params.prelistedFiles] : [];
   const shouldWalk = !hasPriorMessages && prelistedFiles.length === 0;
 
-  const confinedSeedSpecs = Array.isArray(params.seedFiles)
-    ? params.seedFiles.filter((spec) => {
-        try {
-          const parsed = parseFileSpec(spec, workspaceRoot);
-          resolveConfinedPath(parsed.filePath, workspaceRoot, { forWrite: false });
-          return true;
-        } catch {
-          return false;
-        }
-      })
-    : [];
+  const filterConfinedSeedSpecs = (rawSpecs) =>
+    Array.isArray(rawSpecs)
+      ? rawSpecs.filter((spec) => {
+          try {
+            const parsed = parseFileSpec(spec, workspaceRoot);
+            resolveConfinedPath(parsed.filePath, workspaceRoot, { forWrite: false });
+            return true;
+          } catch {
+            return false;
+          }
+        })
+      : [];
 
-  const [{ allowedModels }, , seededContext, workspaceRules] = await Promise.all([
+  const confinedSeedSpecs = filterConfinedSeedSpecs(params.seedFiles);
+  const maxContextBytes =
+    Number.isFinite(Number(params.maxContextBytes)) && Number(params.maxContextBytes) > 0
+      ? Math.max(2048, Math.round(Number(params.maxContextBytes)))
+      : cfg.maxContextBytes;
+
+  const [{ allowedModels }, , initialSeededContext, workspaceRules] = await Promise.all([
     params.preloadedModels
       ? Promise.resolve({ allowedModels: params.preloadedModels })
       : fetchMagpieModels({ config: cfg }),
     shouldWalk ? walkWorkspaceFiles(workspaceRoot, workspaceRoot, prelistedFiles, 100) : Promise.resolve(),
     confinedSeedSpecs.length > 0
       ? loadContextFiles(confinedSeedSpecs, { cwd: workspaceRoot, supportsImage: false, supportsAudio: false })
-      : Promise.resolve({ textBlocks: [] }),
+      : Promise.resolve({ textBlocks: [], textEntries: [] }),
     inheritWorkspaceRules
       ? params.preloadedRules
         ? Promise.resolve(params.preloadedRules)
@@ -1301,6 +1453,22 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     Array.isArray(priorSession?.activatedGlobRules) ? priorSession.activatedGlobRules : []
   );
 
+  // Backward-compatible seed tracking: missing or malformed metadata on legacy sessions defaults to empty.
+  const injectedSeedFiles = new Map();
+  if (
+    priorSession?.injectedSeedFiles &&
+    typeof priorSession.injectedSeedFiles === "object" &&
+    !Array.isArray(priorSession.injectedSeedFiles)
+  ) {
+    for (const [k, v] of Object.entries(priorSession.injectedSeedFiles)) {
+      if (typeof k === "string" && k && typeof v === "string" && v) {
+        injectedSeedFiles.set(k, v);
+      }
+    }
+  }
+
+  let initialSeedConsumed = false;
+
   const tracker = {
     filesRead: new Set(Array.isArray(priorSession?.filesRead) ? priorSession.filesRead : []),
     filesModified: new Set(Array.isArray(priorSession?.filesModified) ? priorSession.filesModified : []),
@@ -1331,6 +1499,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     workspaceRoot,
     workspaceRules,
     activatedGlobRules,
+    injectedSeedFiles,
     allowWrite,
     allowShell,
     verifyCommand,
@@ -1403,6 +1572,40 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         };
       }
 
+      const extraTurnSeedSpecs = filterConfinedSeedSpecs(turnOptions.seedFiles);
+      const effectiveSeedSpecs =
+        extraTurnSeedSpecs.length > 0
+          ? [...confinedSeedSpecs, ...extraTurnSeedSpecs]
+          : confinedSeedSpecs;
+
+      let activeSeededContext = { textBlocks: [], textEntries: [] };
+      if (!initialSeedConsumed && extraTurnSeedSpecs.length === 0) {
+        initialSeedConsumed = true;
+        activeSeededContext = initialSeededContext;
+      } else {
+        initialSeedConsumed = true;
+        if (effectiveSeedSpecs.length > 0) {
+          activeSeededContext = await loadContextFiles(effectiveSeedSpecs, {
+            cwd: workspaceRoot,
+            supportsImage: false,
+            supportsAudio: false
+          });
+        }
+      }
+
+      const freshSeedBlocks = [];
+      const entries = Array.isArray(activeSeededContext?.textEntries)
+        ? activeSeededContext.textEntries
+        : [];
+      for (const entry of entries) {
+        if (!entry?.key || !entry?.hash) continue;
+        if (injectedSeedFiles.get(entry.key) === entry.hash) {
+          continue;
+        }
+        injectedSeedFiles.set(entry.key, entry.hash);
+        freshSeedBlocks.push(entry.blockText);
+      }
+
       const sections = [];
       if (!injectedInitialContext) {
         injectedInitialContext = true;
@@ -1412,13 +1615,13 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
               prelistedFiles.join("\n")
           );
         }
-        if (seededContext.textBlocks.length > 0) {
-          sections.push("## Pre-Loaded Seed Files\n\n" + seededContext.textBlocks.join("\n\n"));
+        if (freshSeedBlocks.length > 0) {
+          sections.push("## Pre-Loaded Seed Files\n\n" + freshSeedBlocks.join("\n\n"));
         }
         sections.push("## Task\n" + String(userPrompt || "").trim());
       } else {
-        if (seededContext.textBlocks.length > 0) {
-          sections.push("## Additional Seed Files\n\n" + seededContext.textBlocks.join("\n\n"));
+        if (freshSeedBlocks.length > 0) {
+          sections.push("## Additional Seed Files\n\n" + freshSeedBlocks.join("\n\n"));
         }
         sections.push(String(userPrompt || "").trim());
       }
@@ -1439,7 +1642,9 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
           break;
         }
 
-        const compaction = compactMessagesIfNeeded(messages);
+        const compaction = compactMessagesIfNeeded(messages, {
+          byteThreshold: maxContextBytes
+        });
         if (compaction.compactedCount > 0) {
           tracker.compactedToolOutputs += compaction.compactedCount;
         }
@@ -1705,6 +1910,12 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
           role: "user",
           content: "Step budget reached. Summarize your findings and actions completed so far concisely."
         });
+        const wrapCompaction = compactMessagesIfNeeded(messages, {
+          byteThreshold: maxContextBytes
+        });
+        if (wrapCompaction.compactedCount > 0) {
+          tracker.compactedToolOutputs += wrapCompaction.compactedCount;
+        }
         try {
           const wrapTurn = await raceWithSignal(
             invokeMagpieRaw({
@@ -1797,29 +2008,35 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
     signal: params.signal
   });
 
-  const nowIso = new Date().toISOString();
-  const persistedPayload = {
-    agentId,
-    model: actor.resolvedModel,
-    provider: actor.provider,
-    endpoint: actor.endpoint,
-    workspaceRoot: actor.workspaceRoot,
-    allowWrite: actor.allowWrite,
-    allowShell: actor.allowShell,
-    inheritWorkspaceRules: actor.inheritWorkspaceRules,
-    createdAt: priorSession?.createdAt || nowIso,
-    updatedAt: nowIso,
-    turnsExecuted: actor.tracker.turnsExecuted,
-    totalStepsExecuted: (Number(priorSession?.totalStepsExecuted) || 0) + res.stepsExecuted,
-    filesRead: res.filesRead,
-    filesModified: res.filesModified,
-    activatedGlobRules: res.activatedGlobRules,
-    protocolsUsed: res.protocolsUsed,
-    lastSummary: String(res.finalAnswer || "").slice(0, 1200),
-    messages: sanitizeMessagesForAgentStorage(actor.messages)
-  };
-
   if (params.persistSession !== false) {
+    const nowIso = new Date().toISOString();
+    const maxAgentHistoryBytes =
+      Number.isFinite(Number(params.maxHistoryBytes)) && Number(params.maxHistoryBytes) > 0
+        ? Math.max(1024, Math.round(Number(params.maxHistoryBytes)))
+        : actor.cfg.maxAgentHistoryBytes;
+    const persistedPayload = {
+      agentId,
+      model: actor.resolvedModel,
+      provider: actor.provider,
+      endpoint: actor.endpoint,
+      workspaceRoot: actor.workspaceRoot,
+      allowWrite: actor.allowWrite,
+      allowShell: actor.allowShell,
+      inheritWorkspaceRules: actor.inheritWorkspaceRules,
+      createdAt: priorSession?.createdAt || nowIso,
+      updatedAt: nowIso,
+      turnsExecuted: actor.tracker.turnsExecuted,
+      totalStepsExecuted: (Number(priorSession?.totalStepsExecuted) || 0) + res.stepsExecuted,
+      filesRead: res.filesRead,
+      filesModified: res.filesModified,
+      activatedGlobRules: res.activatedGlobRules,
+      injectedSeedFiles: Object.fromEntries(actor.injectedSeedFiles),
+      protocolsUsed: res.protocolsUsed,
+      lastSummary: truncateUtf8Text(res.finalAnswer || "", 1200),
+      messages: sanitizeMessagesForAgentStorage(actor.messages)
+    };
+    enforcePersistedHistoryBudget(persistedPayload, maxAgentHistoryBytes);
+
     const filePath = getAgentFilePath(agentId, env);
     await writeAgentJsonAtomic(filePath, persistedPayload);
     const fileName = path.basename(filePath);

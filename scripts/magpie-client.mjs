@@ -14,6 +14,9 @@ import {
   preloadRawContextSpecs
 } from "./context-loader.mjs";
 import {
+  enforcePersistedHistoryBudget
+} from "./history-budget.mjs";
+import {
   parseChatCompletionResponse,
   requestJson,
   streamChatCompletion
@@ -558,25 +561,49 @@ function extractSessionSummary(raw, fileName) {
 
 const sessionIndex = createMetadataIndex({ extractSummary: extractSessionSummary });
 
-function buildSessionPayload(safeId, modelId, messages) {
-  const compactMessages = messages.slice(-40).map((m) => ({
-    role: m.role,
-    content: stripHeavyMediaForStorage(m.content)
-  }));
-  return {
+function buildSessionPayload(safeId, modelId, messages, env = process.env, options = {}) {
+  const cfg = resolveRuntimeConfig(options.configOverrides || {}, env);
+  const maxBytes =
+    Number.isFinite(Number(options.maxBytes)) && Number(options.maxBytes) > 0
+      ? Math.max(1024, Math.round(Number(options.maxBytes)))
+      : cfg.maxSessionHistoryBytes;
+  const maxMessages =
+    Number.isFinite(Number(options.maxMessages)) && Number(options.maxMessages) > 0
+      ? Math.max(1, Math.round(Number(options.maxMessages)))
+      : 40;
+
+  const normalizedMessages = (Array.isArray(messages) ? messages : [])
+    .filter((m) => m && typeof m === "object")
+    .map((m) => {
+      const clean = {
+        role: m.role,
+        content: stripHeavyMediaForStorage(m.content)
+      };
+      if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
+        clean.tool_calls = m.tool_calls;
+      }
+      if (m.role === "tool" && m.tool_call_id) {
+        clean.tool_call_id = m.tool_call_id;
+      }
+      return clean;
+    });
+
+  const payload = {
     sessionId: safeId,
     lastModel: modelId,
     updatedAt: new Date().toISOString(),
-    messages: compactMessages
+    messages: normalizedMessages
   };
+  enforcePersistedHistoryBudget(payload, maxBytes, { maxMessageCount: maxMessages });
+  return payload;
 }
 
-export async function saveSessionHistory(sessionId, modelId, messages, env = process.env) {
+export async function saveSessionHistory(sessionId, modelId, messages, env = process.env, options = {}) {
   const safeId = sanitizeSessionId(sessionId);
   const dir = getSessionsDir(env);
   const fileName = `${safeId}.json`;
   const filePath = path.join(dir, fileName);
-  const payload = buildSessionPayload(safeId, modelId, messages);
+  const payload = buildSessionPayload(safeId, modelId, messages, env, options);
   await updateJsonFileLocked(
     filePath,
     () => payload,
@@ -588,7 +615,14 @@ export async function saveSessionHistory(sessionId, modelId, messages, env = pro
   await sessionIndex.upsert(dir, fileName, extractSessionSummary(payload, fileName));
 }
 
-export async function appendSessionTurn(sessionId, modelId, userContent, assistantContent, env = process.env) {
+export async function appendSessionTurn(
+  sessionId,
+  modelId,
+  userContent,
+  assistantContent,
+  env = process.env,
+  options = {}
+) {
   const safeId = sanitizeSessionId(sessionId);
   const dir = getSessionsDir(env);
   const fileName = `${safeId}.json`;
@@ -597,11 +631,17 @@ export async function appendSessionTurn(sessionId, modelId, userContent, assista
     filePath,
     (current) => {
       const existingMessages = Array.isArray(current?.messages) ? current.messages : [];
-      return buildSessionPayload(safeId, modelId, [
-        ...existingMessages,
-        { role: "user", content: userContent },
-        { role: "assistant", content: assistantContent }
-      ]);
+      return buildSessionPayload(
+        safeId,
+        modelId,
+        [
+          ...existingMessages,
+          { role: "user", content: userContent },
+          { role: "assistant", content: assistantContent }
+        ],
+        env,
+        options
+      );
     },
     {
       validate: isValidSessionData,
@@ -947,7 +987,10 @@ export async function askMagpieModel(params = {}, env = process.env) {
   let sessionAppendResult = null;
   if (params.sessionId) {
     postWrites.push(
-      appendSessionTurn(params.sessionId, resolved.modelId, userContent, result.content, env).then(
+      appendSessionTurn(params.sessionId, resolved.modelId, userContent, result.content, env, {
+        configOverrides: params.configOverrides,
+        maxBytes: params.maxSessionHistoryBytes
+      }).then(
         (saved) => {
           sessionAppendResult = saved;
         }

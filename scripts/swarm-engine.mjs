@@ -6,6 +6,7 @@ import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
 import { createMetadataIndex, writeJsonAtomic } from "./metadata-index.mjs";
 import { fetchMagpieModels, resolveModelSelection } from "./magpie-client.mjs";
 import {
+  assertOptionalBoolean,
   canonicalizeExistingPath,
   createMagpieAgentActor,
   walkWorkspaceFiles
@@ -33,6 +34,9 @@ const VALID_KINDS = new Set([
 const DEFAULT_MAX_WAKEUPS = 6;
 const DEFAULT_MAX_BOARD_MESSAGES = 80;
 const DEFAULT_WAIT_TIMEOUT_SEC = 480;
+const DEFAULT_STOP_DRAIN_TIMEOUT_MS = 5000;
+const DEFAULT_PROGRESS_PERSIST_INTERVAL_MS = 1000;
+const TERMINAL_SWARM_STATUSES = new Set(["completed", "failed", "stopped"]);
 
 // In-memory store for live/recently created swarms
 const activeSwarms = new Map();
@@ -67,14 +71,38 @@ function buildSwarmSummaryFromRuntime(runtime) {
   };
 }
 
+function hasSameStructuralSummary(a, b) {
+  if (!a || !b) return false;
+  return (
+    a.swarmId === b.swarmId &&
+    a.title === b.title &&
+    a.status === b.status &&
+    a.workerCount === b.workerCount &&
+    a.doneCount === b.doneCount &&
+    a.boardCount === b.boardCount &&
+    a.createdAt === b.createdAt &&
+    a.workspaceRoot === b.workspaceRoot
+  );
+}
+
 const swarmIndex = createMetadataIndex({ extractSummary: extractSwarmSummary });
 
-async function persistSwarmSnapshot(filePath, snap) {
+async function persistSwarmSnapshot(filePath, snap, { runtime = null, forceIndex = true } = {}) {
   await writeJsonAtomic(filePath, snap);
   try {
     const summary = extractSwarmSummary(snap);
-    if (summary) {
+    if (!summary) return;
+    const isTerminal = TERMINAL_SWARM_STATUSES.has(summary.status);
+    const shouldUpsert =
+      forceIndex ||
+      isTerminal ||
+      !runtime ||
+      !hasSameStructuralSummary(runtime._lastIndexedSummary, summary);
+    if (shouldUpsert) {
       await swarmIndex.upsert(path.dirname(filePath), path.basename(filePath), summary);
+      if (runtime) {
+        runtime._lastIndexedSummary = summary;
+      }
     }
   } catch {
     // Non-fatal index error should not block swarm operations; next list call self-heals
@@ -345,6 +373,8 @@ function buildWorkerSnapshots(runtime) {
     status: w.status,
     isolatedWorktree: Boolean(w.isolatedWorktree),
     worktreePath: w.worktreePath || null,
+    branch: w.branch || null,
+    baseCommit: w.baseCommit || null,
     stepsExecuted: w.stepsExecuted,
     wakeups: w.wakeups,
     filesRead: [...w.filesRead],
@@ -414,26 +444,104 @@ function buildSnapshot(runtime) {
   };
 }
 
-function schedulePersist(runtime) {
-  bumpRevision(runtime);
-  runtime.updatedAt = new Date().toISOString();
-  runtime._persistDirty = true;
+function clearPersistTimer(runtime) {
+  if (runtime._persistTimer) {
+    clearTimeout(runtime._persistTimer);
+    runtime._persistTimer = null;
+  }
+}
+
+function resolvePersistThrottleMs(runtime, minIntervalMs) {
+  const candidate =
+    minIntervalMs !== undefined
+      ? minIntervalMs
+      : runtime?.persistThrottleMs !== undefined
+        ? runtime.persistThrottleMs
+        : DEFAULT_PROGRESS_PERSIST_INTERVAL_MS;
+  const num = Number(candidate);
+  if (!Number.isFinite(num) || num < 0) return DEFAULT_PROGRESS_PERSIST_INTERVAL_MS;
+  return num;
+}
+
+function scheduleThrottledTimer(runtime, delayMs, intervalMs) {
+  if (runtime._persistTimer) return;
+  const safeDelay = Math.max(1, Math.ceil(delayMs));
+  runtime._persistTimer = setTimeout(() => {
+    runtime._persistTimer = null;
+    if (runtime._persistDirty && !runtime._persistInFlight) {
+      void startPersistLoop(runtime, intervalMs);
+    }
+  }, safeDelay);
+  runtime._persistTimer.unref?.();
+}
+
+function startPersistLoop(runtime, intervalMs) {
   if (runtime._persistInFlight) return runtime._persistInFlight;
 
   runtime._persistInFlight = (async () => {
-    while (runtime._persistDirty) {
-      runtime._persistDirty = false;
-      const snap = buildSnapshot(runtime);
-      try {
-        await persistSwarmSnapshot(runtime.filePath, snap);
-      } catch {
-        // Non-fatal persistence error should not crash active swarm execution
+    try {
+      while (runtime._persistDirty) {
+        const forceIndex =
+          Boolean(runtime._persistForceIndex) || TERMINAL_SWARM_STATUSES.has(runtime.status);
+        runtime._persistDirty = false;
+        runtime._persistForceIndex = false;
+        runtime._lastPersistAtMs = Date.now();
+        const snap = buildSnapshot(runtime);
+        try {
+          await persistSwarmSnapshot(runtime.filePath, snap, { runtime, forceIndex });
+        } catch {
+          // Non-fatal persistence error should not crash active swarm execution
+        }
+
+        if (
+          runtime._persistDirty &&
+          !runtime._persistForceIndex &&
+          !TERMINAL_SWARM_STATUSES.has(runtime.status)
+        ) {
+          const effectiveInterval = resolvePersistThrottleMs(runtime, intervalMs);
+          const elapsed = Date.now() - (runtime._lastPersistAtMs || 0);
+          if (effectiveInterval > 0 && elapsed < effectiveInterval) {
+            scheduleThrottledTimer(runtime, effectiveInterval - elapsed, effectiveInterval);
+            break;
+          }
+        }
       }
+    } finally {
+      runtime._persistInFlight = null;
     }
-  })().finally(() => {
-    runtime._persistInFlight = null;
-  });
+  })();
   return runtime._persistInFlight;
+}
+
+function schedulePersist(runtime, options = {}) {
+  const throttled = Boolean(options?.throttled);
+  const intervalMs = resolvePersistThrottleMs(runtime, options?.minIntervalMs);
+
+  bumpRevision(runtime);
+  runtime.updatedAt = new Date().toISOString();
+  runtime._persistDirty = true;
+
+  if (!throttled) {
+    runtime._persistForceIndex = true;
+    clearPersistTimer(runtime);
+    return startPersistLoop(runtime, intervalMs);
+  }
+
+  if (runtime._persistInFlight) {
+    return runtime._persistInFlight;
+  }
+
+  if (intervalMs > 0) {
+    const lastAt = runtime._lastPersistAtMs || 0;
+    const elapsed = Date.now() - lastAt;
+    if (lastAt > 0 && elapsed < intervalMs) {
+      scheduleThrottledTimer(runtime, intervalMs - elapsed, intervalMs);
+      return Promise.resolve();
+    }
+  }
+
+  clearPersistTimer(runtime);
+  return startPersistLoop(runtime, intervalMs);
 }
 
 function appendBoardMessage(runtime, { from, to, kind, text }) {
@@ -679,6 +787,46 @@ function scheduleReadyDagWorkers(runtime) {
   }
 }
 
+function describeStrandedWaitingFailure(runtime, worker) {
+  const peerName = worker.waitingOnPeer;
+  const peer = peerName ? runtime.workerMap.get(peerName) : null;
+  const exhaustedWakeups = worker.wakeups >= worker.maxWakeups;
+
+  if (!peerName) {
+    if (exhaustedWakeups) {
+      return `Stranded in waiting state after exhausting maxWakeups (${worker.wakeups}/${worker.maxWakeups}) with no waiting peer.`;
+    }
+    return "Stranded in waiting state with no waiting peer.";
+  }
+
+  if (!peer) {
+    return `Stranded in waiting state: peer "@${peerName}" does not exist.`;
+  }
+
+  if (peer.status === "failed") {
+    const detail = peer.error ? ` (${peer.error})` : "";
+    return `Stranded in waiting state because peer "@${peer.name}" failed${detail}.`;
+  }
+
+  if (peer.status === "stopped") {
+    return `Stranded in waiting state because peer "@${peer.name}" was stopped.`;
+  }
+
+  if (peer.status === "waiting") {
+    if (peer.waitingOnPeer === worker.name) {
+      return `Stranded in waiting state due to mutual waiting deadlock with peer "@${peer.name}".`;
+    }
+    const peerTarget = peer.waitingOnPeer ? ` on "@${peer.waitingOnPeer}"` : "";
+    return `Stranded in waiting state due to waiting deadlock: peer "@${peer.name}" is also waiting${peerTarget}.`;
+  }
+
+  if (exhaustedWakeups) {
+    return `Stranded in waiting state after exhausting maxWakeups (${worker.wakeups}/${worker.maxWakeups}) while waiting on peer "@${peer.name}".`;
+  }
+
+  return `Stranded in waiting state: peer "@${peer.name}" (${peer.status}) did not produce a follow-up response.`;
+}
+
 async function finalizeSwarmIfIdle(runtime) {
   if (isSwarmStopped(runtime)) {
     runtime.resolveCompletion?.();
@@ -701,7 +849,7 @@ async function finalizeSwarmIfIdle(runtime) {
     }
   }
 
-  // If any worker is stranded in `waiting` with nobody else active, settle it cleanly
+  // If any worker is stranded in `waiting` with nobody else active, try reawakening or fail it
   const strandedWaiting = runtime.workers.filter((w) => w.status === "waiting");
   if (strandedWaiting.length > 0) {
     let reawakenedAny = false;
@@ -720,16 +868,26 @@ async function finalizeSwarmIfIdle(runtime) {
     }
     if (reawakenedAny) return;
 
-    // No peer can wake them anymore -> settle waiting workers to done so swarm never deadlocks
-    for (const w of strandedWaiting) {
-      w.status = "done";
+    // Compute failure reasons before mutating statuses so mutual waiting deadlocks are classified accurately
+    const settlements = strandedWaiting.map((w) => ({
+      worker: w,
+      error: describeStrandedWaitingFailure(runtime, w)
+    }));
+
+    // No peer can wake them anymore -> fail stranded waiting workers so downstream DAG workers do not run on unverified work
+    for (const { worker: w, error } of settlements) {
+      w.status = "failed";
+      w.error = error;
       w.waitingOnPeer = null;
-      if (!w.lastSummary) {
-        w.lastSummary = "Completed waiting state after peers finished.";
-      }
+      appendBoardMessage(runtime, {
+        from: "system",
+        to: ["@all"],
+        kind: "system",
+        text: `Worker @${w.name} failed: ${error}`
+      });
     }
     bumpRevision(runtime);
-    // Check if settling unlocked any remaining pending DAG workers
+    // Cascade failures to any dependent pending DAG workers
     scheduleReadyDagWorkers(runtime);
     if (runtime.runningCount > 0 || runtime.queue.length > 0) {
       return;
@@ -752,6 +910,10 @@ async function finalizeSwarmIfIdle(runtime) {
   );
 
   // Auto-merge worktrees if requested and no worker failed
+  if (isSwarmStopped(runtime)) {
+    runtime.resolveCompletion?.();
+    return;
+  }
   const hasFailures = runtime.workers.some((w) => w.status === "failed");
   const hasIsolatedWorktrees = runtime.workers.some((w) => w.isolatedWorktree && w.worktreePath);
   const canAutoMerge =
@@ -794,21 +956,126 @@ function pumpScheduler(runtime) {
     runtime.runningCount++;
     worker.isRunningTurn = true;
 
-    void executeWorkerJob(runtime, worker, reason).finally(() => {
+    let jobPromise;
+    jobPromise = executeWorkerJob(runtime, worker, reason).finally(() => {
+      runtime.activeWorkerPromises.delete(jobPromise);
       worker.isRunningTurn = false;
       runtime.runningCount--;
-      if (!isSwarmStopped(runtime)) {
-        if (worker.inbox.length > 0 && worker.status !== "failed" && worker.wakeups < worker.maxWakeups) {
-          enqueueWorkerExecution(runtime, worker, "wakeup");
+      if (isSwarmStopped(runtime)) {
+        if (
+          runtime._stopDrainTimedOut &&
+          runtime.cleanupWorktreesOnStop &&
+          worker.isolatedWorktree &&
+          !worker.worktreePath
+        ) {
+          reconcileDeferredWorkerCleanupState(runtime, worker);
+          schedulePersist(runtime);
         }
-        scheduleReadyDagWorkers(runtime);
-        pumpScheduler(runtime);
-        if (runtime.runningCount === 0 && runtime.queue.length === 0) {
-          void finalizeSwarmIfIdle(runtime);
-        }
+        return;
+      }
+      if (worker.inbox.length > 0 && worker.status !== "failed" && worker.wakeups < worker.maxWakeups) {
+        enqueueWorkerExecution(runtime, worker, "wakeup");
+      }
+      scheduleReadyDagWorkers(runtime);
+      pumpScheduler(runtime);
+      if (runtime.runningCount === 0 && runtime.queue.length === 0) {
+        void finalizeSwarmIfIdle(runtime);
       }
     });
+    runtime.activeWorkerPromises.add(jobPromise);
   }
+}
+
+function getDeferredCleanupErrorPrefix(workerName) {
+  return `Worker @${workerName} is still active after stop drain timeout`;
+}
+
+function reconcileDeferredWorkerCleanupState(runtime, exitingWorker) {
+  const prefix = getDeferredCleanupErrorPrefix(exitingWorker.name);
+  runtime.worktreeCleanupErrors = (runtime.worktreeCleanupErrors || []).filter(
+    (e) => !String(e).includes(prefix)
+  );
+  const anyRemainingWorktrees = runtime.workers.some((w) => w.isolatedWorktree && w.worktreePath);
+  const anyOtherActiveIsolated = runtime.workers.some(
+    (w) => w !== exitingWorker && w.isolatedWorktree && w.isRunningTurn
+  );
+  if (
+    !anyRemainingWorktrees &&
+    !anyOtherActiveIsolated &&
+    runtime.worktreeCleanupErrors.length === 0
+  ) {
+    runtime.worktreesCleanedUp = true;
+  }
+}
+
+async function cleanupWorkerWorktreeOnStop(runtime, worker) {
+  if (!worker.isolatedWorktree || !worker.worktreePath) return;
+  const cleanupFn =
+    typeof runtime.stopCleanupFn === "function" ? runtime.stopCleanupFn : cleanupSwarmWorktrees;
+  const absWt = path.resolve(worker.worktreePath);
+  const branch = worker.branch || getWorkerWorktreeBranch(runtime.swarmId, worker.name);
+  let removedOk = false;
+  let errMsg = null;
+
+  try {
+    const result = await cleanupFn({
+      workspaceRoot: runtime.workspaceRoot,
+      worktrees: [{ worktreePath: worker.worktreePath, branch }]
+    });
+    const removedSet = new Set(
+      (Array.isArray(result?.removed) ? result.removed : [])
+        .filter((p) => typeof p === "string" && p.trim())
+        .map((p) => path.resolve(p))
+    );
+    const rawErrors = (Array.isArray(result?.errors) ? result.errors : [])
+      .filter((e) => e != null && String(e).trim())
+      .map((e) => String(e).trim());
+    if (removedSet.has(absWt) && rawErrors.length === 0) {
+      removedOk = true;
+    } else if (rawErrors.length > 0) {
+      errMsg = rawErrors.join(" | ");
+    } else {
+      errMsg = `Failed to remove worktree ${worker.worktreePath} (@${worker.name}): removal was not confirmed.`;
+    }
+  } catch (err) {
+    errMsg = err instanceof Error ? err.message : String(err);
+  }
+
+  if (removedOk) {
+    worker.worktreePath = null;
+    if (runtime._stopDrainTimedOut) {
+      reconcileDeferredWorkerCleanupState(runtime, worker);
+    }
+  } else if (errMsg && runtime._stopDrainTimedOut) {
+    runtime.worktreesCleanedUp = false;
+    const prefix = getDeferredCleanupErrorPrefix(worker.name);
+    const filtered = (runtime.worktreeCleanupErrors || []).filter(
+      (e) => !String(e).includes(prefix)
+    );
+    runtime.worktreeCleanupErrors = Array.from(new Set([...filtered, errMsg]));
+  }
+}
+
+async function drainActiveWorkers(runtime, timeoutMs) {
+  const pending = Array.from(runtime.activeWorkerPromises || []);
+  if (pending.length === 0) {
+    return { drained: true, remainingCount: 0 };
+  }
+  const allSettled = Promise.allSettled(pending).then(() => true);
+  if (timeoutMs <= 0) {
+    return { drained: false, remainingCount: runtime.activeWorkerPromises.size };
+  }
+  let timer;
+  const timeoutPromise = new Promise((resolve) => {
+    timer = setTimeout(() => resolve(false), timeoutMs);
+    timer.unref?.();
+  });
+  const drained = await Promise.race([allSettled, timeoutPromise]);
+  clearTimeout(timer);
+  return {
+    drained: Boolean(drained),
+    remainingCount: runtime.activeWorkerPromises.size
+  };
 }
 
 async function executeWorkerJob(runtime, worker, reason) {
@@ -843,7 +1110,11 @@ async function executeWorkerJob(runtime, worker, reason) {
     let effectiveWorkspace = worker.customWorkspaceRoot || runtime.workspaceRoot;
     if (!worker.actor) {
       if (worker.isolatedWorktree) {
-        const wt = await createWorkerWorktree({
+        const createWorktreeFn =
+          typeof runtime._createWorkerWorktree === "function"
+            ? runtime._createWorkerWorktree
+            : createWorkerWorktree;
+        const wt = await createWorktreeFn({
           swarmId: runtime.swarmId,
           workerName: worker.name,
           workspaceRoot: runtime.workspaceRoot,
@@ -853,6 +1124,15 @@ async function executeWorkerJob(runtime, worker, reason) {
         worker.branch = wt.branch;
         worker.baseCommit = wt.baseCommit;
         effectiveWorkspace = wt.effectiveWorkdir || wt.worktreePath;
+
+        if (isSwarmStopped(runtime)) {
+          if (runtime.cleanupWorktreesOnStop) {
+            await cleanupWorkerWorktreeOnStop(runtime, worker);
+          }
+          worker.status = "stopped";
+          schedulePersist(runtime);
+          return;
+        }
         schedulePersist(runtime);
       }
 
@@ -888,6 +1168,9 @@ async function executeWorkerJob(runtime, worker, reason) {
     }
 
     if (isSwarmStopped(runtime)) {
+      if (runtime._stopDrainTimedOut && runtime.cleanupWorktreesOnStop) {
+        await cleanupWorkerWorktreeOnStop(runtime, worker);
+      }
       worker.status = "stopped";
       schedulePersist(runtime);
       return;
@@ -964,6 +1247,7 @@ async function executeWorkerJob(runtime, worker, reason) {
 
         // Run verifyCommand if configured and dirty or not yet passing
         if (
+          worker.allowShell &&
           worker.verifyCommand &&
           (ctx.tracker.dirtySinceVerify || !ctx.tracker.verifyResult || ctx.tracker.verifyResult.exitCode !== 0)
         ) {
@@ -1034,13 +1318,16 @@ async function executeWorkerJob(runtime, worker, reason) {
       skipAutoVerify: () => turnFlags.postedPeerRequest,
       onProgress: (stats) => {
         syncActorStatsToWorker(worker, stats);
-        schedulePersist(runtime);
+        schedulePersist(runtime, { throttled: true });
       }
     });
 
     syncActorStatsToWorker(worker, turnRes);
 
     if (turnRes.stopped || isSwarmStopped(runtime)) {
+      if (runtime._stopDrainTimedOut && runtime.cleanupWorktreesOnStop) {
+        await cleanupWorkerWorktreeOnStop(runtime, worker);
+      }
       worker.status = "stopped";
       schedulePersist(runtime);
       return;
@@ -1055,6 +1342,15 @@ async function executeWorkerJob(runtime, worker, reason) {
       } catch {
         // ignore
       }
+    }
+
+    if (isSwarmStopped(runtime)) {
+      if (runtime._stopDrainTimedOut && runtime.cleanupWorktreesOnStop) {
+        await cleanupWorkerWorktreeOnStop(runtime, worker);
+      }
+      worker.status = "stopped";
+      schedulePersist(runtime);
+      return;
     }
 
     if (turnFlags.finishedViaTool) {
@@ -1124,6 +1420,9 @@ async function executeWorkerJob(runtime, worker, reason) {
     schedulePersist(runtime);
   } catch (err) {
     if (isSwarmStopped(runtime)) {
+      if (runtime._stopDrainTimedOut && runtime.cleanupWorktreesOnStop) {
+        await cleanupWorkerWorktreeOnStop(runtime, worker);
+      }
       worker.status = "stopped";
     } else {
       worker.status = "failed";
@@ -1267,7 +1566,7 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env) {
   // Clean up only the eligible worktrees that merged cleanly (keep conflicted and skipped ones intact!)
   const mergedSet = new Set(mergeResult.mergedWorkers);
   const toCleanup = existingWorktrees
-    .filter((w) => mergeResult.ok || mergedSet.has(w.name))
+    .filter((w) => mergedSet.has(w.name))
     .map((w) => ({
       worktreePath: w.worktreePath,
       branch: w.branch || getWorkerWorktreeBranch(runtimeOrSnapshot.swarmId, w.name)
@@ -1316,12 +1615,25 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     throw new Error("'workers' must be a non-empty array of worker specs.");
   }
 
+  const topAllowWrite = assertOptionalBoolean(params.allowWrite, "allowWrite") ?? false;
+  const topAllowShell = assertOptionalBoolean(params.allowShell, "allowShell") ?? false;
+  const topVerifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
+  if (topVerifyCommand && !topAllowShell) {
+    throw new Error("'verifyCommand' requires 'allowShell: true'.");
+  }
+
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
   const workspaceRoot = canonicalizeExistingPath(params.workspaceRoot || process.cwd());
   const background = Boolean(params.background);
   const waitTimeoutSec = Math.max(1, Math.min(3600, Number(params.waitTimeoutSec) || DEFAULT_WAIT_TIMEOUT_SEC));
   const maxBoardMessages = Math.max(10, Math.min(500, Number(params.maxBoardMessages) || DEFAULT_MAX_BOARD_MESSAGES));
   const autoMergeWorktrees = Boolean(params.autoMergeWorktrees);
+  const persistThrottleMs =
+    params.persistThrottleMs !== undefined &&
+    Number.isFinite(Number(params.persistThrottleMs)) &&
+    Number(params.persistThrottleMs) >= 0
+      ? Number(params.persistThrottleMs)
+      : DEFAULT_PROGRESS_PERSIST_INTERVAL_MS;
 
   // Normalize worker definitions and validate DAG upfront
   const workerStates = rawWorkers.map((spec, idx) => {
@@ -1343,13 +1655,20 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
         )
       : [];
 
-    const workerAllowWrite = spec?.allowWrite ?? params.allowWrite ?? false;
+    const specAllowWrite = assertOptionalBoolean(spec?.allowWrite, "allowWrite", `Worker "${rawName}"`);
+    const specAllowShell = assertOptionalBoolean(spec?.allowShell, "allowShell", `Worker "${rawName}"`);
+    const workerAllowWrite = specAllowWrite !== undefined ? specAllowWrite : topAllowWrite;
+    const workerAllowShell = specAllowShell !== undefined ? specAllowShell : topAllowShell;
     const rawVerifyCommand =
       spec?.verifyCommand !== undefined
         ? spec.verifyCommand
-        : workerAllowWrite
-          ? params.verifyCommand
+        : workerAllowWrite && workerAllowShell
+          ? topVerifyCommand
           : "";
+    const verifyCommand = typeof rawVerifyCommand === "string" ? rawVerifyCommand.trim() : "";
+    if (verifyCommand && !workerAllowShell) {
+      throw new Error(`Worker "${rawName}" specifies 'verifyCommand' but 'allowShell' is false.`);
+    }
 
     return {
       name: rawName,
@@ -1363,7 +1682,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       seedFiles: Array.isArray(spec?.seedFiles) ? [...spec.seedFiles] : [],
       customWorkspaceRoot: spec?.workspaceRoot ? canonicalizeExistingPath(spec.workspaceRoot) : null,
       allowWrite: workerAllowWrite,
-      allowShell: spec?.allowShell ?? params.allowShell ?? false,
+      allowShell: workerAllowShell,
       isolatedWorktree: Boolean(
         spec?.isolatedWorktree !== undefined
           ? spec.isolatedWorktree
@@ -1374,7 +1693,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       worktreePath: null,
       branch: null,
       baseCommit: null,
-      verifyCommand: typeof rawVerifyCommand === "string" ? rawVerifyCommand.trim() : "",
+      verifyCommand,
       maxSteps: Math.max(1, Math.min(50, Number(spec?.maxSteps ?? params.maxSteps) || 16)),
       maxWakeups: Math.max(1, Math.min(20, Number(spec?.maxWakeups) || DEFAULT_MAX_WAKEUPS)),
       endpoint: spec?.endpoint ?? params.endpoint,
@@ -1481,12 +1800,23 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     worktreeMergeSummary: null,
     queue: [],
     runningCount: 0,
+    activeWorkerPromises: new Set(),
+    cleanupWorktreesOnStop: false,
+    stopCleanupFn: null,
+    _stopDrainTimedOut: false,
+    _createWorkerWorktree:
+      typeof params._createWorkerWorktree === "function" ? params._createWorkerWorktree : null,
     abortController: new AbortController(),
     completionPromise: null,
     completionSettled: false,
     resolveCompletion: null,
+    persistThrottleMs,
     _persistDirty: false,
-    _persistInFlight: null
+    _persistForceIndex: false,
+    _persistInFlight: null,
+    _persistTimer: null,
+    _lastPersistAtMs: 0,
+    _lastIndexedSummary: null
   };
 
   ensureCompletionDeferred(runtime);
@@ -1754,12 +2084,18 @@ async function applyWorktreeCleanupOnStop({
   workers,
   cleanupWorktrees,
   wasAlreadyStopped,
-  cleanupFn = cleanupSwarmWorktrees
+  cleanupFn = cleanupSwarmWorktrees,
+  drainTimeoutMs = DEFAULT_STOP_DRAIN_TIMEOUT_MS
 }) {
   const allWorkers = Array.isArray(workers) ? workers : [];
+  const activeIsolatedWorkers = allWorkers.filter(
+    (w) => w && w.isolatedWorktree && w.isRunningTurn
+  );
   const worktreeWorkers = allWorkers.filter((w) => w && w.isolatedWorktree && w.worktreePath);
-  if (worktreeWorkers.length === 0) {
-    const hadIsolated = allWorkers.some((w) => w && w.isolatedWorktree);
+  const inactiveWorktreeWorkers = worktreeWorkers.filter((w) => !w.isRunningTurn);
+  const hadIsolated = allWorkers.some((w) => w && w.isolatedWorktree);
+
+  if (worktreeWorkers.length === 0 && activeIsolatedWorkers.length === 0) {
     return {
       worktreesCleanedUp: cleanupWorktrees && hadIsolated ? true : undefined,
       worktreeCleanupErrors: cleanupWorktrees ? [] : undefined,
@@ -1775,19 +2111,21 @@ async function applyWorktreeCleanupOnStop({
     };
   }
 
-  const worktrees = worktreeWorkers.map((w) => ({
-    worktreePath: w.worktreePath,
-    branch: w.branch || getWorkerWorktreeBranch(swarmId, w.name)
-  }));
-
   let removed = [];
   let rawErrors = [];
-  try {
-    const result = await cleanupFn({ workspaceRoot, worktrees });
-    removed = Array.isArray(result?.removed) ? result.removed : [];
-    rawErrors = Array.isArray(result?.errors) ? result.errors : [];
-  } catch (err) {
-    rawErrors = [err instanceof Error ? err.message : String(err)];
+  if (inactiveWorktreeWorkers.length > 0) {
+    const worktrees = inactiveWorktreeWorkers.map((w) => ({
+      worktreePath: w.worktreePath,
+      branch: w.branch || getWorkerWorktreeBranch(swarmId, w.name)
+    }));
+
+    try {
+      const result = await cleanupFn({ workspaceRoot, worktrees });
+      removed = Array.isArray(result?.removed) ? result.removed : [];
+      rawErrors = Array.isArray(result?.errors) ? result.errors : [];
+    } catch (err) {
+      rawErrors = [err instanceof Error ? err.message : String(err)];
+    }
   }
 
   const removedSet = new Set(
@@ -1798,7 +2136,7 @@ async function applyWorktreeCleanupOnStop({
 
   const cleanedWorkers = [];
   const failedWorkers = [];
-  for (const w of worktreeWorkers) {
+  for (const w of inactiveWorktreeWorkers) {
     const absWt = path.resolve(w.worktreePath);
     if (removedSet.has(absWt)) {
       w.worktreePath = null;
@@ -1819,7 +2157,13 @@ async function applyWorktreeCleanupOnStop({
     }
   }
 
-  if (failedWorkers.length === 0 && cleanupErrors.length === 0) {
+  for (const w of activeIsolatedWorkers) {
+    cleanupErrors.push(
+      `${getDeferredCleanupErrorPrefix(w.name)} (${drainTimeoutMs}ms); worktree cleanup deferred until worker exits.`
+    );
+  }
+
+  if (failedWorkers.length === 0 && activeIsolatedWorkers.length === 0 && cleanupErrors.length === 0) {
     return {
       worktreesCleanedUp: true,
       worktreeCleanupErrors: [],
@@ -1829,13 +2173,21 @@ async function applyWorktreeCleanupOnStop({
     };
   }
 
-  const remainingDesc = failedWorkers.map((w) => `@${w.name} (${w.worktreePath})`).join(", ");
+  const remainingParts = [];
+  if (failedWorkers.length > 0) {
+    const remainingDesc = failedWorkers.map((w) => `@${w.name} (${w.worktreePath})`).join(", ");
+    remainingParts.push(`${failedWorkers.length} worktree(s) remain on disk (${remainingDesc})`);
+  }
+  if (activeIsolatedWorkers.length > 0) {
+    const activeDesc = activeIsolatedWorkers.map((w) => `@${w.name}`).join(", ");
+    remainingParts.push(
+      `${activeIsolatedWorkers.length} isolated worker(s) still active after drain timeout (${activeDesc})`
+    );
+  }
   const cleanedPrefix = cleanedWorkers.length > 0 ? `Cleaned ${cleanedWorkers.length} worktree(s); ` : "";
   const actionLabel = wasAlreadyStopped ? "Worktree cleanup" : "Swarm stopped; worktree cleanup";
   const remainingClause =
-    failedWorkers.length > 0
-      ? `${failedWorkers.length} worktree(s) remain on disk (${remainingDesc}).`
-      : "cleanup reported errors.";
+    remainingParts.length > 0 ? `${remainingParts.join("; ")}.` : "cleanup reported errors.";
   return {
     worktreesCleanedUp: false,
     worktreeCleanupErrors: cleanupErrors,
@@ -1856,11 +2208,22 @@ export async function stopMagpieSwarm(swarmId, env = process.env, options = {}) 
   const cleanupWorktrees = options?.cleanupWorktrees !== false;
   const cleanupFn =
     typeof options?._cleanupWorktrees === "function" ? options._cleanupWorktrees : cleanupSwarmWorktrees;
+  const rawDrainTimeout = options?.drainTimeoutMs;
+  const drainTimeoutMs =
+    rawDrainTimeout !== undefined &&
+    rawDrainTimeout !== null &&
+    Number.isFinite(Number(rawDrainTimeout)) &&
+    Number(rawDrainTimeout) >= 0
+      ? Math.floor(Number(rawDrainTimeout))
+      : DEFAULT_STOP_DRAIN_TIMEOUT_MS;
   const live = activeSwarms.get(safeId);
 
   if (live && live.dataDir === dataDir) {
     const wasAlreadyStopped = live.status === "stopped";
     live.status = "stopped";
+    live.cleanupWorktreesOnStop = cleanupWorktrees;
+    live.stopCleanupFn = cleanupFn;
+    live._stopDrainTimedOut = false;
     if (live.finalWallTimeMs == null) {
       live.finalWallTimeMs = Date.now() - live.startedAtMs;
     }
@@ -1876,13 +2239,19 @@ export async function stopMagpieSwarm(swarmId, env = process.env, options = {}) 
       }
     }
 
+    const drainResult = await drainActiveWorkers(live, drainTimeoutMs);
+    if (!drainResult.drained) {
+      live._stopDrainTimedOut = true;
+    }
+
     const cleanupOutcome = await applyWorktreeCleanupOnStop({
       workspaceRoot: live.workspaceRoot,
       swarmId: safeId,
       workers: live.workers,
       cleanupWorktrees,
       wasAlreadyStopped,
-      cleanupFn
+      cleanupFn,
+      drainTimeoutMs
     });
     if (cleanupOutcome.worktreesCleanedUp !== undefined) {
       live.worktreesCleanedUp = cleanupOutcome.worktreesCleanedUp;
@@ -1972,3 +2341,12 @@ export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env) {
     mergeResult
   };
 }
+
+export const _swarmPersistInternals = Object.freeze({
+  DEFAULT_PROGRESS_PERSIST_INTERVAL_MS,
+  hasSameStructuralSummary,
+  persistSwarmSnapshot,
+  schedulePersist,
+  finalizeSwarmIfIdle,
+  activeSwarms
+});

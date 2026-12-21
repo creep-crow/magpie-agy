@@ -289,11 +289,10 @@ test("failed rework peer fails waiting verifier, skips deployer with zero calls,
     );
 
     const byName = Object.fromEntries(snapshot.workers.map((w) => [w.name, w]));
-    const liveVerifier = activeSwarms.get(swarmId)?.workerMap.get("verifier");
+    assert.equal(activeSwarms.get(swarmId), undefined);
     assert.equal(snapshot.status, "failed");
     assert.equal(byName.author.status, "failed");
     assert.equal(byName.verifier.status, "failed");
-    assert.equal(liveVerifier?.waitingOnPeer, null);
     assert.match(byName.verifier.error || "", /peer "@author" failed/i);
     assert.equal(byName.deployer.status, "failed");
     assert.match(byName.deployer.error || "", /upstream dependency "verifier" failed/i);
@@ -383,11 +382,10 @@ test("exhausted maxWakeups fails waiting verifier and skips deployer", async () 
     );
 
     const byName = Object.fromEntries(snapshot.workers.map((w) => [w.name, w]));
-    const liveVerifier = activeSwarms.get(swarmId)?.workerMap.get("verifier");
+    assert.equal(activeSwarms.get(swarmId), undefined);
     assert.equal(snapshot.status, "failed");
     assert.equal(byName.author.status, "done");
     assert.equal(byName.verifier.status, "failed");
-    assert.equal(liveVerifier?.waitingOnPeer, null);
     assert.equal(byName.verifier.wakeups, 1);
     assert.match(byName.verifier.error || "", /exhausting maxWakeups \(1\/1\)/i);
     assert.equal(byName.deployer.status, "failed");

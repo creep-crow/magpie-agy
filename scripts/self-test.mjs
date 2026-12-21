@@ -657,20 +657,43 @@ async function main() {
     const noCompact = compactMessagesIfNeeded(smallMessages);
     assert.equal(noCompact.compactedCount, 0, "Must not compact below 180K chars");
 
-    // 4b. Above 180K threshold with >= 8 tool messages: older >1200-char tool outputs compacted, latest 6 untouched
+    // 4b. Above 180K byte threshold: append-only checkpoint compaction without mutating earlier tool messages in-place
     const hugeMessages = [{ role: "system", content: "sys" }];
+    const originalToolRefs = [];
     for (let i = 0; i < 10; i++) {
-      hugeMessages.push({
+      const assistantMsg = {
+        role: "assistant",
+        content: null,
+        tool_calls: [{ id: `tc_big_${i}`, type: "function", function: { name: "read_file", arguments: "{}" } }]
+      };
+      const toolMsg = {
         role: "tool",
         tool_call_id: `tc_big_${i}`,
         content: `HEADER_${i}\n` + "A".repeat(20_000)
-      });
+      };
+      originalToolRefs.push({ ref: toolMsg, origContent: toolMsg.content });
+      hugeMessages.push(assistantMsg, toolMsg);
     }
     const didCompact = compactMessagesIfNeeded(hugeMessages);
-    assert.equal(didCompact.compactedCount, 4, `Expected oldest 4 of 10 tool messages compacted, got ${didCompact.compactedCount}`);
-    assert.ok(hugeMessages[1].content.startsWith("[Compacted earlier tool output ("));
-    assert.ok(hugeMessages[1].content.includes("HEADER_0"));
-    assert.ok(!hugeMessages[5].content.startsWith("[Compacted earlier tool output ("), "5th from start (6th from end) must stay intact");
+    assert.ok(didCompact.checkpointCreated, "Expected append-only checkpoint to be created above 180K bytes");
+    assert.ok(didCompact.compactedCount > 0, `Expected older messages to be compacted, got ${didCompact.compactedCount}`);
+    assert.ok(didCompact.totalBytesAfter <= 180_000, `Expected compacted size <= 180000 bytes, got ${didCompact.totalBytesAfter}`);
+    assert.equal(hugeMessages[0].role, "system");
+    assert.equal(hugeMessages[1].role, "user");
+    assert.ok(hugeMessages[1].content.startsWith("[Context Checkpoint:"), "Expected checkpoint summary message at index 1");
+    assert.ok(hugeMessages[1].content.includes("HEADER_0"), "Expected checkpoint summary to capture earliest tool output header");
+    for (const { ref, origContent } of originalToolRefs) {
+      assert.equal(ref.content, origContent, "Compaction must never mutate earlier tool message content in-place");
+    }
+    // Verify no orphaned tool messages remain after checkpoint
+    for (let idx = 0; idx < hugeMessages.length; idx++) {
+      if (hugeMessages[idx].role === "tool") {
+        assert.ok(
+          idx > 0 && (hugeMessages[idx - 1].role === "assistant" || hugeMessages[idx - 1].role === "tool"),
+          `Orphaned tool message at index ${idx}`
+        );
+      }
+    }
 
     // 4c. Direct post-edit syntax diagnostic check
     const badJsPath = path.join(tmpParityDir, "direct-bad.mjs");

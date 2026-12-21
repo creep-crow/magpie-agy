@@ -35,6 +35,7 @@ import {
   mergeMagpieSwarmWorktrees
 } from "./swarm-engine.mjs";
 import { runCli } from "./cli.mjs";
+import { canonicalizeExistingPath } from "./workspace-paths.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_MANIFEST_PATH = path.resolve(__dirname, "..", "plugin.json");
@@ -2196,7 +2197,8 @@ export {
 
 const isMainModule =
   Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  canonicalizeExistingPath(process.argv[1]) ===
+    canonicalizeExistingPath(fileURLToPath(import.meta.url));
 
 if (isMainModule) {
   if (process.argv[2] === "--cli") {

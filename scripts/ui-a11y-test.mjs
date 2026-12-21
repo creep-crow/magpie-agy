@@ -1350,7 +1350,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
             id: msg.id,
             result: {
               content: [],
-              structuredContent: {},
+              structuredContent: nextToolStructuredContent || {},
             },
           });
         });
@@ -1393,6 +1393,19 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
   function dispatchWindowMessage(data) {
     const ev = new MiniEvent("message", { data, source: mockParent, origin: "" });
     windowObj.dispatchEvent(ev);
+  }
+
+  let nextToolStructuredContent = null;
+
+  function pushToolResult(structuredContent) {
+    dispatchWindowMessage({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: {
+        content: [],
+        structuredContent,
+      },
+    });
   }
 
   function pushStoppedSwarm({ swarmId, title, workers, allowWrite, allowShell }) {
@@ -1805,6 +1818,140 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       undefined,
       "Launch serialization must omit verifyCommand when allowShell is false"
     );
+
+    // 9. Failed swarm retry controls (live vs disk-only), amber delivery warning toast, and clone visibility
+    const closeDrawerBtn = document.getElementById("btn-new-swarm");
+    if (closeDrawerBtn && closeDrawerBtn.getAttribute("aria-expanded") === "true") {
+      closeDrawerBtn.click();
+      await flushMicrotasks();
+    }
+
+    const liveFailedSwarm = {
+      swarmId: "sw_retry_ui_live",
+      title: "Live Failed Swarm",
+      status: "failed",
+      canRetryLive: true,
+      revision: 4,
+      workspaceRoot: "/tmp/magpie-retry-ui",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:01:00.000Z",
+      wallTimeMs: 60000,
+      board: [
+        { seq: 1, timestamp: "2026-01-01T00:00:10.000Z", from: "api", to: ["@all"], kind: "error", text: "Compile failed" }
+      ],
+      workers: [
+        { name: "schema", role: "author", phase: 0, status: "done", dependsOn: [], stepsExecuted: 2, wakeups: 1, tokens: { prompt: 100, completion: 50 } },
+        { name: "api", role: "author", phase: 1, status: "failed", dependsOn: ["schema"], error: "Compile failed", stepsExecuted: 2, wakeups: 1, tokens: { prompt: 120, completion: 60 } },
+        { name: "tests", role: "verifier", phase: 1, status: "failed", dependsOn: ["api"], error: "Upstream @api failed", stepsExecuted: 0, wakeups: 0, tokens: { prompt: 0, completion: 0 } }
+      ]
+    };
+
+    pushToolResult({
+      swarm: liveFailedSwarm,
+      swarms: [{ swarmId: liveFailedSwarm.swarmId, title: liveFailedSwarm.title, status: "failed", workerCount: 3, doneCount: 1 }],
+      gateway: { baseUrl: "http://127.0.0.1:3425", online: true, modelCount: 1, models: [] }
+    });
+    await flushMicrotasks();
+
+    const retryTopBtn = document.getElementById("btn-retry-swarm");
+    const cloneComposerBtn = document.getElementById("btn-clone-swarm");
+    assert.ok(retryTopBtn && !retryTopBtn.classList.contains("hidden"), "Topbar retry button must be visible on failed swarm");
+    assert.equal(retryTopBtn.disabled, false, "Topbar retry button must be enabled on live failed swarm");
+    assert.ok(cloneComposerBtn && !cloneComposerBtn.classList.contains("hidden"), "#btn-clone-swarm must be visible on failed swarm");
+
+    const apiRetryBtn = document.querySelector('.worker-retry-btn[data-worker="api"]');
+    const testsRetryBtn = document.querySelector('.worker-retry-btn[data-worker="tests"]');
+    const schemaRetryBtn = document.querySelector('.worker-retry-btn[data-worker="schema"]');
+    assert.ok(apiRetryBtn, "Expected inline retry button on failed @api card");
+    assert.equal(apiRetryBtn.disabled, false, "@api retry button must be enabled when upstream @schema is done");
+    assert.ok(testsRetryBtn, "Expected inline retry button on cascade-failed @tests card");
+    assert.equal(testsRetryBtn.disabled, true, "@tests retry button must be disabled when upstream @api is not done");
+    assert.equal(schemaRetryBtn, null, "Completed @schema card must not render a retry button");
+
+    // Sending @all on failed swarm with structured deliveryWarning must show amber warning toast
+    const composerInput = document.getElementById("composer-input");
+    const composerTarget = document.getElementById("composer-target");
+    const composerForm = document.getElementById("composer-form");
+    assert.ok(composerInput && composerTarget && composerForm);
+    composerTarget.value = "@all";
+    composerInput.value = "Check status";
+    nextToolStructuredContent = {
+      swarm: liveFailedSwarm,
+      deliveryWarning: true,
+      deliveryWarningMessage: "Broadcast @all does not wake workers on a failed swarm; use Retry to recover failed workers."
+    };
+    composerForm.dispatchEvent(new MiniEvent("submit", { cancelable: true }));
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const toastEl = document.getElementById("toast");
+    assert.ok(toastEl && !toastEl.classList.contains("hidden"), "Warning toast must be visible");
+    assert.equal(toastEl.classList.contains("t-warning"), true, "Failed @all broadcast must show amber .t-warning toast");
+    assert.equal(toastEl.classList.contains("t-success"), false, "Failed @all broadcast must not show .t-success toast");
+    assert.ok(toastEl.textContent.includes("@all"), "Warning toast must include server non-delivery reason");
+
+    // Clicking @api inline retry invokes magpie_ui_retry_swarm and transitions swarm to running
+    const beforeRetryCalls = hostCalls.filter(
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_retry_swarm"
+    ).length;
+    nextToolStructuredContent = {
+      swarm: {
+        ...liveFailedSwarm,
+        status: "running",
+        canRetryLive: false,
+        revision: 5,
+        workers: [
+          liveFailedSwarm.workers[0],
+          { ...liveFailedSwarm.workers[1], status: "working", error: null },
+          { ...liveFailedSwarm.workers[2], status: "pending", error: null }
+        ]
+      }
+    };
+    apiRetryBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const retryCalls = hostCalls.filter(
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_retry_swarm"
+    );
+    assert.equal(retryCalls.length, beforeRetryCalls + 1, "Clicking card retry must invoke magpie_ui_retry_swarm");
+    assert.deepEqual(
+      JSON.parse(JSON.stringify(retryCalls[retryCalls.length - 1].params.arguments)),
+      {
+        swarmId: "sw_retry_ui_live",
+        workers: ["api"]
+      }
+    );
+    assert.equal(retryTopBtn.classList.contains("hidden"), true, "Topbar retry button must hide once swarm is running");
+    assert.equal(cloneComposerBtn.classList.contains("hidden"), true, "#btn-clone-swarm must hide while swarm is running");
+
+    // Disk-only failed swarm must disable retry buttons with explanation while keeping clone button visible
+    pushToolResult({
+      swarm: {
+        ...liveFailedSwarm,
+        swarmId: "sw_retry_ui_disk",
+        canRetryLive: false
+      }
+    });
+    await flushMicrotasks();
+    assert.equal(retryTopBtn.classList.contains("hidden"), false);
+    assert.equal(retryTopBtn.disabled, true, "Disk-only failed swarm must disable topbar retry button");
+    assert.ok(retryTopBtn.getAttribute("title")?.includes("克隆"), "Disabled disk-only retry button must explain clone fallback");
+    const diskApiRetryBtn = document.querySelector('.worker-retry-btn[data-worker="api"]');
+    assert.ok(diskApiRetryBtn && diskApiRetryBtn.disabled === true, "Disk-only failed swarm must disable card retry buttons");
+    assert.equal(cloneComposerBtn.classList.contains("hidden"), false, "#btn-clone-swarm must be visible on disk-only failed swarm");
+
+    // Completed swarm must also reveal #btn-clone-swarm and hide #btn-retry-swarm
+    pushToolResult({
+      swarm: {
+        ...liveFailedSwarm,
+        swarmId: "sw_retry_ui_done",
+        status: "completed",
+        canRetryLive: false,
+        workers: liveFailedSwarm.workers.map((w) => ({ ...w, status: "done", error: null }))
+      }
+    });
+    await flushMicrotasks();
+    assert.equal(retryTopBtn.classList.contains("hidden"), true, "Completed swarm must hide topbar retry button");
+    assert.equal(cloneComposerBtn.classList.contains("hidden"), false, "Completed swarm must reveal #btn-clone-swarm");
   } finally {
     for (const id of timers) clearTimeout(id);
     for (const id of intervals) clearInterval(id);

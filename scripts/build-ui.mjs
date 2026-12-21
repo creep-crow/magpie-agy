@@ -881,6 +881,7 @@ html[data-surface="inline"] .pane-board .pane-scroll {
 
 .worker-card.st-failed {
   border-color: var(--bd-danger);
+  border-left: 3px solid var(--tx-danger);
 }
 
 .worker-top {
@@ -888,6 +889,19 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   align-items: center;
   justify-content: space-between;
   gap: 6px;
+}
+
+.worker-top-right {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.worker-retry-btn {
+  padding: 2px 7px;
+  font-size: 11px;
+  line-height: 1.3;
 }
 
 .worker-identity {
@@ -1714,9 +1728,9 @@ html[data-surface="inline"] .pane-board .pane-scroll {
 .toast {
   position: fixed;
   right: 12px;
-  bottom: 52px;
+  bottom: 96px;
   z-index: 50;
-  max-width: 340px;
+  max-width: 440px;
   padding: 7px 10px;
   border-radius: var(--r-md);
   border: 1px solid var(--bd-1);
@@ -2283,9 +2297,27 @@ function showToast(msg, variant) {
   el.className = "toast" + (variant ? " t-" + variant : "");
   el.classList.remove("hidden");
   if (toastTimer) clearTimeout(toastTimer);
+  const durationMs = variant === "warning" ? 5200 : 3400;
   toastTimer = setTimeout(() => {
     el.classList.add("hidden");
-  }, 3400);
+  }, durationMs);
+}
+
+function isSwarmRetryableLive(sw) {
+  return Boolean(sw && sw.status === "failed" && sw.canRetryLive === true);
+}
+
+function getRetryableFailedWorkers(sw) {
+  if (!sw || sw.status !== "failed" || !Array.isArray(sw.workers)) return [];
+  const statusByName = new Map();
+  for (const w of sw.workers) {
+    if (w && w.name) statusByName.set(w.name, w.status);
+  }
+  return sw.workers.filter((w) => {
+    if (!w || w.status !== "failed") return false;
+    const deps = Array.isArray(w.dependsOn) ? w.dependsOn : [];
+    return deps.every((dep) => statusByName.get(dep) === "done");
+  });
 }
 
 // -----------------------------------------------------------------------------
@@ -2425,6 +2457,11 @@ function applyStructuredData(data) {
       if (data.status && data.status !== state.activeSwarm.status) {
         state.activeSwarm.status = data.status;
         syncTimers();
+      }
+      if (typeof data.canRetryLive === "boolean" && data.canRetryLive !== state.activeSwarm.canRetryLive) {
+        state.activeSwarm.canRetryLive = data.canRetryLive;
+        renderHeader();
+        renderDagLanes();
       }
     }
     return;
@@ -3015,6 +3052,58 @@ async function handleMergeWorktrees() {
   }
 }
 
+async function handleRetrySwarm(workerNames) {
+  if (!state.activeSwarm || state.activeSwarm.status !== "failed") return;
+  if (state.busyAction === "retry") return;
+  if (!isSwarmRetryableLive(state.activeSwarm)) {
+    showToast("仅磁盘历史蜂群无活跃运行时，无法直接重试；请点击「克隆为新蜂群」重新运行。", "warning");
+    return;
+  }
+  const requestEpoch = swarmEpoch;
+  const targetSwarmId = state.activeSwarm.swarmId;
+  const cleanWorkers = Array.isArray(workerNames)
+    ? workerNames.map((n) => String(n || "").replace(/^@/, "").trim()).filter(Boolean)
+    : [];
+  const payload = { swarmId: targetSwarmId };
+  if (cleanWorkers.length > 0) payload.workers = cleanWorkers;
+
+  state.busyAction = "retry";
+  renderHeader();
+  renderDagLanes();
+  try {
+    const res = await callServerToolSafe("magpie_ui_retry_swarm", payload);
+    if (res && res.isError) {
+      if (requestEpoch === swarmEpoch) {
+        showToast(extractTextFromResult(res) || "重试失败 Worker 出错", "danger");
+      }
+      return;
+    }
+    if (res && res.structuredContent) {
+      if (requestEpoch === swarmEpoch) {
+        applyStructuredData(res.structuredContent);
+        const toastMsg =
+          cleanWorkers.length > 0
+            ? "已重试 " + cleanWorkers.map((n) => "@" + n).join("、") + "，蜂群恢复运行。"
+            : "已重试失败 Worker，蜂群恢复运行。";
+        showToast(toastMsg, "success");
+      } else if (res.structuredContent.swarm) {
+        upsertSwarmSummary(res.structuredContent.swarm);
+        renderHeader();
+      }
+    }
+  } catch (err) {
+    if (requestEpoch === swarmEpoch) {
+      showToast("重试失败：" + err.message, "danger");
+    }
+  } finally {
+    if (requestEpoch === swarmEpoch && state.busyAction === "retry") {
+      state.busyAction = null;
+      renderHeader();
+      renderDagLanes();
+    }
+  }
+}
+
 async function handleSendMessage(e) {
   if (e) e.preventDefault();
   if (!state.activeSwarm) return;
@@ -3048,7 +3137,15 @@ async function handleSendMessage(e) {
     if (res && res.structuredContent) {
       if (requestEpoch === swarmEpoch) {
         applyStructuredData(res.structuredContent);
-        showToast("已发送至 " + target, "success");
+        if (res.structuredContent.deliveryWarning) {
+          const warnMsg =
+            res.structuredContent.deliveryWarningMessage ||
+            extractTextFromResult(res) ||
+            "已发送至 " + target + "，但当前蜂群无活跃 Worker 可被唤醒。";
+          showToast("\u26a0 " + warnMsg, "warning");
+        } else {
+          showToast("已发送至 " + target, "success");
+        }
       } else if (res.structuredContent.swarm) {
         upsertSwarmSummary(res.structuredContent.swarm);
         renderHeader();
@@ -3663,6 +3760,43 @@ function renderHeader() {
     discardBtn.setAttribute("aria-expanded", state.discardConfirmOpen ? "true" : "false");
   }
 
+  const retryBtn = document.getElementById("btn-retry-swarm");
+  let retryIsPrimary = false;
+  if (retryBtn) {
+    const showRetry = Boolean(sw && sw.status === "failed");
+    retryBtn.classList.toggle("hidden", !showRetry);
+    if (showRetry) {
+      const liveRecoverable = isSwarmRetryableLive(sw);
+      const retryableWorkers = getRetryableFailedWorkers(sw);
+      const canRetryNow =
+        liveRecoverable &&
+        retryableWorkers.length > 0 &&
+        state.canCallTools &&
+        state.busyAction !== "retry";
+      retryBtn.disabled = !canRetryNow;
+      retryIsPrimary = canRetryNow;
+      setTextIfChanged(
+        retryBtn,
+        state.busyAction === "retry" ? "重试中..." : "\u21bb 重试失败 Worker"
+      );
+      if (!liveRecoverable) {
+        setAttrIfChanged(
+          retryBtn,
+          "title",
+          "仅磁盘历史蜂群无活跃运行时，无法直接重试；请点击下方「克隆为新蜂群」重新运行。"
+        );
+      } else if (retryableWorkers.length === 0) {
+        setAttrIfChanged(retryBtn, "title", "当前没有上游依赖已完成的失败 Worker 可重试");
+      } else {
+        setAttrIfChanged(
+          retryBtn,
+          "title",
+          "重试所有上游依赖已完成的失败 Worker（已完成的 Worker 不会重新执行）"
+        );
+      }
+    }
+  }
+
   const refreshBtn = document.getElementById("btn-refresh");
   if (refreshBtn) {
     refreshBtn.disabled = state.busyAction === "refresh" || !state.canCallTools;
@@ -3672,7 +3806,7 @@ function renderHeader() {
   if (newBtn) {
     const drawerVisible = Boolean(state.drawerOpen && state.activeSwarm);
     setTextIfChanged(newBtn, drawerVisible ? "关闭" : "+ 新建蜂群");
-    newBtn.classList.toggle("btn-primary", !drawerVisible);
+    newBtn.classList.toggle("btn-primary", !drawerVisible && !retryIsPrimary);
     setAttrIfChanged(newBtn, "aria-expanded", drawerVisible ? "true" : "false");
   }
 }
@@ -4218,10 +4352,13 @@ function createWorkerCardElement(workerName) {
   nameBtn.setAttribute("data-worker", workerName);
   identity.appendChild(dot);
   identity.appendChild(nameBtn);
+  const topRight = document.createElement("div");
+  topRight.className = "worker-top-right";
   const roleBadge = document.createElement("span");
-  roleBadge.className = "badge";
+  roleBadge.className = "badge worker-role-badge";
+  topRight.appendChild(roleBadge);
   top.appendChild(identity);
-  top.appendChild(roleBadge);
+  top.appendChild(topRight);
 
   const subrow = document.createElement("div");
   subrow.className = "worker-subrow";
@@ -4290,10 +4427,55 @@ function patchWorkerCard(card, w, statusByName, baseDir) {
       setAttrIfChanged(nameBtn, "title", "按 @" + name + " 筛选留言板并设为发送对象");
       setTextIfChanged(nameBtn, "@" + name);
     }
-    const roleBadge = top.lastElementChild;
-    if (roleBadge) {
-      setClassIfChanged(roleBadge, "badge " + roleCls);
-      setTextIfChanged(roleBadge, formatRoleLabel(role));
+    const topRight = getDirectChildByClass(top, "worker-top-right");
+    if (topRight) {
+      const roleBadge = topRight.querySelector(".worker-role-badge");
+      if (roleBadge) {
+        setClassIfChanged(roleBadge, "badge worker-role-badge " + roleCls);
+        setTextIfChanged(roleBadge, formatRoleLabel(role));
+      }
+      const sw = state.activeSwarm;
+      const showCardRetry = Boolean(sw && sw.status === "failed" && st === "failed");
+      let retryBtn = topRight.querySelector(".worker-retry-btn");
+      if (showCardRetry) {
+        if (!retryBtn) {
+          retryBtn = document.createElement("button");
+          retryBtn.type = "button";
+          retryBtn.className = "btn worker-retry-btn";
+          retryBtn.setAttribute("data-action", "retry-worker");
+          retryBtn.textContent = "\u21bb 重试";
+        }
+        const liveRecoverable = isSwarmRetryableLive(sw);
+        const blockingDeps = deps.filter((dep) => statusByName.get(dep) !== "done");
+        const canRetryCard =
+          liveRecoverable &&
+          blockingDeps.length === 0 &&
+          state.canCallTools &&
+          state.busyAction !== "retry";
+        setAttrIfChanged(retryBtn, "data-worker", name);
+        setAttrIfChanged(retryBtn, "aria-label", "重试 @" + name);
+        retryBtn.disabled = !canRetryCard;
+        if (!liveRecoverable) {
+          setAttrIfChanged(
+            retryBtn,
+            "title",
+            "仅磁盘历史蜂群无活跃运行时，无法直接重试；请克隆为新蜂群"
+          );
+        } else if (blockingDeps.length > 0) {
+          setAttrIfChanged(
+            retryBtn,
+            "title",
+            "上游依赖未完成（" + blockingDeps.map((d) => "@" + d).join("、") + "），请先重试上游 Worker"
+          );
+        } else {
+          setAttrIfChanged(retryBtn, "title", "重试 @" + name);
+        }
+        if (roleBadge) {
+          syncChildOrder(topRight, [roleBadge, retryBtn]);
+        }
+      } else if (roleBadge) {
+        syncChildOrder(topRight, [roleBadge]);
+      }
     }
   }
 
@@ -4528,6 +4710,10 @@ function renderDagLanes() {
   const mergedClean = isWorktreeMergedCleanly(sw);
   const dagKey = JSON.stringify([
     sw ? sw.swarmId : "",
+    sw ? sw.status || "" : "",
+    isSwarmRetryableLive(sw),
+    state.busyAction === "retry",
+    state.canCallTools,
     sw ? sw.workspaceRoot || "" : "",
     mergedClean,
     Array.from(state.expandedWorkers).sort(),
@@ -4944,14 +5130,16 @@ function updateComposerDisabled() {
   const sendBtn = document.getElementById("btn-composer-send");
   const cloneBtn = document.getElementById("btn-clone-swarm");
   const chatBtn = document.getElementById("btn-send-summary");
-  const isStopped = Boolean(state.activeSwarm && state.activeSwarm.status === "stopped");
+  const st = state.activeSwarm ? String(state.activeSwarm.status || "") : "";
+  const isStopped = st === "stopped";
+  const canClone = st === "stopped" || st === "failed" || st === "completed";
   if (sendBtn) {
     sendBtn.disabled =
       state.busyAction === "send" || !state.canCallTools || isStopped;
     sendBtn.title = isStopped ? "蜂群已停止" : "发送消息到留言板";
   }
   if (cloneBtn) {
-    cloneBtn.classList.toggle("hidden", !isStopped);
+    cloneBtn.classList.toggle("hidden", !canClone);
   }
   if (chatBtn) {
     chatBtn.disabled = state.busyAction === "chat" || !state.canMessage;
@@ -5809,6 +5997,13 @@ function wireEvents() {
   const refreshBtn = document.getElementById("btn-refresh");
   if (refreshBtn) refreshBtn.addEventListener("click", handleRefreshClick);
 
+  const retryBtn = document.getElementById("btn-retry-swarm");
+  if (retryBtn) {
+    retryBtn.addEventListener("click", () => {
+      handleRetrySwarm();
+    });
+  }
+
   const stopBtn = document.getElementById("btn-stop");
   if (stopBtn) {
     stopBtn.addEventListener("click", () => {
@@ -6005,6 +6200,12 @@ function wireEvents() {
 
     if (action === "retry-poll") {
       pollActiveSwarm({ manual: true });
+      return;
+    }
+
+    if (action === "retry-worker") {
+      const name = btn.getAttribute("data-worker");
+      if (name) handleRetrySwarm([name]);
       return;
     }
 
@@ -6307,6 +6508,7 @@ function buildHtmlDocument(cssText, bundledJs) {
     </div>
     <div class="topbar-right">
       <button id="btn-refresh" type="button" class="btn" title="刷新蜂群状态" aria-label="刷新">&#8635; 刷新</button>
+      <button id="btn-retry-swarm" type="button" class="btn btn-primary hidden">&#8635; 重试失败 Worker</button>
       <button id="btn-stop" type="button" class="btn btn-danger hidden" aria-expanded="false">停止</button>
       <button id="btn-merge" type="button" class="btn btn-success hidden">合并工作树</button>
       <button id="btn-discard-worktrees" type="button" class="btn btn-danger hidden" aria-expanded="false">丢弃工作树</button>

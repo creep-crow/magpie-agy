@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import http from "node:http";
 import path from "node:path";
 import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
 import { createMetadataIndex, writeJsonAtomic } from "./metadata-index.mjs";
@@ -137,6 +138,420 @@ function rememberRecentRecoverableRuntime(runtime) {
       releaseRuntimeResources(oldest);
     }
   }
+}
+
+function peekRecentRecoverableRuntime(dataDir, swarmId) {
+  const key = getTerminalCacheKey(dataDir, swarmId);
+  const runtime = recentRecoverableRuntimes.get(key);
+  if (!runtime || runtime._evicted) {
+    recentRecoverableRuntimes.delete(key);
+    return null;
+  }
+  return runtime;
+}
+
+function hasLiveRecoverableRuntime(dataDir, swarmId) {
+  const active = activeSwarms.get(swarmId);
+  if (active && active.dataDir === dataDir && !active._evicted && !isSwarmStopped(active)) {
+    return true;
+  }
+  const recent = peekRecentRecoverableRuntime(dataDir, swarmId);
+  return Boolean(recent && !isSwarmStopped(recent));
+}
+
+function isRuntimeRetryableLive(dataDir, swarmId) {
+  const active = activeSwarms.get(swarmId);
+  if (active && active.dataDir === dataDir) {
+    return active.status === "failed" && !active._evicted && !isSwarmStopped(active);
+  }
+  const recent = peekRecentRecoverableRuntime(dataDir, swarmId);
+  return Boolean(recent && recent.status === "failed" && !isSwarmStopped(recent));
+}
+
+// ---------------------------------------------------------------------------
+// Cross-process live runtime IPC (loopback HTTP + per-process bearer token)
+// Allows standalone CLI commands (e.g. `swarm-retry`) in a separate process
+// to reach the live process holding an active or recent-recoverable swarm
+// runtime, while never auto-executing disk-only historical swarms.
+// ---------------------------------------------------------------------------
+const RUNTIME_IPC_DIRNAME = "runtime-ipc";
+const RUNTIME_IPC_FILE_PREFIX = "ipc-";
+const RUNTIME_IPC_MAX_BODY_BYTES = 64 * 1024;
+const RUNTIME_IPC_RETRY_TIMEOUT_MS = 10_000;
+const RUNTIME_IPC_PROBE_TIMEOUT_MS = 1500;
+
+let runtimeIpcServer = null;
+let runtimeIpcPort = null;
+let runtimeIpcToken = null;
+let runtimeIpcStartedAt = null;
+let runtimeIpcStartPromise = null;
+const registeredIpcDataDirs = new Map(); // dataDir -> descriptorFilePath
+let runtimeIpcExitHookInstalled = false;
+
+function getRuntimeIpcDir(dataDir) {
+  return path.join(dataDir, RUNTIME_IPC_DIRNAME);
+}
+
+function getRuntimeIpcDescriptorPath(dataDir, pid = process.pid) {
+  return path.join(getRuntimeIpcDir(dataDir), `${RUNTIME_IPC_FILE_PREFIX}${pid}.json`);
+}
+
+function verifyIpcAuthorization(authHeader, expectedToken) {
+  if (typeof authHeader !== "string" || typeof expectedToken !== "string" || !expectedToken) {
+    return false;
+  }
+  const prefix = "Bearer ";
+  if (!authHeader.startsWith(prefix)) return false;
+  const provided = authHeader.slice(prefix.length).trim();
+  const a = Buffer.from(provided, "utf8");
+  const b = Buffer.from(expectedToken, "utf8");
+  if (a.length !== b.length) return false;
+  return crypto.timingSafeEqual(a, b);
+}
+
+function cleanupRuntimeIpcDescriptorsSync() {
+  for (const descriptorPath of registeredIpcDataDirs.values()) {
+    try {
+      fs.rmSync(descriptorPath, { force: true });
+    } catch {
+      // ignore cleanup errors on exit
+    }
+  }
+  registeredIpcDataDirs.clear();
+}
+
+function readJsonRequestBody(req, maxBytes = RUNTIME_IPC_MAX_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let totalBytes = 0;
+    req.on("data", (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      totalBytes += buf.length;
+      if (totalBytes > maxBytes) {
+        reject(new Error("Request body too large."));
+        req.destroy();
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on("end", () => {
+      const raw = Buffer.concat(chunks).toString("utf8").trim();
+      if (!raw) {
+        resolve({});
+        return;
+      }
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error("Invalid JSON body."));
+      }
+    });
+    req.on("error", reject);
+  });
+}
+
+function sendJsonResponse(res, statusCode, payload) {
+  if (res.writableEnded) return;
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    "Content-Type": "application/json",
+    "Content-Length": Buffer.byteLength(body)
+  });
+  res.end(body);
+}
+
+async function handleRuntimeIpcRequest(req, res) {
+  if (!verifyIpcAuthorization(req.headers.authorization, runtimeIpcToken)) {
+    sendJsonResponse(res, 401, { ok: false, error: "Unauthorized" });
+    return;
+  }
+
+  if (req.method !== "POST") {
+    sendJsonResponse(res, 405, { ok: false, error: "Method not allowed" });
+    return;
+  }
+
+  let body;
+  try {
+    body = await readJsonRequestBody(req);
+  } catch (err) {
+    sendJsonResponse(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+
+  const reqDataDir = typeof body?.dataDir === "string" ? path.resolve(body.dataDir) : "";
+  if (!reqDataDir || !registeredIpcDataDirs.has(reqDataDir)) {
+    sendJsonResponse(res, 404, { ok: false, code: "DATADIR_NOT_REGISTERED", error: "Data directory not owned by this process." });
+    return;
+  }
+
+  let safeId;
+  try {
+    safeId = sanitizeSwarmId(body?.swarmId);
+  } catch (err) {
+    sendJsonResponse(res, 400, { ok: false, error: err instanceof Error ? err.message : String(err) });
+    return;
+  }
+
+  const reqPath = String(req.url || "").split("?")[0];
+  if (reqPath === "/swarm/live-status") {
+    sendJsonResponse(res, 200, {
+      ok: true,
+      hasLiveRuntime: hasLiveRecoverableRuntime(reqDataDir, safeId),
+      canRetryLive: isRuntimeRetryableLive(reqDataDir, safeId)
+    });
+    return;
+  }
+
+  if (reqPath === "/swarm/retry") {
+    if (!hasLiveRecoverableRuntime(reqDataDir, safeId)) {
+      sendJsonResponse(res, 404, {
+        ok: false,
+        code: "RUNTIME_NOT_FOUND",
+        error: `Swarm "${safeId}" runtime is not held by this process.`
+      });
+      return;
+    }
+    try {
+      const snapshot = await retryFailedWorkers(
+        safeId,
+        {
+          workers: body?.workers,
+          text: body?.text,
+          _localOnly: true
+        },
+        { ...process.env, PLUGIN_DATA: reqDataDir }
+      );
+      sendJsonResponse(res, 200, { ok: true, snapshot });
+    } catch (err) {
+      sendJsonResponse(res, 400, {
+        ok: false,
+        code: "RETRY_REJECTED",
+        error: err instanceof Error ? err.message : String(err)
+      });
+    }
+    return;
+  }
+
+  sendJsonResponse(res, 404, { ok: false, error: "Not found" });
+}
+
+async function ensureRuntimeIpcServer(dataDir) {
+  if (!dataDir) return;
+  const resolvedDir = path.resolve(dataDir);
+  try {
+    if (!runtimeIpcServer) {
+      if (!runtimeIpcStartPromise) {
+        runtimeIpcStartPromise = (async () => {
+          const token = crypto.randomBytes(32).toString("hex");
+          const server = http.createServer((req, res) => {
+            void handleRuntimeIpcRequest(req, res).catch((err) => {
+              sendJsonResponse(res, 500, {
+                ok: false,
+                error: err instanceof Error ? err.message : String(err)
+              });
+            });
+          });
+          await new Promise((resolve, reject) => {
+            server.once("error", reject);
+            server.listen(0, "127.0.0.1", () => {
+              server.off("error", reject);
+              resolve();
+            });
+          });
+          server.unref();
+          const addr = server.address();
+          runtimeIpcServer = server;
+          runtimeIpcPort = typeof addr === "object" && addr ? addr.port : null;
+          runtimeIpcToken = token;
+          runtimeIpcStartedAt = new Date().toISOString();
+          if (!runtimeIpcExitHookInstalled) {
+            runtimeIpcExitHookInstalled = true;
+            process.once("exit", cleanupRuntimeIpcDescriptorsSync);
+          }
+        })().finally(() => {
+          runtimeIpcStartPromise = null;
+        });
+      }
+      await runtimeIpcStartPromise;
+    }
+
+    if (!runtimeIpcPort || !runtimeIpcToken) return;
+
+    const ipcDir = getRuntimeIpcDir(resolvedDir);
+    const descriptorPath = getRuntimeIpcDescriptorPath(resolvedDir, process.pid);
+    await fsp.mkdir(ipcDir, { recursive: true, mode: 0o700 });
+    const tmpPath = `${descriptorPath}.${crypto.randomBytes(6).toString("hex")}.tmp`;
+    const payload = JSON.stringify({
+      pid: process.pid,
+      port: runtimeIpcPort,
+      token: runtimeIpcToken,
+      dataDir: resolvedDir,
+      startedAt: runtimeIpcStartedAt || new Date().toISOString()
+    });
+    await fsp.writeFile(tmpPath, payload, { encoding: "utf8", mode: 0o600 });
+    await fsp.rename(tmpPath, descriptorPath);
+    registeredIpcDataDirs.set(resolvedDir, descriptorPath);
+  } catch {
+    // Best-effort: never fail swarm execution if loopback bind or descriptor write is unavailable.
+  }
+}
+
+export async function closeRuntimeIpcServer() {
+  const server = runtimeIpcServer;
+  runtimeIpcServer = null;
+  runtimeIpcPort = null;
+  runtimeIpcToken = null;
+  runtimeIpcStartedAt = null;
+  cleanupRuntimeIpcDescriptorsSync();
+  if (server) {
+    await new Promise((resolve) => {
+      try {
+        server.close(() => resolve());
+        server.closeAllConnections?.();
+      } catch {
+        resolve();
+      }
+    });
+  }
+}
+
+async function listLiveRemoteIpcDescriptors(dataDir) {
+  const resolvedDir = path.resolve(dataDir);
+  const ipcDir = getRuntimeIpcDir(resolvedDir);
+  let entries;
+  try {
+    entries = await fsp.readdir(ipcDir);
+  } catch {
+    return [];
+  }
+
+  const descriptors = [];
+  for (const name of entries) {
+    if (!name.startsWith(RUNTIME_IPC_FILE_PREFIX) || !name.endsWith(".json")) continue;
+    const filePath = path.join(ipcDir, name);
+    let parsed;
+    try {
+      const raw = await fsp.readFile(filePath, "utf8");
+      parsed = JSON.parse(raw);
+    } catch {
+      continue;
+    }
+    if (!parsed || typeof parsed !== "object") continue;
+    const pid = Number(parsed.pid);
+    const port = Number(parsed.port);
+    const token = typeof parsed.token === "string" ? parsed.token : "";
+    const descDataDir = typeof parsed.dataDir === "string" ? path.resolve(parsed.dataDir) : "";
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    if (!isProcessAlive(pid)) {
+      await fsp.unlink(filePath).catch(() => {});
+      continue;
+    }
+    if (!Number.isInteger(port) || port < 1 || port > 65535 || !token || descDataDir !== resolvedDir) {
+      continue;
+    }
+    descriptors.push({
+      pid,
+      port,
+      token,
+      dataDir: descDataDir,
+      startedAt: String(parsed.startedAt || "")
+    });
+  }
+
+  descriptors.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+  return descriptors;
+}
+
+function callRemoteIpc(desc, endpointPath, payload, timeoutMs) {
+  return new Promise((resolve) => {
+    const body = JSON.stringify(payload);
+    let settled = false;
+    const done = (value) => {
+      if (settled) return;
+      settled = true;
+      resolve(value);
+    };
+    const req = http.request(
+      {
+        host: "127.0.0.1",
+        port: desc.port,
+        path: endpointPath,
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+          Authorization: `Bearer ${desc.token}`
+        },
+        timeout: timeoutMs
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+        res.on("end", () => {
+          const raw = Buffer.concat(chunks).toString("utf8");
+          let parsed = null;
+          try {
+            parsed = raw ? JSON.parse(raw) : null;
+          } catch {
+            parsed = null;
+          }
+          done({ statusCode: res.statusCode || 0, body: parsed });
+        });
+        res.on("error", () => done(null));
+      }
+    );
+    req.on("timeout", () => {
+      req.destroy();
+      done(null);
+    });
+    req.on("error", () => done(null));
+    req.end(body);
+  });
+}
+
+async function tryRemoteRetryFailedWorkers(dataDir, safeId, options = {}) {
+  const descriptors = await listLiveRemoteIpcDescriptors(dataDir);
+  for (const desc of descriptors) {
+    const res = await callRemoteIpc(
+      desc,
+      "/swarm/retry",
+      {
+        dataDir: path.resolve(dataDir),
+        swarmId: safeId,
+        workers: options?.workers,
+        text: options?.text
+      },
+      RUNTIME_IPC_RETRY_TIMEOUT_MS
+    );
+    if (!res) continue;
+    if (res.statusCode === 200 && res.body?.ok && res.body?.snapshot) {
+      return { handled: true, snapshot: res.body.snapshot };
+    }
+    if (res.statusCode === 400 && res.body?.code === "RETRY_REJECTED") {
+      return { handled: true, error: res.body.error || "Retry rejected by owning process." };
+    }
+  }
+  return { handled: false };
+}
+
+async function hasRemoteLiveRecoverableRuntime(dataDir, safeId) {
+  const descriptors = await listLiveRemoteIpcDescriptors(dataDir);
+  for (const desc of descriptors) {
+    const res = await callRemoteIpc(
+      desc,
+      "/swarm/live-status",
+      {
+        dataDir: path.resolve(dataDir),
+        swarmId: safeId
+      },
+      RUNTIME_IPC_PROBE_TIMEOUT_MS
+    );
+    if (res?.statusCode === 200 && res.body?.canRetryLive === true) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function getRecentRecoverableRuntime(dataDir, swarmId) {
@@ -614,6 +1029,7 @@ function buildSnapshot(runtime) {
     swarmId: runtime.swarmId,
     title: runtime.title,
     status: runtime.status,
+    canRetryLive: runtime.status === "failed" && !runtime._evicted && !isSwarmStopped(runtime),
     revision: Number.isInteger(runtime.revision) ? runtime.revision : 1,
     ownerPid: isRunning ? (runtime.ownerPid ?? process.pid) : null,
     ownerStartedAt: isRunning ? (runtime.ownerStartedAt ?? runtime.createdAt) : null,
@@ -2368,6 +2784,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
   recentTerminalSnapshots.delete(getTerminalCacheKey(cfg.dataDir, swarmId));
   deleteRecentRecoverableRuntime(cfg.dataDir, swarmId, { release: true });
   activeSwarms.set(swarmId, runtime);
+  await ensureRuntimeIpcServer(cfg.dataDir);
 
   // Post initial #1 coordinator brief on the shared board
   const briefLines = [
@@ -2440,6 +2857,7 @@ export function getMagpieSwarmLiveMeta(swarmId, env = process.env) {
       revision: Number.isInteger(live.revision) ? live.revision : 1,
       updatedAt: live.updatedAt,
       status: live.status,
+      canRetryLive: live.status === "failed" && !live._evicted && !isSwarmStopped(live),
       boardLength: boardLen,
       firstBoardSeq: boardLen > 0 ? live.board[0].seq : 0,
       lastBoardSeq: boardLen > 0 ? live.board[boardLen - 1].seq : 0
@@ -2454,6 +2872,7 @@ export function getMagpieSwarmLiveMeta(swarmId, env = process.env) {
       revision: Number.isInteger(recent.revision) ? recent.revision : 1,
       updatedAt: recent.updatedAt,
       status: recent.status,
+      canRetryLive: recent.status === "failed" && hasLiveRecoverableRuntime(dataDir, safeId),
       boardLength: boardLen,
       firstBoardSeq: boardLen > 0 ? board[0].seq : 0,
       lastBoardSeq: boardLen > 0 ? board[boardLen - 1].seq : 0
@@ -2504,6 +2923,7 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
         swarmId: live.swarmId,
         title: live.title,
         status: live.status,
+        canRetryLive: live.status === "failed" && !live._evicted && !isSwarmStopped(live),
         revision: Number.isInteger(live.revision) ? live.revision : 1,
         workspaceRoot: live.workspaceRoot,
         createdAt: live.createdAt,
@@ -2551,6 +2971,7 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
       swarmId: recent.swarmId,
       title: recent.title,
       status: recent.status,
+      canRetryLive: recent.status === "failed" && hasLiveRecoverableRuntime(dataDir, safeId),
       revision: Number.isInteger(recent.revision) ? recent.revision : 1,
       workspaceRoot: recent.workspaceRoot,
       createdAt: recent.createdAt,
@@ -2574,13 +2995,22 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
 export async function getMagpieSwarmSnapshot(swarmId, env = process.env) {
   if (!swarmId) return null;
   const safeId = sanitizeSwarmId(swarmId);
+  const dataDir = resolveDataDir(env);
   const live = activeSwarms.get(safeId);
-  if (live && live.dataDir === resolveDataDir(env)) {
+  if (live && live.dataDir === dataDir) {
     return buildSnapshot(live);
   }
   const diskSnap = await readSnapshotFromDisk(safeId, env);
   if (!diskSnap) return null;
   const { snapshot } = await reconcileDiskSnapshotIfDead(diskSnap, safeId, env);
+  let canRetryLive = false;
+  if (snapshot.status === "failed") {
+    canRetryLive = isRuntimeRetryableLive(dataDir, safeId);
+    if (!canRetryLive) {
+      canRetryLive = await hasRemoteLiveRecoverableRuntime(dataDir, safeId);
+    }
+  }
+  snapshot.canRetryLive = canRetryLive;
   return snapshot;
 }
 
@@ -2727,6 +3157,7 @@ export async function postToMagpieSwarm(
   });
   diskSnap.revision = (Number.isInteger(diskSnap.revision) ? diskSnap.revision : 0) + 1;
   diskSnap.updatedAt = new Date().toISOString();
+  diskSnap.canRetryLive = false;
   await persistSwarmSnapshot(getSwarmFilePath(safeId, env), diskSnap);
   updateRecentTerminalSnapshotIfCached(dataDir, diskSnap);
   return diskSnap;
@@ -2767,6 +3198,15 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
       : getRecentRecoverableRuntime(dataDir, safeId);
 
   if (!live) {
+    if (!options?._localOnly) {
+      const remote = await tryRemoteRetryFailedWorkers(dataDir, safeId, options);
+      if (remote.handled) {
+        if (remote.error) {
+          throw new Error(remote.error);
+        }
+        return remote.snapshot;
+      }
+    }
     const diskSnap = await readSnapshotFromDisk(safeId, env);
     if (diskSnap) {
       if (diskSnap.status === "stopped") {
@@ -3314,6 +3754,7 @@ export async function stopAllActiveMagpieSwarms(options = {}) {
   );
 
   clearRecentRecoverableRuntimes();
+  await closeRuntimeIpcServer();
   return { stoppedIds, errors };
 }
 

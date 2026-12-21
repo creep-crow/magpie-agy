@@ -609,11 +609,16 @@ function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
   }
   if (snapshot.worktreeMergeSummary) {
     const m = snapshot.worktreeMergeSummary;
-    const statusLabel = m.ok ? "✅ Clean Merge" : "⚠️ Merge Conflicts";
-    const applied = Array.isArray(m.filesApplied) ? m.filesApplied.length : 0;
     const conflicts = Array.isArray(m.conflicts) ? m.conflicts.length : 0;
+    const skipped = Array.isArray(m.skippedWorkers) ? m.skippedWorkers.length : 0;
+    const statusLabel = m.ok
+      ? "✅ Clean Merge"
+      : conflicts > 0
+        ? "⚠️ Merge Conflicts"
+        : "⚠️ Merge Skipped";
+    const applied = Array.isArray(m.filesApplied) ? m.filesApplied.length : 0;
     lines.push(
-      `- **Worktree Merge**: ${statusLabel} (${applied} file(s) applied${conflicts ? `, ${conflicts} conflict(s)` : ""})`
+      `- **Worktree Merge**: ${statusLabel} (${applied} file(s) applied${conflicts ? `, ${conflicts} conflict(s)` : ""}${skipped ? `, ${skipped} worker(s) skipped` : ""})`
     );
   }
   if (Array.isArray(snapshot.worktreeCleanupErrors) && snapshot.worktreeCleanupErrors.length > 0 && !snapshot.worktreesCleanedUp) {
@@ -720,10 +725,30 @@ function formatWorktreeMergeMarkdown(snapshot, mergeResult) {
   const mergedWorkers = Array.isArray(mergeResult?.mergedWorkers) ? mergeResult.mergedWorkers : [];
   const filesApplied = Array.isArray(mergeResult?.filesApplied) ? mergeResult.filesApplied : [];
   const conflicts = Array.isArray(mergeResult?.conflicts) ? mergeResult.conflicts : [];
+  const skippedWorkers = Array.isArray(mergeResult?.skippedWorkers) ? mergeResult.skippedWorkers : [];
+  const reason =
+    typeof mergeResult?.reason === "string" && mergeResult.reason.trim()
+      ? mergeResult.reason.trim()
+      : "";
+  const resultLabel = ok
+    ? "✅ Clean merge succeeded"
+    : conflicts.length > 0
+      ? "⚠️ Merge blocked by conflicts"
+      : "⚠️ Merge skipped (no eligible completed workers)";
+  const formatSkippedWorker = (w) => {
+    if (typeof w === "string") return `\`${w}\``;
+    const name = w?.name || "unknown";
+    const status = w?.status ? ` (${w.status})` : "";
+    return `\`${name}\`${status}`;
+  };
   const lines = [
     `# Magpie Swarm Worktree Merge (\`${snapshot?.swarmId || "unknown"}\`)`,
-    `- **Result**: ${ok ? "✅ Clean merge succeeded" : "⚠️ Merge blocked by conflicts"}`,
+    `- **Result**: ${resultLabel}`,
+    reason ? `- **Reason**: ${reason}` : null,
     mergedWorkers.length > 0 ? `- **Merged Workers**: ${mergedWorkers.map((w) => `\`${w}\``).join(", ")}` : null,
+    skippedWorkers.length > 0
+      ? `- **Skipped Workers (${skippedWorkers.length})**: ${skippedWorkers.map(formatSkippedWorker).join(", ")}`
+      : null,
     filesApplied.length > 0 ? `- **Files Applied (${filesApplied.length})**: ${filesApplied.map((f) => `\`${f}\``).join(", ")}` : "- **Files Applied**: 0"
   ].filter(Boolean);
 

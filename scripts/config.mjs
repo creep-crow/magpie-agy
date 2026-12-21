@@ -109,23 +109,24 @@ export function validateGatewayUrl(rawUrl, env = process.env) {
   try {
     parsed = new URL(input);
   } catch {
-    throw new Error(`Invalid Magpie gateway URL "${input}": failed to parse URL.`);
+    throw new Error("Invalid Magpie gateway URL: failed to parse URL.");
   }
 
   if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
     throw new Error(
-      `Invalid Magpie gateway URL "${input}": protocol "${parsed.protocol}" is not allowed (only http: and https: are supported).`
+      `Invalid Magpie gateway URL: protocol "${parsed.protocol}" is not allowed (only http: and https: are supported).`
     );
   }
 
   if (parsed.username || parsed.password) {
-    throw new Error(`Invalid Magpie gateway URL "${input}": embedded credentials are not allowed.`);
+    const hostInfo = parsed.host ? ` for host "${parsed.host}"` : "";
+    throw new Error(`Invalid Magpie gateway URL${hostInfo}: embedded credentials are not allowed.`);
   }
 
   const bareHostname = stripIpv6Brackets(parsed.hostname);
   const hostWithPort = parsed.host.toLowerCase();
   if (!bareHostname) {
-    throw new Error(`Invalid Magpie gateway URL "${input}": hostname is required.`);
+    throw new Error("Invalid Magpie gateway URL: hostname is required.");
   }
 
   if (!isLoopbackHost(bareHostname)) {
@@ -149,7 +150,10 @@ export function normalizeBaseUrl(rawUrl, env = process.env) {
       : String(rawUrl).trim();
   const parsed = validateGatewayUrl(candidate, env);
   if (parsed.search || parsed.hash) {
-    throw new Error(`Invalid Magpie gateway baseUrl "${candidate}": query strings and fragments are not allowed.`);
+    const hostInfo = parsed.host ? ` for host "${parsed.host}"` : "";
+    throw new Error(
+      `Invalid Magpie gateway baseUrl${hostInfo}: query strings and fragments are not allowed.`
+    );
   }
   let pathname = parsed.pathname.replace(/\/+$/, "");
   if (pathname === "/v1" || pathname.endsWith("/v1")) {

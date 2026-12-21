@@ -628,25 +628,94 @@ test("normalizeBaseUrl and validateGatewayUrl enforce schemes, reject credential
   assert.equal(normalizeBaseUrl("https://127.0.0.1:8443/v1"), "https://127.0.0.1:8443");
   assert.equal(normalizeBaseUrl(""), "http://127.0.0.1:3425");
 
-  // Invalid schemes
-  for (const bad of ["file:///etc/passwd", "ftp://127.0.0.1:3425", "javascript:alert(1)", "ws://127.0.0.1:3425"]) {
-    assert.throws(() => normalizeBaseUrl(bad), /protocol .* not allowed/i);
-    assert.throws(() => validateGatewayUrl(bad), /protocol .* not allowed/i);
-  }
-
-  // Embedded credentials
+  // Invalid schemes (must not echo embedded credentials or query values)
   for (const bad of [
-    "http://user:pass@127.0.0.1:3425",
-    "http://user@localhost:3425",
-    "https://:secret@127.0.0.1:8443"
+    "file:///etc/passwd",
+    "ftp://placeholder-user:placeholder-pass@127.0.0.1:3425?token=placeholder-query-val",
+    "javascript:alert(1)",
+    "ws://127.0.0.1:3425"
   ]) {
-    assert.throws(() => normalizeBaseUrl(bad), /embedded credentials/i);
-    assert.throws(() => validateGatewayUrl(bad), /embedded credentials/i);
+    for (const fn of [normalizeBaseUrl, validateGatewayUrl]) {
+      assert.throws(
+        () => fn(bad),
+        (err) => {
+          assert.match(err.message, /protocol .* not allowed/i);
+          assert.equal(err.message.includes("placeholder-user"), false);
+          assert.equal(err.message.includes("placeholder-pass"), false);
+          assert.equal(err.message.includes("placeholder-query-val"), false);
+          return true;
+        }
+      );
+    }
   }
 
-  // Query strings and fragments rejected in baseUrl
-  assert.throws(() => normalizeBaseUrl("http://127.0.0.1:3425?foo=bar"), /query strings and fragments/i);
-  assert.throws(() => normalizeBaseUrl("http://127.0.0.1:3425#frag"), /query strings and fragments/i);
+  // Unparseable URLs must not echo raw credentials or query values
+  for (const fn of [normalizeBaseUrl, validateGatewayUrl]) {
+    assert.throws(
+      () => fn("http://placeholder-user:placeholder-pass@127.0.0.1:notaport?token=placeholder-query-val"),
+      (err) => {
+        assert.match(err.message, /failed to parse URL/i);
+        assert.equal(err.message.includes("placeholder-user"), false);
+        assert.equal(err.message.includes("placeholder-pass"), false);
+        assert.equal(err.message.includes("placeholder-query-val"), false);
+        return true;
+      }
+    );
+  }
+
+  // Embedded credentials (keep sanitized host info, never echo username/password/query)
+  for (const { url, expectedHost, forbidden } of [
+    {
+      url: "http://placeholder-user:placeholder-pass@127.0.0.1:3425?token=placeholder-query-val",
+      expectedHost: "127.0.0.1:3425",
+      forbidden: ["placeholder-user", "placeholder-pass", "placeholder-query-val"]
+    },
+    {
+      url: "http://placeholder-user@localhost:3425",
+      expectedHost: "localhost:3425",
+      forbidden: ["placeholder-user"]
+    },
+    {
+      url: "https://:placeholder-secret@127.0.0.1:8443",
+      expectedHost: "127.0.0.1:8443",
+      forbidden: ["placeholder-secret"]
+    }
+  ]) {
+    for (const fn of [normalizeBaseUrl, validateGatewayUrl]) {
+      assert.throws(
+        () => fn(url),
+        (err) => {
+          assert.match(err.message, /embedded credentials/i);
+          assert.ok(err.message.includes(expectedHost), `Expected sanitized host ${expectedHost} in: ${err.message}`);
+          for (const token of forbidden) {
+            assert.equal(err.message.includes(token), false, `Error message must not leak "${token}": ${err.message}`);
+          }
+          return true;
+        }
+      );
+    }
+  }
+
+  // Query strings and fragments rejected in baseUrl without echoing query/fragment values
+  assert.throws(
+    () => normalizeBaseUrl("http://127.0.0.1:3425?api_key=placeholder-query-val"),
+    (err) => {
+      assert.match(err.message, /query strings and fragments/i);
+      assert.ok(err.message.includes("127.0.0.1:3425"));
+      assert.equal(err.message.includes("placeholder-query-val"), false);
+      assert.equal(err.message.includes("api_key="), false);
+      return true;
+    }
+  );
+  assert.throws(
+    () => normalizeBaseUrl("http://127.0.0.1:3425#placeholder-frag-val"),
+    (err) => {
+      assert.match(err.message, /query strings and fragments/i);
+      assert.ok(err.message.includes("127.0.0.1:3425"));
+      assert.equal(err.message.includes("placeholder-frag-val"), false);
+      return true;
+    }
+  );
 
   // Non-loopback hosts blocked by default
   for (const bad of [

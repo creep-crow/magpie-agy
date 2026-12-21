@@ -177,7 +177,7 @@ agy plugin install .
 | `magpie_batch` | 单次调用并发执行 2–12 个相互独立的提示词或分文件处理任务。 |
 | `magpie_council` | 基于同一份预加载共享文件上下文，并行向 2–6 个 Magpie 模型提问，用于交叉评审、方案对比或架构会审。 |
 | `magpie_list_models` | 列出所有可用外部模型、供应商、上下文窗口、推理档位、可选服务档位与短别名（0 ms SWR 内存缓存，支持 `refresh` 强制刷新）。 |
-| `magpie_config` | 执行网关连通性与 ToS 防护自检（`doctor`）、查看（`status`）或持久化更新配置（`update`），以及管理多轮会话（`list_sessions`、`clear_session`）与已保存的子代理会话（`list_agents`、`clear_agent`）。 |
+| `magpie_config` | 执行网关连通性与 ToS 防护自检（`doctor`）、查看（`status`）或持久化更新非连接类偏好配置（`update`），以及管理多轮会话（`list_sessions`、`clear_session`）与已保存的子代理会话（`list_agents`、`clear_agent`）。网关连接信息（`baseUrl` / `apiKey`）请通过 `--cli config` 或环境变量维护。 |
 
 ### MCP App UI 资源与 UI 专属工具（6 个）
 
@@ -308,8 +308,9 @@ node ./scripts/mcp-server.mjs --cli config --url http://127.0.0.1:3425 --key mag
 
 1. **单次调用参数 / CLI 选项**（`model`、`endpoint`、`reasoningEffort`、`serviceTier`、`workspaceRoot` 等）
 2. **环境变量**
-   - `MAGPIE_BASE_URL` —— 网关地址（默认：`http://127.0.0.1:3425`）
-   - `MAGPIE_API_KEY` —— 网关 API Key（默认：`magpie`）
+   - `MAGPIE_BASE_URL` —— 网关地址（默认：`http://127.0.0.1:3425`；连接远程非回环网关时还需配置 `MAGPIE_ALLOWED_HOSTS`）
+   - `MAGPIE_API_KEY` —— 网关 API Key（回环主机默认：`magpie`；与 `MAGPIE_BASE_URL` 或默认回环来源绑定，不跨源发送）
+   - `MAGPIE_ALLOWED_HOSTS` —— 连接远程网关时必须显式配置的非回环主机白名单（逗号分隔，支持 `host` 或 `host:port`；默认仅放行 `127.0.0.1`、`::1`、`localhost`，忽略通配符 `*`）
    - `MAGPIE_DEFAULT_MODEL` —— 未指定模型时的默认回退目标（默认：`auto/gpt-6.2-sol`）
    - `MAGPIE_DEFAULT_EFFORT` —— 可选全局默认推理强度覆盖（默认：不设置，沿用模型原生默认值）
    - `MAGPIE_TIMEOUT_MS` —— 请求超时时间，单位毫秒（范围 `5000`–`600000`，默认：`180000`）
@@ -317,7 +318,7 @@ node ./scripts/mcp-server.mjs --cli config --url http://127.0.0.1:3425 --key mag
    - `MAGPIE_SWARM_UI_HTML` —— 开发调试 MCP App UI 时指定的本地自定义 HTML 文件路径
    - `MAGPIE_BRIDGE_DATA_DIR` —— 当未设置 `PLUGIN_DATA` 时的自定义数据目录路径
 3. **持久化插件配置**（`${PLUGIN_DATA}/config.json`，回退路径 `~/.gemini/cache/magpie-bridge/config.json`）
-   - 跨插件版本升级保留，可通过 `magpie_config`（`action: "update"`）或 `--cli config` 修改。
+   - 跨插件版本升级保留。默认模型、推理强度、超时、自定义别名等偏好可通过 `magpie_config`（`action: "update"`）或 `--cli config` 修改；网关连接信息（`baseUrl` 与 `apiKey`）仅支持通过 `--cli config`（`--url` / `--key`）或环境变量（`MAGPIE_BASE_URL` / `MAGPIE_API_KEY`）维护。
    - 所有运行时状态统一收纳在 `${PLUGIN_DATA}/` 目录下：
      - `config.json` —— 已保存的网关 URL、API Key、默认模型及自定义别名
      - `models-cache.json` —— `/v1/models` 的 L2 磁盘缓存

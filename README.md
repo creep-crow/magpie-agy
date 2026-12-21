@@ -405,6 +405,38 @@ node ./scripts/build-ui.mjs
 node ./scripts/self-test.mjs
 ```
 
+### Verifying a Downloaded Release Archive
+
+Every tagged release publishes `magpie-bridge.zip`, `SHA256SUMS.txt`, and a GitHub SLSA build provenance attestation:
+
+```bash
+# Download the latest release archive and checksums
+curl -fsSLO https://github.com/creep-crow/magpie-agy/releases/latest/download/magpie-bridge.zip
+curl -fsSLO https://github.com/creep-crow/magpie-agy/releases/latest/download/SHA256SUMS.txt
+
+# Verify the SHA-256 checksum (Linux: sha256sum, macOS: shasum -a 256)
+sha256sum -c SHA256SUMS.txt
+
+# Verify GitHub build provenance attestation
+gh attestation verify magpie-bridge.zip --repo creep-crow/magpie-agy
+```
+
+### Cutting a Release (Maintainers)
+
+`plugin.json` (`"version"`) is the single source of truth for the plugin version—`scripts/mcp-server.mjs` and `scripts/self-test.mjs` read it at runtime. To publish a new release:
+
+```bash
+# 1. Update "version" in plugin.json (e.g. "2.2.0"), then commit the change
+git add plugin.json
+git commit -m "chore: bump version to 2.2.0"
+
+# 2. Create and push a matching semver tag (must match "v" + plugin.json version)
+git tag v2.2.0
+git push origin main v2.2.0
+```
+
+Pushing a `v*.*.*` tag triggers `.github/workflows/release.yml`, which validates tag parity against `plugin.json`, runs offline syntax and JSON checks, builds `magpie-bridge.zip` deterministically with `git archive` (excluding `.github/`), writes `SHA256SUMS.txt`, records build provenance via `actions/attest-build-provenance`, and publishes the GitHub Release.
+
 ---
 
 ## License

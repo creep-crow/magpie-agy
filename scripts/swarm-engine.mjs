@@ -777,6 +777,46 @@ function scheduleReadyDagWorkers(runtime) {
   }
 }
 
+function describeStrandedWaitingFailure(runtime, worker) {
+  const peerName = worker.waitingOnPeer;
+  const peer = peerName ? runtime.workerMap.get(peerName) : null;
+  const exhaustedWakeups = worker.wakeups >= worker.maxWakeups;
+
+  if (!peerName) {
+    if (exhaustedWakeups) {
+      return `Stranded in waiting state after exhausting maxWakeups (${worker.wakeups}/${worker.maxWakeups}) with no waiting peer.`;
+    }
+    return "Stranded in waiting state with no waiting peer.";
+  }
+
+  if (!peer) {
+    return `Stranded in waiting state: peer "@${peerName}" does not exist.`;
+  }
+
+  if (peer.status === "failed") {
+    const detail = peer.error ? ` (${peer.error})` : "";
+    return `Stranded in waiting state because peer "@${peer.name}" failed${detail}.`;
+  }
+
+  if (peer.status === "stopped") {
+    return `Stranded in waiting state because peer "@${peer.name}" was stopped.`;
+  }
+
+  if (peer.status === "waiting") {
+    if (peer.waitingOnPeer === worker.name) {
+      return `Stranded in waiting state due to mutual waiting deadlock with peer "@${peer.name}".`;
+    }
+    const peerTarget = peer.waitingOnPeer ? ` on "@${peer.waitingOnPeer}"` : "";
+    return `Stranded in waiting state due to waiting deadlock: peer "@${peer.name}" is also waiting${peerTarget}.`;
+  }
+
+  if (exhaustedWakeups) {
+    return `Stranded in waiting state after exhausting maxWakeups (${worker.wakeups}/${worker.maxWakeups}) while waiting on peer "@${peer.name}".`;
+  }
+
+  return `Stranded in waiting state: peer "@${peer.name}" (${peer.status}) did not produce a follow-up response.`;
+}
+
 async function finalizeSwarmIfIdle(runtime) {
   if (isSwarmStopped(runtime)) {
     runtime.resolveCompletion?.();
@@ -799,7 +839,7 @@ async function finalizeSwarmIfIdle(runtime) {
     }
   }
 
-  // If any worker is stranded in `waiting` with nobody else active, settle it cleanly
+  // If any worker is stranded in `waiting` with nobody else active, try reawakening or fail it
   const strandedWaiting = runtime.workers.filter((w) => w.status === "waiting");
   if (strandedWaiting.length > 0) {
     let reawakenedAny = false;
@@ -818,16 +858,26 @@ async function finalizeSwarmIfIdle(runtime) {
     }
     if (reawakenedAny) return;
 
-    // No peer can wake them anymore -> settle waiting workers to done so swarm never deadlocks
-    for (const w of strandedWaiting) {
-      w.status = "done";
+    // Compute failure reasons before mutating statuses so mutual waiting deadlocks are classified accurately
+    const settlements = strandedWaiting.map((w) => ({
+      worker: w,
+      error: describeStrandedWaitingFailure(runtime, w)
+    }));
+
+    // No peer can wake them anymore -> fail stranded waiting workers so downstream DAG workers do not run on unverified work
+    for (const { worker: w, error } of settlements) {
+      w.status = "failed";
+      w.error = error;
       w.waitingOnPeer = null;
-      if (!w.lastSummary) {
-        w.lastSummary = "Completed waiting state after peers finished.";
-      }
+      appendBoardMessage(runtime, {
+        from: "system",
+        to: ["@all"],
+        kind: "system",
+        text: `Worker @${w.name} failed: ${error}`
+      });
     }
     bumpRevision(runtime);
-    // Check if settling unlocked any remaining pending DAG workers
+    // Cascade failures to any dependent pending DAG workers
     scheduleReadyDagWorkers(runtime);
     if (runtime.runningCount > 0 || runtime.queue.length > 0) {
       return;

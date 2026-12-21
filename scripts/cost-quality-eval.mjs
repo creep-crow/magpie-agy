@@ -417,6 +417,7 @@ async function runOfflineFixtures() {
     ...process.env,
     MAGPIE_BASE_URL: server.baseUrl,
     MAGPIE_API_KEY: "eval-mock-key",
+    PLUGIN_DATA: dataDir,
     MAGPIE_BRIDGE_DATA_DIR: dataDir
   };
 

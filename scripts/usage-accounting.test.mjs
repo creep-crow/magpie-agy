@@ -390,11 +390,13 @@ test("magpie_agent_task structuredContent, persisted JSON files, and swarm snaps
   const prevEnv = {
     MAGPIE_BASE_URL: process.env.MAGPIE_BASE_URL,
     MAGPIE_API_KEY: process.env.MAGPIE_API_KEY,
+    PLUGIN_DATA: process.env.PLUGIN_DATA,
     MAGPIE_BRIDGE_DATA_DIR: process.env.MAGPIE_BRIDGE_DATA_DIR
   };
 
   process.env.MAGPIE_BASE_URL = baseUrl;
   process.env.MAGPIE_API_KEY = "test-key";
+  process.env.PLUGIN_DATA = dataDir;
   process.env.MAGPIE_BRIDGE_DATA_DIR = dataDir;
 
   try {
@@ -484,17 +486,31 @@ test("magpie_agent_task structuredContent, persisted JSON files, and swarm snaps
 });
 
 test("cost-quality evaluation harness runs offline deterministically and reports cost per completed task", async () => {
-  const report = await runCostQualityEvaluation({ live: false });
-  assert.equal(report.mode, "offline");
-  assert.equal(report.totalTasks, 4);
-  assert.equal(report.passedTasks, 4);
-  assert.equal(report.passRate, 1);
-  assert.ok(report.totalEstimatedCostUsd > 0);
-  assert.ok(report.costPerCompletedTaskUsd > 0);
-  assert.ok(report.overallCacheHitRate > 0);
-  assert.equal(report.totalUsage.missingUsageCalls, 1);
-  assert.equal(report.totalUsage.failedAttemptUsage.attempts, 1);
+  const prevPluginData = process.env.PLUGIN_DATA;
+  const mockPluginDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-preset-plugin-"));
+  process.env.PLUGIN_DATA = mockPluginDir;
 
-  const serialized = JSON.stringify(report);
-  assert.equal(serialized.includes("eval-mock-key"), false, "Eval report must never leak API keys");
+  try {
+    const report = await runCostQualityEvaluation({ live: false });
+    assert.equal(report.mode, "offline");
+    assert.equal(report.totalTasks, 4);
+    assert.equal(report.passedTasks, 4);
+    assert.equal(report.passRate, 1);
+    assert.ok(report.totalEstimatedCostUsd > 0);
+    assert.ok(report.costPerCompletedTaskUsd > 0);
+    assert.ok(report.overallCacheHitRate > 0);
+    assert.equal(report.totalUsage.missingUsageCalls, 1);
+    assert.equal(report.totalUsage.failedAttemptUsage.attempts, 1);
+
+    const serialized = JSON.stringify(report);
+    assert.equal(serialized.includes("eval-mock-key"), false, "Eval report must never leak API keys");
+
+    assert.equal(process.env.PLUGIN_DATA, mockPluginDir, "Offline eval must not mutate process.env.PLUGIN_DATA");
+    const mockEntries = await fsp.readdir(mockPluginDir);
+    assert.deepEqual(mockEntries, [], "Offline eval must not write into pre-existing PLUGIN_DATA directory");
+  } finally {
+    if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPluginData;
+    await fsp.rm(mockPluginDir, { recursive: true, force: true }).catch(() => {});
+  }
 });

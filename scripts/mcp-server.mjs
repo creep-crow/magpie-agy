@@ -33,6 +33,7 @@ import {
   stopMagpieSwarm,
   mergeMagpieSwarmWorktrees
 } from "./swarm-engine.mjs";
+import { runCli } from "./cli.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_MANIFEST_PATH = path.resolve(__dirname, "..", "plugin.json");
@@ -279,8 +280,8 @@ async function buildGatewaySummary() {
   }
 }
 
-function formatModelsMarkdown({ allowedModels, blockedModels, baseUrl, cached, cacheMode }, filters = {}, cfg) {
-  let filtered = allowedModels;
+function filterMagpieModels(allowedModels, filters = {}) {
+  let filtered = Array.isArray(allowedModels) ? allowedModels : [];
   if (filters.provider) {
     const p = String(filters.provider).trim().toLowerCase();
     filtered = filtered.filter(
@@ -302,6 +303,11 @@ function formatModelsMarkdown({ allowedModels, blockedModels, baseUrl, cached, c
   if (filters.onlyReasoning) {
     filtered = filtered.filter((m) => Boolean(m.reasoning));
   }
+  return filtered;
+}
+
+function formatModelsMarkdown({ allowedModels, blockedModels, baseUrl, cached, cacheMode }, filters = {}, cfg, prefiltered = null) {
+  const filtered = prefiltered ?? filterMagpieModels(allowedModels, filters);
 
   const groups = new Map();
   for (const m of filtered) {
@@ -681,7 +687,7 @@ function formatWorktreeMergeMarkdown(snapshot, mergeResult) {
   return lines.join("\n");
 }
 
-async function runDoctorCheck(cfg) {
+async function runDoctorCheck(cfg, { cliMode = false } = {}) {
   const started = Date.now();
   try {
     const { allowedModels, blockedModels } = await fetchMagpieModels({
@@ -698,7 +704,7 @@ async function runDoctorCheck(cfg) {
       .map(([k, n]) => `\`${k}\` (${n})`)
       .join(", ");
 
-    return [
+    const text = [
       "# Magpie Gateway Bridge — Health & Compliance Check",
       `- **Connection**: ✅ Online (\`${cfg.baseUrl}\`, live ping ${latency}ms, Keep-Alive + TCP_NODELAY + SSE active)`,
       `- **API Key**: \`${maskSecret(cfg.apiKey)}\``,
@@ -707,15 +713,51 @@ async function runDoctorCheck(cfg) {
       `- **ToS Protection**: ✅ Active — blocks \`${cfg.tosBlockedProviders.join(", ")}\` (${blockedModels.length} upstream model(s) filtered)`,
       `- **Config Path**: \`${cfg.configPath}\``
     ].join("\n");
+
+    return {
+      text,
+      structuredContent: {
+        ok: true,
+        online: true,
+        baseUrl: cfg.baseUrl,
+        latencyMs: latency,
+        apiKeyMasked: maskSecret(cfg.apiKey),
+        defaultModel: cfg.defaultModel,
+        defaultReasoningEffort: cfg.defaultReasoningEffort || null,
+        serviceTier: "standard",
+        externalModelCount: allowedModels.length,
+        blockedModelCount: blockedModels.length,
+        providers: byOwner,
+        tosBlockedProviders: cfg.tosBlockedProviders,
+        configPath: cfg.configPath
+      }
+    };
   } catch (err) {
-    return [
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    const recovery = cliMode
+      ? `Verify that your Magpie gateway is running at \`${cfg.baseUrl}\`, or update settings via \`node scripts/mcp-server.mjs --cli config --url <url> --key <key>\` or set \`MAGPIE_BASE_URL\` / \`MAGPIE_API_KEY\`.`
+      : `Verify that your Magpie gateway is running at \`${cfg.baseUrl}\`, or update \`baseUrl\` / \`apiKey\` via \`magpie_config\`.`;
+    const text = [
       "# Magpie Gateway Bridge — Health Check Failed",
       `- **Gateway URL**: \`${cfg.baseUrl}\``,
       `- **API Key**: \`${maskSecret(cfg.apiKey)}\``,
-      `- **Error**: ${err instanceof Error ? err.message : String(err)}`,
+      `- **Error**: ${errorMessage}`,
       "",
-      "Verify that your local Magpie gateway is running on `http://127.0.0.1:3425` or update `baseUrl` / `apiKey` via `magpie_config`."
+      recovery
     ].join("\n");
+
+    return {
+      text,
+      structuredContent: {
+        ok: false,
+        online: false,
+        baseUrl: cfg.baseUrl,
+        apiKeyMasked: maskSecret(cfg.apiKey),
+        error: errorMessage,
+        recovery,
+        configPath: cfg.configPath
+      }
+    };
   }
 }
 
@@ -1241,8 +1283,9 @@ class MagpieMcpServer {
     return html;
   }
 
-  async handleToolCall(name, rawArgs = {}) {
+  async handleToolCall(name, rawArgs = {}, options = {}) {
     const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+    const cliMode = Boolean(options?.cliMode);
 
     if (name === "magpie_swarm") {
       const workers = normalizeWorkerDefinitions(args.workers);
@@ -1561,7 +1604,22 @@ class MagpieMcpServer {
         config: cfg,
         forceRefresh: Boolean(args.refresh)
       });
-      return formatModelsMarkdown(data, args, cfg);
+      const filtered = filterMagpieModels(data.allowedModels, args);
+      return {
+        text: formatModelsMarkdown(data, args, cfg, filtered),
+        structuredContent: {
+          baseUrl: data.baseUrl,
+          cached: Boolean(data.cached),
+          cacheMode: data.cacheMode || "live",
+          defaultModel: cfg.defaultModel,
+          defaultReasoningEffort: cfg.defaultReasoningEffort || null,
+          totalAllowed: data.allowedModels.length,
+          totalBlocked: data.blockedModels.length,
+          tosBlockedProviders: cfg.tosBlockedProviders,
+          models: filtered,
+          aliases: cfg.aliases || {}
+        }
+      };
     }
 
     if (name === "magpie_ask") {
@@ -1583,7 +1641,26 @@ class MagpieMcpServer {
         temperature: args.temperature,
         responseFormat: args.responseFormat
       });
-      return formatAskResultMarkdown(res, Boolean(args.includeReasoning));
+      return {
+        text: formatAskResultMarkdown(res, Boolean(args.includeReasoning)),
+        structuredContent: {
+          model: res.model,
+          provider: res.provider,
+          protocolUsed: res.protocolUsed || null,
+          appliedEffort: res.appliedEffort || "default",
+          appliedServiceTier: res.appliedServiceTier || null,
+          latencyMs: res.latencyMs,
+          ttftMs: res.ttftMs ?? null,
+          usage: res.usage ?? null,
+          estimatedCostUsd: res.estimatedCostUsd ?? null,
+          sessionId: res.sessionId ?? null,
+          savedFilePath: res.savedFilePath ?? null,
+          notes: res.notes || [],
+          contextWarnings: res.contextWarnings || [],
+          content: res.content ?? "",
+          ...(args.includeReasoning ? { reasoning: res.reasoning ?? null } : {})
+        }
+      };
     }
 
     if (name === "magpie_batch") {
@@ -1598,7 +1675,10 @@ class MagpieMcpServer {
         concurrency: args.concurrency,
         maxTokens: args.maxTokens
       });
-      return formatBatchMarkdown(batch);
+      return {
+        text: formatBatchMarkdown(batch),
+        structuredContent: batch
+      };
     }
 
     if (name === "magpie_council") {
@@ -1616,7 +1696,10 @@ class MagpieMcpServer {
         serviceTier: args.serviceTier,
         maxTokens: args.maxTokens
       });
-      return formatCouncilMarkdown(council);
+      return {
+        text: formatCouncilMarkdown(council),
+        structuredContent: council
+      };
     }
 
     if (name === "magpie_agent_task") {
@@ -1679,23 +1762,38 @@ class MagpieMcpServer {
     if (name === "magpie_config") {
       const action = String(args.action || "doctor").trim().toLowerCase();
       if (action === "doctor") {
-        return runDoctorCheck(resolveRuntimeConfig({}, process.env));
+        return runDoctorCheck(resolveRuntimeConfig({}, process.env), { cliMode });
       }
       if (action === "status") {
         const cfg = resolveRuntimeConfig({}, process.env);
-        return [
-          "# Magpie Bridge Runtime Configuration",
-          `- **baseUrl**: \`${cfg.baseUrl}\``,
-          `- **apiKey**: \`${maskSecret(cfg.apiKey)}\``,
-          `- **defaultModel**: \`${cfg.defaultModel}\``,
-          `- **defaultReasoningEffort**: \`${cfg.defaultReasoningEffort || "model-default (untouched)"}\``,
-          `- **serviceTier**: \`standard 1x (never auto-fast)\``,
-          `- **stream**: \`${cfg.stream}\` | **autoFallback**: \`${cfg.autoFallback}\``,
-          `- **timeoutMs**: \`${cfg.timeoutMs}\``,
-          `- **tosBlockedProviders**: \`${cfg.tosBlockedProviders.join(", ")}\``,
-          `- **configPath**: \`${cfg.configPath}\``,
-          `- **aliases**: ${Object.entries(cfg.aliases).map(([k, v]) => `\`${k}\`->\`${v}\``).join(", ")}`
-        ].join("\n");
+        return {
+          text: [
+            "# Magpie Bridge Runtime Configuration",
+            `- **baseUrl**: \`${cfg.baseUrl}\``,
+            `- **apiKey**: \`${maskSecret(cfg.apiKey)}\``,
+            `- **defaultModel**: \`${cfg.defaultModel}\``,
+            `- **defaultReasoningEffort**: \`${cfg.defaultReasoningEffort || "model-default (untouched)"}\``,
+            `- **serviceTier**: \`standard 1x (never auto-fast)\``,
+            `- **stream**: \`${cfg.stream}\` | **autoFallback**: \`${cfg.autoFallback}\``,
+            `- **timeoutMs**: \`${cfg.timeoutMs}\``,
+            `- **tosBlockedProviders**: \`${cfg.tosBlockedProviders.join(", ")}\``,
+            `- **configPath**: \`${cfg.configPath}\``,
+            `- **aliases**: ${Object.entries(cfg.aliases).map(([k, v]) => `\`${k}\`->\`${v}\``).join(", ")}`
+          ].join("\n"),
+          structuredContent: {
+            baseUrl: cfg.baseUrl,
+            apiKeyMasked: maskSecret(cfg.apiKey),
+            defaultModel: cfg.defaultModel,
+            defaultReasoningEffort: cfg.defaultReasoningEffort || null,
+            serviceTier: "standard",
+            stream: cfg.stream,
+            autoFallback: cfg.autoFallback,
+            timeoutMs: cfg.timeoutMs,
+            tosBlockedProviders: cfg.tosBlockedProviders,
+            configPath: cfg.configPath,
+            aliases: cfg.aliases
+          }
+        };
       }
       if (action === "update") {
         let parsedAliases = args.aliases;
@@ -1713,25 +1811,50 @@ class MagpieMcpServer {
           },
           process.env
         );
-        return (
-          `Updated configuration in \`${updated.configPath}\`.\n\n` +
-          (await runDoctorCheck(updated))
-        );
+        const doctor = await runDoctorCheck(updated, { cliMode });
+        return {
+          text: `Updated configuration in \`${updated.configPath}\`.\n\n${doctor.text}`,
+          structuredContent: {
+            updated: true,
+            configPath: updated.configPath,
+            config: {
+              baseUrl: updated.baseUrl,
+              apiKeyMasked: maskSecret(updated.apiKey),
+              defaultModel: updated.defaultModel,
+              defaultReasoningEffort: updated.defaultReasoningEffort || null,
+              timeoutMs: updated.timeoutMs,
+              tosBlockedProviders: updated.tosBlockedProviders,
+              aliases: updated.aliases
+            },
+            doctor: doctor.structuredContent
+          }
+        };
       }
       if (action === "list_sessions") {
         const sessions = await listStoredSessions(process.env);
-        if (sessions.length === 0) return "No stored multi-turn Magpie sessions.";
-        return [
-          "# Stored Magpie Sessions",
-          ...sessions.map(
-            (s) => `- \`${s.sessionId}\` — model: \`${s.lastModel}\`, turns: ${s.turns}, updated: ${s.updatedAt}`
-          )
-        ].join("\n");
+        if (sessions.length === 0) {
+          return {
+            text: "No stored multi-turn Magpie sessions.",
+            structuredContent: { sessions: [] }
+          };
+        }
+        return {
+          text: [
+            "# Stored Magpie Sessions",
+            ...sessions.map(
+              (s) => `- \`${s.sessionId}\` — model: \`${s.lastModel}\`, turns: ${s.turns}, updated: ${s.updatedAt}`
+            )
+          ].join("\n"),
+          structuredContent: { sessions }
+        };
       }
       if (action === "clear_session") {
         if (!args.sessionId) throw new Error("'sessionId' is required when action='clear_session'.");
         const res = await clearStoredSession(args.sessionId, process.env);
-        return `Cleared Magpie session: \`${res.cleared}\`.`;
+        return {
+          text: `Cleared Magpie session: \`${res.cleared}\`.`,
+          structuredContent: res
+        };
       }
       if (action === "list_agents") {
         const agents = await listSavedAgents(process.env);
@@ -1978,337 +2101,6 @@ class MagpieMcpServer {
   }
 }
 
-async function runCli(argv) {
-  const sub = argv[0] || "help";
-  if (sub === "help" || sub === "--help" || sub === "-h") {
-    process.stdout.write(
-      [
-        `magpie-bridge CLI v${SERVER_VERSION} (Magpie Swarm DAG + @mention board + MCP App UI + coding agent)`,
-        "",
-        "Commands:",
-        "  node scripts/mcp-server.mjs --cli doctor",
-        "  node scripts/mcp-server.mjs --cli models [--provider <name>] [--search <kw>] [--refresh]",
-        "  node scripts/mcp-server.mjs --cli ask [--model <id>] [--effort <lvl>] [--tier <priority|ultrafast>] [--file <path>]... [--cwd <dir>] [--prompt-file <path>] <prompt>",
-        "  node scripts/mcp-server.mjs --cli council [--models <m1,m2,...>] [--effort <lvl>] [--tier <priority|ultrafast>] [--file <path>]... <prompt>",
-        "  node scripts/mcp-server.mjs --cli agent [--resume <agentId>] [--agent-id <id>] [--model <id>] [--endpoint <auto|chat|responses|messages>] [--cwd <dir>] [--seed <path>]... [--write] [--shell] [--verify <cmd>] [--max-steps <n>] [--effort <lvl>] [--prompt-file <path>] <task>",
-        "  node scripts/mcp-server.mjs --cli agent-list",
-        "  node scripts/mcp-server.mjs --cli swarm --spec <swarm-spec.json> [--background]",
-        "  node scripts/mcp-server.mjs --cli swarm-status [--id <swarmId>] [--board] [--since <seq>]",
-        "  node scripts/mcp-server.mjs --cli swarm-send [--id <swarmId>] [--to <@target>] [--kind <message|fix_request|review|handoff>] <text>",
-        "  node scripts/mcp-server.mjs --cli swarm-stop [--id <swarmId>]",
-        "  node scripts/mcp-server.mjs --cli swarm-list",
-        "  node scripts/mcp-server.mjs --cli swarm-merge [--id <swarmId>]",
-        "  node scripts/mcp-server.mjs --cli config [--url <url>] [--key <key>] [--default-model <id>] [--default-effort <lvl|default>]",
-        ""
-      ].join("\n")
-    );
-    return 0;
-  }
-
-  const server = new MagpieMcpServer();
-
-  if (sub === "doctor") {
-    process.stdout.write(extractToolText(await server.handleToolCall("magpie_config", { action: "doctor" })) + "\n");
-    return 0;
-  }
-
-  if (sub === "models") {
-    let provider;
-    let search;
-    let refresh = false;
-    for (let i = 1; i < argv.length; i++) {
-      if (argv[i] === "--provider") provider = argv[++i];
-      else if (argv[i] === "--search") search = argv[++i];
-      else if (argv[i] === "--refresh") refresh = true;
-    }
-    process.stdout.write(
-      extractToolText(await server.handleToolCall("magpie_list_models", { provider, search, refresh })) + "\n"
-    );
-    return 0;
-  }
-
-  if (sub === "swarm") {
-    let specPath;
-    let background;
-    for (let i = 1; i < argv.length; i++) {
-      if (argv[i] === "--spec" || argv[i] === "-s") specPath = argv[++i];
-      else if (argv[i] === "--background" || argv[i] === "--bg") background = true;
-    }
-    if (!specPath) throw new Error("--spec <json-file> is required for --cli swarm.");
-    const parsed = JSON.parse(await fsp.readFile(path.resolve(specPath), "utf8"));
-    if (background !== undefined) parsed.background = background;
-    const out = await server.handleToolCall("magpie_swarm", parsed);
-    process.stdout.write(extractToolText(out) + "\n");
-    return 0;
-  }
-
-  if (sub === "swarm-status") {
-    let swarmId;
-    let board = false;
-    let sinceSeq;
-    for (let i = 1; i < argv.length; i++) {
-      const a = argv[i];
-      if (a === "--id" || a === "--swarm") swarmId = argv[++i];
-      else if (a === "--board") board = true;
-      else if (a === "--since") sinceSeq = Number(argv[++i]);
-      else if (!swarmId && !a.startsWith("-")) swarmId = a;
-    }
-    const out = await server.handleToolCall("magpie_swarm_control", {
-      action: board ? "board" : "status",
-      swarmId,
-      sinceSeq
-    });
-    process.stdout.write(extractToolText(out) + "\n");
-    return 0;
-  }
-
-  if (sub === "swarm-send") {
-    let swarmId;
-    let to = "@all";
-    let kind = "message";
-    let textFlag;
-    const textParts = [];
-    for (let i = 1; i < argv.length; i++) {
-      const a = argv[i];
-      if (a === "--id" || a === "--swarm") swarmId = argv[++i];
-      else if (a === "--to") to = argv[++i];
-      else if (a === "--kind") kind = argv[++i];
-      else if (a === "--text") textFlag = argv[++i];
-      else textParts.push(a);
-    }
-    const text = textFlag ?? textParts.join(" ");
-    const out = await server.handleToolCall("magpie_swarm_control", {
-      action: "send",
-      swarmId,
-      to,
-      kind,
-      text
-    });
-    process.stdout.write(extractToolText(out) + "\n");
-    return 0;
-  }
-
-  if (sub === "swarm-stop") {
-    let swarmId;
-    for (let i = 1; i < argv.length; i++) {
-      const a = argv[i];
-      if (a === "--id" || a === "--swarm") swarmId = argv[++i];
-      else if (!swarmId && !a.startsWith("-")) swarmId = a;
-    }
-    const out = await server.handleToolCall("magpie_swarm_control", {
-      action: "stop",
-      swarmId
-    });
-    process.stdout.write(extractToolText(out) + "\n");
-    return 0;
-  }
-
-  if (sub === "swarm-list") {
-    const out = await server.handleToolCall("magpie_swarm_control", { action: "list" });
-    process.stdout.write(extractToolText(out) + "\n");
-    return 0;
-  }
-
-  if (sub === "swarm-merge") {
-    let swarmId;
-    for (let i = 1; i < argv.length; i++) {
-      const a = argv[i];
-      if (a === "--id" || a === "--swarm") swarmId = argv[++i];
-      else if (!swarmId && !a.startsWith("-")) swarmId = a;
-    }
-    const out = await server.handleToolCall("magpie_swarm_control", {
-      action: "merge",
-      swarmId
-    });
-    process.stdout.write(extractToolText(out) + "\n");
-    return 0;
-  }
-
-  if (sub === "ask") {
-    let model;
-    let reasoningEffort;
-    let serviceTier;
-    let cwd;
-    let sessionId;
-    let saveToFile;
-    let promptFile;
-    const files = [];
-    const promptParts = [];
-    for (let i = 1; i < argv.length; i++) {
-      const a = argv[i];
-      if (a === "--model" || a === "-m") model = argv[++i];
-      else if (a === "--effort" || a === "-e") reasoningEffort = argv[++i];
-      else if (a === "--tier") serviceTier = argv[++i];
-      else if (a === "--file" || a === "-f") files.push(argv[++i]);
-      else if (a === "--cwd") cwd = argv[++i];
-      else if (a === "--session") sessionId = argv[++i];
-      else if (a === "--out") saveToFile = argv[++i];
-      else if (a === "--prompt-file") promptFile = argv[++i];
-      else promptParts.push(a);
-    }
-    const promptText = promptFile
-      ? await fsp.readFile(path.resolve(promptFile), "utf8")
-      : promptParts.join(" ");
-    const out = await server.handleToolCall("magpie_ask", {
-      model,
-      reasoningEffort,
-      serviceTier,
-      files,
-      cwd,
-      sessionId,
-      saveToFile,
-      prompt: promptText
-    });
-    process.stdout.write(extractToolText(out) + "\n");
-    return 0;
-  }
-
-  if (sub === "council") {
-    let models;
-    let reasoningEffort;
-    let serviceTier;
-    let cwd;
-    const files = [];
-    const promptParts = [];
-    for (let i = 1; i < argv.length; i++) {
-      const a = argv[i];
-      if (a === "--models" || a === "-m") models = argv[++i];
-      else if (a === "--effort" || a === "-e") reasoningEffort = argv[++i];
-      else if (a === "--tier") serviceTier = argv[++i];
-      else if (a === "--file" || a === "-f") files.push(argv[++i]);
-      else if (a === "--cwd") cwd = argv[++i];
-      else promptParts.push(a);
-    }
-    const out = await server.handleToolCall("magpie_council", {
-      models,
-      reasoningEffort,
-      serviceTier,
-      files,
-      cwd,
-      prompt: promptParts.join(" ")
-    });
-    process.stdout.write(extractToolText(out) + "\n");
-    return 0;
-  }
-
-  if (sub === "agent") {
-    let agentId;
-    let resumeAgentId;
-    let model;
-    let endpoint;
-    let workspaceRoot;
-    let allowWriteFlag;
-    let allowShellFlag;
-    let inheritWorkspaceRules;
-    let verifyCommand;
-    let maxSteps;
-    let reasoningEffort;
-    let serviceTier;
-    let promptFile;
-    const seedFiles = [];
-    const taskParts = [];
-    for (let i = 1; i < argv.length; i++) {
-      const a = argv[i];
-      if (a === "--resume" || a === "-r") resumeAgentId = argv[++i];
-      else if (a === "--agent-id") agentId = argv[++i];
-      else if (a === "--model" || a === "-m") model = argv[++i];
-      else if (a === "--endpoint") endpoint = argv[++i];
-      else if (a === "--cwd") workspaceRoot = argv[++i];
-      else if (a === "--seed") seedFiles.push(argv[++i]);
-      else if (a === "--write") allowWriteFlag = true;
-      else if (a === "--shell") allowShellFlag = true;
-      else if (a === "--no-rules") inheritWorkspaceRules = false;
-      else if (a === "--verify") verifyCommand = argv[++i];
-      else if (a === "--max-steps") maxSteps = Number(argv[++i]);
-      else if (a === "--effort" || a === "-e") reasoningEffort = argv[++i];
-      else if (a === "--tier") serviceTier = argv[++i];
-      else if (a === "--prompt-file") promptFile = argv[++i];
-      else taskParts.push(a);
-    }
-    const taskText = promptFile
-      ? await fsp.readFile(path.resolve(promptFile), "utf8")
-      : taskParts.join(" ");
-    const out = await server.handleToolCall("magpie_agent_task", {
-      agentId,
-      resumeAgentId,
-      model,
-      endpoint,
-      inheritWorkspaceRules,
-      workspaceRoot,
-      seedFiles,
-      allowWrite: allowWriteFlag !== undefined ? allowWriteFlag : resumeAgentId ? undefined : false,
-      allowShell: allowShellFlag !== undefined ? allowShellFlag : resumeAgentId ? undefined : false,
-      verifyCommand,
-      maxSteps,
-      reasoningEffort,
-      serviceTier,
-      task: taskText
-    });
-    process.stdout.write(extractToolText(out) + "\n");
-    return 0;
-  }
-
-  if (sub === "agent-list" || sub === "agents") {
-    const out = await server.handleToolCall("magpie_config", { action: "list_agents" });
-    process.stdout.write(extractToolText(out) + "\n");
-    return 0;
-  }
-
-  if (sub === "config") {
-    let baseUrl;
-    let apiKey;
-    let defaultModel;
-    let defaultReasoningEffort;
-    let listAgents = false;
-    let clearAgent;
-    let hasMutation = false;
-    for (let i = 1; i < argv.length; i++) {
-      const a = argv[i];
-      if (a === "--url") {
-        baseUrl = argv[++i];
-        hasMutation = true;
-      } else if (a === "--key") {
-        apiKey = argv[++i];
-        hasMutation = true;
-      } else if (a === "--default-model") {
-        defaultModel = argv[++i];
-        hasMutation = true;
-      } else if (a === "--default-effort") {
-        defaultReasoningEffort = argv[++i];
-        hasMutation = true;
-      } else if (a === "--list-agents") {
-        listAgents = true;
-      } else if (a === "--clear-agent") {
-        clearAgent = argv[++i];
-      }
-    }
-    if (clearAgent) {
-      const out = await server.handleToolCall("magpie_config", {
-        action: "clear_agent",
-        agentId: clearAgent
-      });
-      process.stdout.write(extractToolText(out) + "\n");
-      return 0;
-    }
-    if (listAgents) {
-      const out = await server.handleToolCall("magpie_config", { action: "list_agents" });
-      process.stdout.write(extractToolText(out) + "\n");
-      return 0;
-    }
-    const out = await server.handleToolCall("magpie_config", {
-      action: hasMutation ? "update" : "status",
-      baseUrl,
-      apiKey,
-      defaultModel,
-      defaultReasoningEffort
-    });
-    process.stdout.write(extractToolText(out) + "\n");
-    return 0;
-  }
-
-  throw new Error(`Unknown CLI subcommand "${sub}". Run with --cli help.`);
-}
-
 export {
   MagpieMcpServer,
   MAX_STRUCTURED_SNAPSHOT_BYTES,
@@ -2323,7 +2115,11 @@ const isMainModule =
 
 if (isMainModule) {
   if (process.argv[2] === "--cli") {
-    runCli(process.argv.slice(3))
+    runCli(process.argv.slice(3), {
+      server: new MagpieMcpServer(),
+      version: SERVER_VERSION,
+      extractToolText
+    })
       .then((code) => {
         process.exitCode = code;
       })
@@ -2332,7 +2128,11 @@ if (isMainModule) {
         process.exitCode = 1;
       });
   } else if (process.argv.includes("--help") || process.argv.includes("-h")) {
-    void runCli(["help"]);
+    void runCli(["help"], {
+      server: new MagpieMcpServer(),
+      version: SERVER_VERSION,
+      extractToolText
+    });
   } else {
     const server = new MagpieMcpServer();
     server.listen();

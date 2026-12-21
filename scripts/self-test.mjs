@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { compactMessagesIfNeeded } from "./agent-loop.mjs";
+import { parseCliCommand } from "./cli.mjs";
 import { runPostEditSyntaxCheck, searchWorkspaceText } from "./code-intel.mjs";
 import { MagpieMcpServer, MAX_STRUCTURED_SNAPSHOT_BYTES } from "./mcp-server.mjs";
 import { runSwarmUiKeyboardRegressionTest } from "./ui-a11y-test.mjs";
@@ -101,6 +102,31 @@ function createMcpTestClient(envOverrides = {}) {
   };
 
   return { request, notify, close };
+}
+
+function runCliAsync(args, envOverrides = {}) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, [SERVER_PATH, "--cli", ...args], {
+      cwd: WORKSPACE_ROOT,
+      env: { ...process.env, ...envOverrides },
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("error", reject);
+    child.on("close", (code) => {
+      resolve({ status: code, stdout, stderr });
+    });
+  });
 }
 
 function runGit(args, cwd) {
@@ -842,8 +868,282 @@ async function main() {
     await runSwarmUiKeyboardRegressionTest();
     console.log("   OK -> Swarm UI keyboard accessibility regression suite verified");
 
+    console.log(
+      "5c. Testing standalone --cli validation, --help, -- passthrough, --json output & doctor recovery..."
+    );
+    const cliTmpDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-cli-test-"));
+    let mockGatewayRequests = 0;
+    let lastMockAskBody = null;
+    const mockGateway = http.createServer(async (req, res) => {
+      mockGatewayRequests++;
+      const chunks = [];
+      for await (const chunk of req) chunks.push(chunk);
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+
+      if (req.url === "/v1/models" && req.method === "GET") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            object: "list",
+            data: [
+              {
+                id: "codex/gpt-6.2-sol",
+                display_name: "GPT-6.2 Sol",
+                owned_by: "codex",
+                reasoning: true,
+                tool_call: true
+              },
+              {
+                id: "cpa/claude-opus-5-5",
+                display_name: "Claude Opus 5.5",
+                owned_by: "cpa",
+                reasoning: true,
+                tool_call: true
+              },
+              {
+                id: "agy/gemini-4-neon",
+                display_name: "Blocked AGY Model",
+                owned_by: "agy",
+                reasoning: false,
+                tool_call: true
+              }
+            ]
+          })
+        );
+        return;
+      }
+
+      if (req.method === "POST" && (req.url === "/v1/chat/completions" || req.url === "/v1/responses")) {
+        lastMockAskBody = rawBody ? JSON.parse(rawBody) : null;
+        if (req.url === "/v1/responses") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              id: "resp_cli_test",
+              model: "codex/gpt-6.2-sol",
+              output: [
+                {
+                  type: "message",
+                  role: "assistant",
+                  content: [{ type: "output_text", text: "MOCK_RESPONSES_OK" }]
+                }
+              ],
+              usage: { input_tokens: 12, output_tokens: 4 }
+            })
+          );
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id: "chatcmpl_cli_test",
+            model: "codex/gpt-6.2-sol",
+            choices: [
+              {
+                index: 0,
+                message: { role: "assistant", content: "MOCK_CHAT_OK" },
+                finish_reason: "stop"
+              }
+            ],
+            usage: { prompt_tokens: 12, completion_tokens: 4 }
+          })
+        );
+        return;
+      }
+
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { message: "Not found" } }));
+    });
+
+    const closedPortServer = http.createServer();
+    await new Promise((resolve) => closedPortServer.listen(0, "127.0.0.1", resolve));
+    const deadPort = closedPortServer.address().port;
+    await new Promise((resolve) => closedPortServer.close(resolve));
+    const deadBaseUrl = `http://127.0.0.1:${deadPort}`;
+
+    await new Promise((resolve) => mockGateway.listen(0, "127.0.0.1", resolve));
+    const mockBaseUrl = `http://127.0.0.1:${mockGateway.address().port}`;
+    const mockEnv = {
+      PLUGIN_DATA: cliTmpDataDir,
+      MAGPIE_BASE_URL: mockBaseUrl,
+      MAGPIE_API_KEY: "test-cli-key"
+    };
+
+    try {
+      // 1. Unknown flags across all 10 subcommands exit with code 2 and send 0 gateway requests
+      const unknownFlagCases = [
+        ["ask", "--modle", "sol", "hi"],
+        ["council", "--bogus-flag", "hi"],
+        ["agent", "--unknown-opt", "hi"],
+        ["swarm-send", "--bad-flag", "hi"],
+        ["models", "--bad-flag"],
+        ["swarm", "--spec", "spec.json", "--bad-flag"],
+        ["swarm-status", "--bad-flag"],
+        ["swarm-stop", "--bad-flag"],
+        ["swarm-merge", "--bad-flag"],
+        ["config", "--bad-flag"]
+      ];
+      for (const argv of unknownFlagCases) {
+        const res = await runCliAsync(argv, mockEnv);
+        assert.equal(
+          res.status,
+          2,
+          `Expected exit code 2 for --cli ${argv.join(" ")}, got ${res.status} (stderr: ${res.stderr})`
+        );
+        assert.ok(res.stderr.length > 0, `Expected stderr message for --cli ${argv.join(" ")}`);
+      }
+      assert.equal(mockGatewayRequests, 0, "Unknown flags must not send any requests to the Magpie gateway");
+
+      // 2. Missing option values and invalid numeric flags exit with code 2
+      const invalidUsageCases = [
+        ["ask", "--model"],
+        ["models", "--provider"],
+        ["swarm"],
+        ["swarm-status", "--since", "abc"],
+        ["swarm-status", "--since", "-1"],
+        ["agent", "--max-steps", "nope", "hi"],
+        ["agent", "--max-steps", "0", "hi"],
+        ["nonexistent-subcommand"]
+      ];
+      for (const argv of invalidUsageCases) {
+        const res = await runCliAsync(argv, mockEnv);
+        assert.equal(
+          res.status,
+          2,
+          `Expected exit code 2 for --cli ${argv.join(" ")}, got ${res.status} (stderr: ${res.stderr})`
+        );
+        assert.ok(res.stderr.length > 0, `Expected stderr message for --cli ${argv.join(" ")}`);
+      }
+      assert.equal(mockGatewayRequests, 0, "Invalid usage must not send any requests to the Magpie gateway");
+
+      // 3. Top-level --cli help and per-subcommand --help exit 0 and stay in sync with registry
+      const topHelp = await runCliAsync(["help"], mockEnv);
+      assert.equal(topHelp.status, 0);
+      for (const flag of ["--session", "--out", "--no-rules", "--tier", "--list-agents", "--clear-agent", "--json"]) {
+        assert.ok(topHelp.stdout.includes(flag), `Top-level --cli help missing flag ${flag}`);
+      }
+
+      const subHelpChecks = [
+        ["ask", ["--model", "--effort", "--tier", "--file", "--cwd", "--session", "--out", "--prompt-file", "--json"]],
+        ["agent", ["--resume", "--agent-id", "--no-rules", "--tier", "--max-steps", "--verify", "--json"]],
+        ["config", ["--url", "--key", "--default-model", "--default-effort", "--list-agents", "--clear-agent", "--json"]],
+        ["swarm", ["--spec", "--background", "--bg", "--json"]],
+        ["swarm-status", ["--id", "--swarm", "--board", "--since", "--json"]],
+        ["doctor", ["--json"]]
+      ];
+      for (const [sub, expectedFlags] of subHelpChecks) {
+        const res = await runCliAsync([sub, "--help"], mockEnv);
+        assert.equal(res.status, 0, `Expected exit code 0 for --cli ${sub} --help`);
+        for (const flag of expectedFlags) {
+          assert.ok(res.stdout.includes(flag), `--cli ${sub} --help missing flag ${flag}`);
+        }
+      }
+      assert.equal(mockGatewayRequests, 0, "--help must not send any requests to the Magpie gateway");
+
+      // 4. End-of-options `--` passes hyphen-prefixed positionals safely
+      assert.deepEqual(parseCliCommand(["ask", "--", "--not-a-flag"]).positionals, ["--not-a-flag"]);
+      assert.deepEqual(parseCliCommand(["council", "--", "--not-a-flag"]).positionals, ["--not-a-flag"]);
+      assert.deepEqual(parseCliCommand(["agent", "--", "--not-a-flag"]).positionals, ["--not-a-flag"]);
+      assert.deepEqual(parseCliCommand(["swarm-send", "--", "--not-a-flag"]).positionals, ["--not-a-flag"]);
+
+      const askPassthrough = await runCliAsync(
+        ["ask", "--model", "codex/gpt-6.2-sol", "--json", "--", "--not-a-flag"],
+        mockEnv
+      );
+      assert.equal(askPassthrough.status, 0, askPassthrough.stderr || askPassthrough.stdout);
+      const askJson = JSON.parse(askPassthrough.stdout);
+      assert.equal(askJson.ok, true);
+      assert.equal(askJson.command, "ask");
+      assert.ok(
+        JSON.stringify(lastMockAskBody).includes("--not-a-flag"),
+        `Expected --not-a-flag in gateway payload, got ${JSON.stringify(lastMockAskBody)}`
+      );
+
+      // 5. --json output across subcommands (config, agent-list, swarm-list, models, doctor online)
+      const configJsonRes = await runCliAsync(["config", "--json"], mockEnv);
+      assert.equal(configJsonRes.status, 0);
+      const configJson = JSON.parse(configJsonRes.stdout);
+      assert.equal(configJson.ok, true);
+      assert.equal(configJson.command, "config");
+      assert.equal(configJson.data.baseUrl, mockBaseUrl);
+
+      const agentListJsonRes = await runCliAsync(["agent-list", "--json"], mockEnv);
+      assert.equal(agentListJsonRes.status, 0);
+      const agentListJson = JSON.parse(agentListJsonRes.stdout);
+      assert.equal(agentListJson.ok, true);
+      assert.equal(agentListJson.command, "agent-list");
+      assert.ok(Array.isArray(agentListJson.data.agents));
+
+      const swarmListJsonRes = await runCliAsync(["swarm-list", "--json"], mockEnv);
+      assert.equal(swarmListJsonRes.status, 0);
+      const swarmListJson = JSON.parse(swarmListJsonRes.stdout);
+      assert.equal(swarmListJson.ok, true);
+      assert.equal(swarmListJson.command, "swarm-list");
+      assert.ok(Array.isArray(swarmListJson.data.swarms));
+
+      const modelsJsonRes = await runCliAsync(["models", "--provider", "codex", "--refresh", "--json"], mockEnv);
+      assert.equal(modelsJsonRes.status, 0, modelsJsonRes.stderr || modelsJsonRes.stdout);
+      const modelsJson = JSON.parse(modelsJsonRes.stdout);
+      assert.equal(modelsJson.ok, true);
+      assert.equal(modelsJson.command, "models");
+      assert.equal(modelsJson.data.models.length, 1);
+      assert.equal(modelsJson.data.models[0].id, "codex/gpt-6.2-sol");
+      assert.equal(modelsJson.data.totalBlocked, 1);
+
+      const doctorOnlineRes = await runCliAsync(["doctor", "--json"], mockEnv);
+      assert.equal(doctorOnlineRes.status, 0, doctorOnlineRes.stderr || doctorOnlineRes.stdout);
+      const doctorOnlineJson = JSON.parse(doctorOnlineRes.stdout);
+      assert.equal(doctorOnlineJson.ok, true);
+      assert.equal(doctorOnlineJson.command, "doctor");
+      assert.equal(doctorOnlineJson.data.online, true);
+      assert.equal(doctorOnlineJson.data.baseUrl, mockBaseUrl);
+      assert.equal(doctorOnlineJson.data.externalModelCount, 2);
+
+      // 6. --cli doctor & --cli doctor --json against unreachable custom MAGPIE_BASE_URL
+      const deadEnv = {
+        PLUGIN_DATA: cliTmpDataDir,
+        MAGPIE_BASE_URL: deadBaseUrl,
+        MAGPIE_API_KEY: "test-cli-key"
+      };
+      const doctorDeadText = await runCliAsync(["doctor"], deadEnv);
+      assert.equal(doctorDeadText.status, 1, "Expected exit code 1 when gateway is unreachable");
+      assert.ok(doctorDeadText.stdout.includes(deadBaseUrl), "CLI doctor output missing active baseUrl");
+      assert.ok(doctorDeadText.stdout.includes("--cli config"), "CLI doctor output missing --cli config guidance");
+      assert.ok(doctorDeadText.stdout.includes("MAGPIE_BASE_URL"), "CLI doctor output missing MAGPIE_BASE_URL guidance");
+      assert.ok(!doctorDeadText.stdout.includes("magpie_config"), "CLI doctor output must not reference magpie_config");
+
+      const doctorDeadJsonRes = await runCliAsync(["doctor", "--json"], deadEnv);
+      assert.equal(doctorDeadJsonRes.status, 1, "Expected exit code 1 for --cli doctor --json when unreachable");
+      const doctorDeadJson = JSON.parse(doctorDeadJsonRes.stdout);
+      assert.equal(doctorDeadJson.ok, false);
+      assert.equal(doctorDeadJson.command, "doctor");
+      assert.equal(doctorDeadJson.data.ok, false);
+      assert.equal(doctorDeadJson.data.online, false);
+      assert.equal(doctorDeadJson.data.baseUrl, deadBaseUrl);
+      assert.ok(doctorDeadJson.data.recovery.includes(deadBaseUrl));
+      assert.ok(doctorDeadJson.data.recovery.includes("--cli config"));
+      assert.ok(doctorDeadJson.data.recovery.includes("MAGPIE_BASE_URL"));
+      assert.ok(!doctorDeadJson.data.recovery.includes("magpie_config"));
+      assert.ok(!doctorDeadJson.text.includes("magpie_config"));
+
+      // 7. MCP magpie_config doctor compatibility (returns non-error structuredContent)
+      const mcpDoctorRes = await client.request("tools/call", {
+        name: "magpie_config",
+        arguments: { action: "doctor" }
+      });
+      assert.ok(!mcpDoctorRes.isError, "MCP magpie_config doctor must remain non-error for host clients");
+      assert.equal(typeof mcpDoctorRes.structuredContent?.online, "boolean");
+      assert.ok(mcpDoctorRes.structuredContent?.baseUrl);
+    } finally {
+      await new Promise((resolve) => mockGateway.close(resolve));
+      await fsp.rm(cliTmpDataDir, { recursive: true, force: true }).catch(() => {});
+    }
+    console.log("   OK -> Standalone --cli validation, --help, -- passthrough, --json & doctor recovery verified");
+
     if (offline) {
-      console.log("   OK -> loadWorkspaceRules (AGENTS.md + glob rule) & Swarm UI a11y verified; skipping live gateway Steps 5c-8");
+      console.log(
+        "   OK -> loadWorkspaceRules (AGENTS.md + glob rule), Swarm UI a11y & standalone --cli verified; skipping live gateway Steps 5d-8"
+      );
       console.log(`\nALL OFFLINE v${EXPECTED_VERSION} SELF-TEST CHECKS PASSED!`);
       return;
     }

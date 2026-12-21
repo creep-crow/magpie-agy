@@ -253,11 +253,12 @@ node ./scripts/mcp-server.mjs --cli swarm --spec ./swarm-spec.json
 
 ## CLI 全命令参考（`--cli`）
 
-`scripts/mcp-server.mjs` 同时支持独立的命令行模式，便于在终端脚本、CI 流水线或非 MCP 环境下直接调用：
+`scripts/mcp-server.mjs` 同时支持独立的命令行模式，便于在终端脚本、CI 流水线或非 MCP 环境下直接调用。所有子命令均支持 `--help`（`-h`）查看参数说明、`--json` 在 stdout 输出结构化 JSON，以及使用 `--` 传递以 `-` 开头的位置参数：
 
 ```bash
-# 1. 检测网关连通性、延迟及 ToS 防护栏状态
+# 1. 检测网关连通性、延迟及 ToS 防护栏状态（网关不可达时退出码为 1；支持 --json）
 node ./scripts/mcp-server.mjs --cli doctor
+node ./scripts/mcp-server.mjs --cli doctor --json
 
 # 2. 列出可用外部模型（支持 --provider、--search、--refresh）
 node ./scripts/mcp-server.mjs --cli models --provider codex --refresh
@@ -365,6 +366,7 @@ node ./scripts/build-ui.mjs --clean
 │   └── magpie-worker.md       # 基于 flash_lite 的后台派发子代理
 └── scripts/
     ├── mcp-server.mjs         # 双模 Stdio MCP 服务、MCP App 资源与 --cli 入口
+    ├── cli.mjs                # 声明式独立 --cli 参数解析、帮助渲染与 --json 输出模块
     ├── swarm-engine.mjs       # 持久化 DAG 调度与 @mention 留言板核心引擎
     ├── worktree-manager.mjs   # 独立 Git Worktree 创建、冲突检测与安全合并
     ├── swarm-runner.mjs       # [已弃用] 兼容封装层（底层由 swarm-engine.mjs 驱动）

@@ -263,11 +263,12 @@ node ./scripts/mcp-server.mjs --cli swarm --spec ./swarm-spec.json
 
 ## CLI Reference (`--cli`)
 
-`scripts/mcp-server.mjs` also serves as a standalone CLI for shell workflows, CI scripts, and non-MCP environments:
+`scripts/mcp-server.mjs` also serves as a standalone CLI for shell workflows, CI scripts, and non-MCP environments. Every subcommand supports `--help` (`-h`) for flag usage, `--json` for machine-readable JSON output on stdout, and `--` to pass positional prompts starting with `-`:
 
 ```bash
-# 1. Gateway connectivity, latency, and ToS guardrail check
+# 1. Gateway connectivity, latency, and ToS guardrail check (exits 1 when unreachable; supports --json)
 node ./scripts/mcp-server.mjs --cli doctor
+node ./scripts/mcp-server.mjs --cli doctor --json
 
 # 2. List external models (supports --provider, --search, --refresh)
 node ./scripts/mcp-server.mjs --cli models --provider codex --refresh
@@ -374,7 +375,8 @@ node ./scripts/build-ui.mjs --clean
 ├── agents/
 │   └── magpie-worker.md       # flash_lite background dispatcher subagent
 └── scripts/
-    ├── mcp-server.mjs         # Dual-mode stdio MCP server, MCP App resources & --cli
+    ├── mcp-server.mjs         # Dual-mode stdio MCP server, MCP App resources & --cli entrypoint
+    ├── cli.mjs                # Declarative standalone --cli parser, help renderer & --json output
     ├── swarm-engine.mjs       # Persistent DAG scheduler & @mention message board engine
     ├── worktree-manager.mjs   # Isolated Git worktree creation, conflict detection & merge
     ├── swarm-runner.mjs       # [Deprecated] Compatibility wrapper over swarm-engine.mjs

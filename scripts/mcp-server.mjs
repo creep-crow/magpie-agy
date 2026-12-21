@@ -163,6 +163,7 @@ function trimSnapshotForPayload(snapshot, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYT
       })),
       workers: rawWorkers.map((w) => ({
         ...w,
+        task: typeof w?.task === "string" ? truncateText(w.task, s.summaryChars) : w?.task,
         filesRead: Array.isArray(w?.filesRead) ? w.filesRead.slice(0, s.maxFilesRead) : [],
         verifyResult: trimVerifyResult(w?.verifyResult, s.verifyChars),
         lastSummary: typeof w?.lastSummary === "string" ? truncateText(w.lastSummary, s.summaryChars) : w?.lastSummary,
@@ -970,12 +971,16 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "magpie_ui_stop_swarm",
-    description: "App-only: stop a running Magpie swarm from the Swarm UI.",
+    description: "App-only: stop a running Magpie swarm or clean up preserved worktrees from the Swarm UI.",
     _meta: APP_ONLY_META,
     inputSchema: {
       type: "object",
       properties: {
-        swarmId: { type: "string" }
+        swarmId: { type: "string" },
+        cleanupWorktrees: {
+          type: "boolean",
+          description: "Whether to delete temporary isolated git worktrees when stopping (defaults to true when omitted; pass false to preserve unmerged worktrees)."
+        }
       },
       required: ["swarmId"]
     }
@@ -1198,10 +1203,13 @@ class MagpieMcpServer {
       }
       if (action === "stop") {
         const swarmId = await this.resolveSwarmId(args.swarmId);
-        const snapshot = await stopMagpieSwarm(swarmId, process.env);
+        const cleanupWorktrees = args.cleanupWorktrees !== undefined ? Boolean(args.cleanupWorktrees) : true;
+        const snapshot = await stopMagpieSwarm(swarmId, process.env, { cleanupWorktrees });
         return {
           text: formatSwarmSnapshotMarkdown(snapshot, {
-            headerNote: "Swarm stop requested."
+            headerNote: cleanupWorktrees
+              ? "Swarm stop requested."
+              : "Swarm stop requested (isolated worktrees preserved)."
           }),
           structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
         };
@@ -1305,9 +1313,12 @@ class MagpieMcpServer {
     if (name === "magpie_ui_stop_swarm") {
       const swarmId = String(args.swarmId || "").trim();
       if (!swarmId) throw new Error("'swarmId' is required.");
-      const swarm = await stopMagpieSwarm(swarmId, process.env);
+      const cleanupWorktrees = args.cleanupWorktrees !== undefined ? Boolean(args.cleanupWorktrees) : true;
+      const swarm = await stopMagpieSwarm(swarmId, process.env, { cleanupWorktrees });
       return {
-        text: `Stopped swarm ${swarm.swarmId}.`,
+        text: cleanupWorktrees
+          ? `Stopped swarm ${swarm.swarmId} and cleaned up temporary worktrees.`
+          : `Stopped swarm ${swarm.swarmId} (isolated worktrees preserved).`,
         structuredContent: { swarm: trimSnapshotForPayload(swarm) }
       };
     }

@@ -11,6 +11,7 @@ import { runPostEditSyntaxCheck, searchWorkspaceText } from "./code-intel.mjs";
 import * as swarmEngine from "./swarm-engine.mjs";
 import * as swarmRunner from "./swarm-runner.mjs";
 import { compileGlobMatcher, loadWorkspaceRules } from "./workspace-rules.mjs";
+import { createWorkerWorktree } from "./worktree-manager.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.join(__dirname, "mcp-server.mjs");
@@ -247,6 +248,11 @@ async function main() {
         `${appToolName} must declare _meta.ui.visibility = ['app']`
       );
     }
+    assert.equal(
+      toolMap.get("magpie_ui_stop_swarm")?.inputSchema?.properties?.cleanupWorktrees?.type,
+      "boolean",
+      "magpie_ui_stop_swarm must declare boolean cleanupWorktrees property"
+    );
 
     const resourcesList = await client.request("resources/list", {});
     const uiResMeta = resourcesList.resources.find((r) => r.uri === "ui://magpie/swarm.html");
@@ -616,7 +622,126 @@ async function main() {
     assert.equal(rulesCheck.globRules.length, 1, "Expected 1 glob rule");
 
     if (offline) {
-      console.log("   OK -> loadWorkspaceRules (AGENTS.md + glob rule) verified; skipping live gateway Steps 5b-8");
+      console.log("   OK -> loadWorkspaceRules (AGENTS.md + glob rule) verified");
+      console.log("5b. Testing offline safe-stop worktree preservation, merge-after-stop, and default CLI cleanup...");
+      const tmpStopRepo = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-safe-stop-"));
+      try {
+        runGit(["init"], tmpStopRepo);
+        runGit(["config", "user.email", "selftest@magpie.local"], tmpStopRepo);
+        runGit(["config", "user.name", "Magpie SelfTest"], tmpStopRepo);
+        runGit(["config", "core.autocrlf", "false"], tmpStopRepo);
+        await fsp.writeFile(path.join(tmpStopRepo, "README.txt"), "base\n", "utf8");
+        runGit(["add", "."], tmpStopRepo);
+        runGit(["commit", "-m", "init safe-stop repo"], tmpStopRepo);
+
+        const swarmsDir = path.join(tmpDataDir, "swarms");
+        await fsp.mkdir(swarmsDir, { recursive: true });
+
+        // Case A: UI safe stop (cleanupWorktrees: false) preserves worktree, then merge applies edits cleanly
+        const keepSwarmId = "swarm_safe_stop_keep";
+        const wtKeep = await createWorkerWorktree({
+          workspaceRoot: tmpStopRepo,
+          swarmId: keepSwarmId,
+          workerName: "author",
+          dataDir: tmpDataDir
+        });
+        await fsp.writeFile(path.join(wtKeep.worktreePath, "preserved.txt"), "kept edit\n", "utf8");
+        const keepSnap = {
+          swarmId: keepSwarmId,
+          title: "Safe Stop Keep Test",
+          status: "running",
+          workspaceRoot: tmpStopRepo,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          wallTimeMs: 1200,
+          board: [],
+          workers: [
+            {
+              name: "author",
+              role: "author",
+              model: "codex/gpt-6.2-astra",
+              task: "Write preserved.txt",
+              dependsOn: [],
+              phase: 0,
+              status: "working",
+              isolatedWorktree: true,
+              worktreePath: wtKeep.worktreePath,
+              baseCommit: wtKeep.baseCommit,
+              stepsExecuted: 2,
+              wakeups: 0,
+              filesRead: [],
+              filesModified: ["preserved.txt"],
+              verifyResult: null,
+              tokens: { prompt: 100, completion: 50 },
+              lastSummary: "",
+              error: null
+            }
+          ],
+          overlappingFiles: [],
+          worktreesCleanedUp: false,
+          worktreeMergeSummary: null
+        };
+        await fsp.writeFile(path.join(swarmsDir, `${keepSwarmId}.json`), JSON.stringify(keepSnap, null, 2), "utf8");
+
+        const stopKeepRes = await client.request("tools/call", {
+          name: "magpie_ui_stop_swarm",
+          arguments: { swarmId: keepSwarmId, cleanupWorktrees: false }
+        });
+        assert.ok(!stopKeepRes.isError, "magpie_ui_stop_swarm(cleanupWorktrees=false) should succeed");
+        const stoppedKeep = stopKeepRes.structuredContent?.swarm;
+        assert.equal(stoppedKeep?.status, "stopped");
+        assert.equal(stoppedKeep?.worktreesCleanedUp, false);
+        assert.equal(fs.existsSync(wtKeep.worktreePath), true, "Worktree must remain on disk when cleanupWorktrees=false");
+        assert.equal(stoppedKeep?.workers?.[0]?.worktreePath, wtKeep.worktreePath);
+
+        const mergeAfterStopRes = await client.request("tools/call", {
+          name: "magpie_ui_merge_worktrees",
+          arguments: { swarmId: keepSwarmId }
+        });
+        assert.ok(!mergeAfterStopRes.isError, "magpie_ui_merge_worktrees should succeed on stopped swarm");
+        assert.equal(mergeAfterStopRes.structuredContent?.mergeResult?.ok, true);
+        assert.equal(
+          await fsp.readFile(path.join(tmpStopRepo, "preserved.txt"), "utf8"),
+          "kept edit\n",
+          "Preserved worktree edit must merge cleanly after stop"
+        );
+        assert.equal(fs.existsSync(wtKeep.worktreePath), false, "Merged worktree should be cleaned up after merge");
+
+        // Case B: Default stop (cleanupWorktrees omitted) cleans up worktree for CLI backward compatibility
+        const delSwarmId = "swarm_safe_stop_default_cleanup";
+        const wtDel = await createWorkerWorktree({
+          workspaceRoot: tmpStopRepo,
+          swarmId: delSwarmId,
+          workerName: "author",
+          dataDir: tmpDataDir
+        });
+        await fsp.writeFile(path.join(wtDel.worktreePath, "discarded.txt"), "temp\n", "utf8");
+        const delSnap = {
+          ...keepSnap,
+          swarmId: delSwarmId,
+          title: "Default Cleanup Stop Test",
+          workers: [
+            {
+              ...keepSnap.workers[0],
+              worktreePath: wtDel.worktreePath,
+              baseCommit: wtDel.baseCommit
+            }
+          ]
+        };
+        await fsp.writeFile(path.join(swarmsDir, `${delSwarmId}.json`), JSON.stringify(delSnap, null, 2), "utf8");
+
+        const stoppedDefault = await swarmEngine.stopMagpieSwarm(delSwarmId, {
+          ...process.env,
+          PLUGIN_DATA: tmpDataDir
+        });
+        assert.equal(stoppedDefault.status, "stopped");
+        assert.equal(stoppedDefault.worktreesCleanedUp, true);
+        assert.equal(stoppedDefault.workers[0].worktreePath, null);
+        assert.equal(fs.existsSync(wtDel.worktreePath), false, "Default stop must delete temporary worktree");
+      } finally {
+        await fsp.rm(tmpStopRepo, { recursive: true, force: true }).catch(() => {});
+      }
+      console.log("   OK -> Safe-stop worktree preservation, merge-after-stop & default CLI cleanup verified; skipping live gateway Steps 5c-8");
       console.log(`\nALL OFFLINE v${EXPECTED_VERSION} SELF-TEST CHECKS PASSED!`);
       return;
     }

@@ -573,6 +573,123 @@ input[type="checkbox"]:focus-visible {
   border-bottom-color: var(--bd-info);
 }
 
+.banner-stack {
+  flex-direction: column;
+  align-items: stretch;
+  gap: 8px;
+}
+
+.banner-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.conflict-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.conflict-item {
+  padding: 7px 9px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--bd-danger);
+  background: var(--bg-1);
+  color: var(--tx-1);
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.conflict-item-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.conflict-file {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tx-1);
+  word-break: break-all;
+}
+
+.conflict-guide {
+  font-size: 11px;
+  color: var(--tx-2);
+  line-height: 1.45;
+}
+
+.conflict-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.confirm-panel {
+  border-bottom: 1px solid var(--bd-warning);
+  background: var(--bg-warning);
+  padding: 10px 12px;
+}
+
+.confirm-panel.confirm-danger {
+  border-bottom-color: var(--bd-danger);
+  background: var(--bg-danger);
+}
+
+.confirm-card {
+  border: 1px solid var(--bd-1);
+  border-radius: var(--r-md);
+  background: var(--bg-1);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.confirm-title {
+  margin: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--tx-1);
+}
+
+.confirm-desc {
+  margin: 0;
+  font-size: 12px;
+  color: var(--tx-2);
+  line-height: 1.45;
+}
+
+.confirm-list {
+  margin: 0;
+  padding-left: 18px;
+  font-size: 11px;
+  color: var(--tx-2);
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.confirm-list code {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--tx-1);
+}
+
+.confirm-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
 /* Drawer */
 .drawer-panel {
   border-bottom: 1px solid var(--bd-1);
@@ -1259,6 +1376,25 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   word-break: break-all;
 }
 
+.gateway-error-box {
+  padding: 7px 9px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--bd-danger);
+  background: var(--bg-danger);
+  color: var(--tx-danger);
+  font-size: 11px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.gateway-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: 2px;
+}
+
 .model-chips {
   display: flex;
   flex-wrap: wrap;
@@ -1565,6 +1701,7 @@ const MAX_CONCURRENT_SERVER_CALLS = 2;
 
 const state = {
   connected: false,
+  connectError: null,
   canMessage: false,
   canCallTools: true,
   loading: true,
@@ -1574,6 +1711,11 @@ const state = {
   gateway: null,
   mergeResult: null,
   errorBanner: null,
+  pollFailCount: 0,
+  pollError: null,
+  pausedElapsedMs: null,
+  stopConfirmOpen: false,
+  discardConfirmOpen: false,
   drawerOpen: false,
   filterWorker: "all",
   filterKind: "all",
@@ -1781,6 +1923,9 @@ function toFileUri(filePath, baseDir) {
 
 function getSwarmElapsedMs(swarm) {
   if (!swarm) return 0;
+  if (swarm.status === "running" && state.pollFailCount > 0 && state.pausedElapsedMs != null) {
+    return state.pausedElapsedMs;
+  }
   if (swarm.status === "running" && swarm.createdAt) {
     const start = new Date(swarm.createdAt).getTime();
     if (!Number.isNaN(start)) {
@@ -1883,6 +2028,13 @@ function isWorktreeMergedCleanly(swarm) {
     return s.ok === true && (!Array.isArray(s.conflicts) || s.conflicts.length === 0);
   }
   return false;
+}
+
+function hasPreservedWorktrees(swarm) {
+  if (!swarm || !hasIsolatedWorktrees(swarm)) return false;
+  if (isWorktreeMergedCleanly(swarm)) return false;
+  if (swarm.worktreesCleanedUp === true) return false;
+  return true;
 }
 
 function normalizeOverlaps(overlappingFiles) {
@@ -2068,15 +2220,26 @@ function applyStructuredData(data) {
     const switching =
       !state.activeSwarm || state.activeSwarm.swarmId !== data.swarm.swarmId;
     state.activeSwarm = data.swarm;
+    state.pollFailCount = 0;
+    state.pollError = null;
+    state.pausedElapsedMs = null;
     if (switching) {
       state.filterWorker = "all";
       state.filterKind = "all";
       state.mergeResult = null;
+      state.stopConfirmOpen = false;
+      state.discardConfirmOpen = false;
       state.lastRenderedBoardKey = "";
       state.lastRenderedSeqCount = 0;
       state.lastBoardFilterKey = "";
       state.lastRenderedBoardSeqs = [];
       state.lastWorkerSignature = "";
+    }
+    if (data.swarm.status !== "running") {
+      state.stopConfirmOpen = false;
+    }
+    if (!hasPreservedWorktrees(data.swarm)) {
+      state.discardConfirmOpen = false;
     }
     upsertSwarmSummary(data.swarm);
   }
@@ -2150,7 +2313,10 @@ function syncTimers() {
   }
 
   const shouldTickElapsed =
-    state.activeSwarm && state.activeSwarm.status === "running" && !document.hidden;
+    state.activeSwarm &&
+    state.activeSwarm.status === "running" &&
+    state.pollFailCount === 0 &&
+    !document.hidden;
   if (shouldTickElapsed && !elapsedTimer) {
     elapsedTimer = setInterval(updateElapsedDomOnly, 1000);
   } else if (!shouldTickElapsed && elapsedTimer) {
@@ -2165,10 +2331,11 @@ function updateElapsedDomOnly() {
   el.textContent = formatDuration(getSwarmElapsedMs(state.activeSwarm));
 }
 
-async function pollActiveSwarm() {
+async function pollActiveSwarm(opts) {
+  const manual = Boolean(opts && opts.manual);
   if (
-    pollInFlight ||
-    document.hidden ||
+    (!manual && pollInFlight) ||
+    (!manual && document.hidden) ||
     !state.activeSwarm ||
     state.activeSwarm.status !== "running"
   ) {
@@ -2176,25 +2343,52 @@ async function pollActiveSwarm() {
   }
   const swarmId = state.activeSwarm.swarmId;
   pollInFlight = true;
+  if (manual) {
+    state.busyAction = "retry-poll";
+    renderAlertsAndTelemetry();
+  }
   try {
     const res = await callServerToolSafe(
       "magpie_ui_get_swarm",
       { swarmId },
-      { isPoll: true }
+      { isPoll: !manual }
     );
     if (!res) return;
+    if (res.isError) {
+      throw new Error(extractTextFromResult(res) || "轮询蜂群状态返回错误");
+    }
     if (res.structuredContent && res.structuredContent.swarm) {
+      const hadFailure = state.pollFailCount > 0;
       const prevStatus = state.activeSwarm ? state.activeSwarm.status : null;
+      state.pollFailCount = 0;
+      state.pollError = null;
+      state.pausedElapsedMs = null;
       applyStructuredData(res.structuredContent);
+      if (hadFailure) {
+        showToast("连接已恢复，状态已同步。", "success");
+      }
       if (prevStatus === "running" && state.activeSwarm.status !== "running") {
         // One quiet list refresh on completion to sync counts
         refreshSwarmsList({ silent: true });
       }
     }
-  } catch (_) {
-    // Transient poll error: keep UI responsive, next tick retries while running
+  } catch (err) {
+    if (state.pollFailCount === 0 && state.activeSwarm) {
+      state.pausedElapsedMs = getSwarmElapsedMs(state.activeSwarm);
+    }
+    state.pollFailCount += 1;
+    state.pollError = err && err.message ? err.message : "网络连接中断";
+    syncTimers();
+    renderAlertsAndTelemetry();
+    if (manual) {
+      showToast("重试轮询失败：" + state.pollError, "danger");
+    }
   } finally {
     pollInFlight = false;
+    if (manual) {
+      state.busyAction = null;
+      renderAlertsAndTelemetry();
+    }
   }
 }
 
@@ -2229,6 +2423,11 @@ async function selectSwarm(swarmId) {
   if (!swarmId) {
     state.activeSwarm = null;
     state.mergeResult = null;
+    state.stopConfirmOpen = false;
+    state.discardConfirmOpen = false;
+    state.pollFailCount = 0;
+    state.pollError = null;
+    state.pausedElapsedMs = null;
     syncTimers();
     renderAll();
     return;
@@ -2273,28 +2472,106 @@ async function handleRefreshClick() {
   }
 }
 
-async function handleStopSwarm() {
+async function handleStopSwarm(opts) {
   if (!state.activeSwarm) return;
+  const cleanupWorktrees = Boolean(opts && opts.cleanupWorktrees);
+  const wasStopped = state.activeSwarm.status === "stopped";
+  const hadWorktrees = hasPreservedWorktrees(state.activeSwarm);
   state.busyAction = "stop";
   renderHeader();
+  renderStopConfirmPanel();
   try {
     const res = await callServerToolSafe("magpie_ui_stop_swarm", {
       swarmId: state.activeSwarm.swarmId,
+      cleanupWorktrees,
     });
     if (res && res.isError) {
       showToast(extractTextFromResult(res) || "停止蜂群失败", "danger");
       return;
     }
+    state.stopConfirmOpen = false;
+    state.discardConfirmOpen = false;
     if (res && res.structuredContent) {
       applyStructuredData(res.structuredContent);
-      showToast("已停止蜂群。", "info");
+      if (wasStopped && cleanupWorktrees) {
+        showToast("已丢弃并清理临时隔离工作树。", "info");
+      } else if (hadWorktrees && cleanupWorktrees) {
+        showToast("已停止蜂群并删除临时工作树。", "info");
+      } else if (hadWorktrees && !cleanupWorktrees) {
+        showToast("已停止蜂群，隔离工作树已保留在磁盘上。", "success");
+      } else {
+        showToast("已停止蜂群。", "info");
+      }
     }
   } catch (err) {
     showToast("停止蜂群失败：" + err.message, "danger");
   } finally {
     state.busyAction = null;
     renderHeader();
+    renderStopConfirmPanel();
   }
+}
+
+async function handleRetryGatewayStatus() {
+  if (!state.connected || !state.canCallTools) {
+    await connectToHost({ isRetry: true });
+    return;
+  }
+  state.busyAction = "retry-gateway";
+  renderIdleView();
+  try {
+    await refreshSwarmsList();
+  } finally {
+    state.busyAction = null;
+    renderAll();
+  }
+}
+
+function handleCloneSwarm() {
+  const sw = state.activeSwarm;
+  if (!sw) return;
+  const workers = Array.isArray(sw.workers) ? sw.workers : [];
+  const baseTitle = String(sw.title || sw.swarmId || "").trim();
+  const nextTitle = baseTitle.endsWith("（副本）")
+    ? baseTitle
+    : baseTitle
+    ? baseTitle + "（副本）"
+    : "";
+
+  state.draft.title = nextTitle;
+  state.draft.workspaceRoot = sw.workspaceRoot || state.draft.workspaceRoot || "";
+  state.draft.isolatedWorktree = hasIsolatedWorktrees(sw);
+  state.draft.allowWrite =
+    workers.some((w) => w && (w.role === "author" || (Array.isArray(w.filesModified) && w.filesModified.length > 0))) ||
+    true;
+  state.draft.allowShell = workers.some((w) => Boolean(w && (w.verifyCommand || w.verifyResult)));
+  state.draft.model = (workers[0] && workers[0].model) || state.draft.model || "";
+  if (workers.length > 0) {
+    state.draft.workers = workers.map((w) => ({
+      name: String((w && w.name) || "worker"),
+      role: String((w && w.role) || "author"),
+      model: String((w && w.model) || ""),
+      dependsOn: Array.isArray(w && w.dependsOn) ? w.dependsOn.join(", ") : "",
+      verifyCommand: String(
+        (w && w.verifyCommand) || (w && w.verifyResult && w.verifyResult.command) || ""
+      ),
+      task: String(
+        (w && w.task) ||
+          (w && w.lastSummary
+            ? "继续之前的工作：" + String(w.lastSummary).slice(0, 200)
+            : "继续 @" + String((w && w.name) || "worker") + " 的任务。")
+      ),
+    }));
+  }
+
+  state.drawerOpen = true;
+  renderHeader();
+  renderLauncherPanels();
+  const drawer = document.getElementById("launcher-drawer");
+  if (drawer && drawer.scrollIntoView) {
+    drawer.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+  showToast("已将蜂群配置克隆至新建草稿。", "info");
 }
 
 async function handleMergeWorktrees() {
@@ -2735,18 +3012,27 @@ function renderHeader() {
     const showStop = Boolean(sw && sw.status === "running");
     stopBtn.classList.toggle("hidden", !showStop);
     stopBtn.disabled = state.busyAction === "stop";
+    stopBtn.setAttribute("aria-expanded", state.stopConfirmOpen ? "true" : "false");
   }
 
+  const preservedWt = Boolean(sw && hasPreservedWorktrees(sw));
   const mergeBtn = document.getElementById("btn-merge");
   if (mergeBtn) {
     const showMerge = Boolean(
       sw &&
-        sw.status === "completed" &&
-        hasIsolatedWorktrees(sw) &&
-        !isWorktreeMergedCleanly(sw)
+        (sw.status === "completed" || sw.status === "stopped") &&
+        preservedWt
     );
     mergeBtn.classList.toggle("hidden", !showMerge);
     mergeBtn.disabled = state.busyAction === "merge";
+  }
+
+  const discardBtn = document.getElementById("btn-discard-worktrees");
+  if (discardBtn) {
+    const showDiscard = Boolean(sw && sw.status === "stopped" && preservedWt);
+    discardBtn.classList.toggle("hidden", !showDiscard);
+    discardBtn.disabled = state.busyAction === "stop" || state.busyAction === "merge";
+    discardBtn.setAttribute("aria-expanded", state.discardConfirmOpen ? "true" : "false");
   }
 
   const refreshBtn = document.getElementById("btn-refresh");
@@ -2759,6 +3045,233 @@ function renderHeader() {
     newBtn.textContent = state.drawerOpen ? "关闭" : "+ 新建蜂群";
     newBtn.classList.toggle("btn-primary", !state.drawerOpen);
   }
+}
+
+function renderStopConfirmPanel() {
+  const panel = document.getElementById("stop-confirm-panel");
+  if (!panel) return;
+  const sw = state.activeSwarm;
+
+  const showStopConfirm = Boolean(sw && sw.status === "running" && state.stopConfirmOpen);
+  const showDiscardConfirm = Boolean(
+    sw && sw.status === "stopped" && hasPreservedWorktrees(sw) && state.discardConfirmOpen
+  );
+
+  if (!showStopConfirm && !showDiscardConfirm) {
+    panel.classList.add("hidden");
+    panel.classList.remove("confirm-danger");
+    panel.innerHTML = "";
+    return;
+  }
+
+  const workers = Array.isArray(sw.workers) ? sw.workers : [];
+  const isolatedWorkers = workers.filter((w) => w && (w.isolatedWorktree || w.worktreePath));
+  const busy = state.busyAction === "stop";
+
+  if (showDiscardConfirm) {
+    const wtItems = isolatedWorkers
+      .map((w) => {
+        const mods = Array.isArray(w.filesModified) ? w.filesModified.length : 0;
+        return (
+          "<li><strong>@" +
+          escapeHtml(w.name) +
+          "</strong>" +
+          (mods > 0 ? "（已改 " + mods + " 个文件）" : "") +
+          (w.worktreePath ? " — <code>" + escapeHtml(w.worktreePath) + "</code>" : "") +
+          "</li>"
+        );
+      })
+      .join("");
+
+    panel.classList.remove("hidden");
+    panel.classList.add("confirm-danger");
+    panel.innerHTML =
+      '<div class="confirm-card" role="alertdialog" aria-labelledby="stop-confirm-heading">' +
+      '<h3 id="stop-confirm-heading" class="confirm-title">确认丢弃已保留的独立工作树？</h3>' +
+      '<p class="confirm-desc">删除后以下临时 Git Worktree 及未合并改动将永久清除，无法恢复：</p>' +
+      (wtItems ? '<ul class="confirm-list">' + wtItems + "</ul>" : "") +
+      '<div class="confirm-actions">' +
+      '<button type="button" class="btn btn-sm btn-danger" data-action="confirm-discard-worktrees"' +
+      (busy ? " disabled" : "") +
+      ">" +
+      (busy ? "正在清理..." : "确认删除工作树") +
+      "</button>" +
+      '<button type="button" class="btn btn-sm btn-ghost" data-action="cancel-stop-confirm"' +
+      (busy ? " disabled" : "") +
+      ">取消</button>" +
+      "</div></div>";
+    return;
+  }
+
+  const activeWorkers = workers.filter(
+    (w) => w && (w.status === "working" || w.status === "waiting" || w.status === "pending")
+  );
+  const activeSummary =
+    activeWorkers.length > 0
+      ? activeWorkers
+          .map((w) => "@" + escapeHtml(w.name) + "（" + escapeHtml(formatStatusLabel(w.status)) + "）")
+          .join("、")
+      : "无正在执行的 Worker";
+  const hasWt = hasPreservedWorktrees(sw);
+  const wtItems = hasWt
+    ? isolatedWorkers
+        .map((w) => {
+          const mods = Array.isArray(w.filesModified) ? w.filesModified.length : 0;
+          return (
+            "<li><strong>@" +
+            escapeHtml(w.name) +
+            "</strong>" +
+            (mods > 0 ? "（已改 " + mods + " 个文件）" : "") +
+            (w.worktreePath ? " — <code>" + escapeHtml(w.worktreePath) + "</code>" : "") +
+            "</li>"
+          );
+        })
+        .join("")
+    : "";
+
+  panel.classList.remove("hidden", "confirm-danger");
+  panel.innerHTML =
+    '<div class="confirm-card" role="alertdialog" aria-labelledby="stop-confirm-heading">' +
+    '<h3 id="stop-confirm-heading" class="confirm-title">确认停止蜂群？</h3>' +
+    '<p class="confirm-desc">当前活跃 Worker：' +
+    activeSummary +
+    "。" +
+    (hasWt
+      ? "默认操作会保留独立 Git Worktree 以便后续检查、合并或丢弃。"
+      : "停止后将中止正在运行的 Worker，您之后可以克隆为新蜂群继续。") +
+    "</p>" +
+    (wtItems ? '<ul class="confirm-list">' + wtItems + "</ul>" : "") +
+    '<div class="confirm-actions">' +
+    (hasWt
+      ? '<button type="button" class="btn btn-sm btn-primary" data-action="confirm-stop-keep"' +
+        (busy ? " disabled" : "") +
+        ">" +
+        (busy ? "正在停止..." : "停止并保留工作树") +
+        "</button>" +
+        '<button type="button" class="btn btn-sm btn-danger" data-action="confirm-stop-delete"' +
+        (busy ? " disabled" : "") +
+        ">停止并删除工作树</button>"
+      : '<button type="button" class="btn btn-sm btn-danger" data-action="confirm-stop-keep"' +
+        (busy ? " disabled" : "") +
+        ">" +
+        (busy ? "正在停止..." : "确认停止蜂群") +
+        "</button>") +
+    '<button type="button" class="btn btn-sm btn-ghost" data-action="cancel-stop-confirm"' +
+    (busy ? " disabled" : "") +
+    ">取消</button>" +
+    "</div></div>";
+}
+
+function renderMergeConflictBannerHtml(sw, mergeObj) {
+  const conflicts = Array.isArray(mergeObj.conflicts) ? mergeObj.conflicts : [];
+  const applied = Array.isArray(mergeObj.filesApplied) ? mergeObj.filesApplied : [];
+  const workers = Array.isArray(sw && sw.workers) ? sw.workers : [];
+  const workerMap = new Map();
+  for (const w of workers) {
+    if (w && w.name) workerMap.set(w.name, w);
+  }
+  const retrying = state.busyAction === "merge";
+  const appliedNote =
+    applied.length > 0
+      ? "（其余 " + applied.length + " 个无冲突文件已应用，冲突工作树已保留在磁盘上）"
+      : "（冲突工作树已保留在磁盘上，解决后可重试合并）";
+
+  const itemsHtml = conflicts
+    .map((c) => {
+      const isObj = c && typeof c === "object";
+      const file = isObj
+        ? String(c.file || c.path || "未知文件")
+        : String(c || "未知文件");
+      const reason = isObj ? String(c.reason || "") : "";
+      const involved =
+        isObj && Array.isArray(c.workers)
+          ? c.workers.map((n) => String(n || "").trim()).filter(Boolean)
+          : [];
+
+      let reasonLabel = "合并冲突";
+      let guidance = "请检查目标文件并手动解决冲突，完成后点击「重试合并」。";
+      if (reason === "worker-overlap") {
+        reasonLabel = "多 Worker 修改重叠";
+        guidance =
+          "多个 Worker（" +
+          (involved.length ? involved.map((n) => "@" + n).join("、") : "多个成员") +
+          "）同时修改了该文件。请先对比各工作树中的改动并手动合并至主工作区，再点击「重试合并」。";
+      } else if (reason === "dirty-main") {
+        reasonLabel = "主工作区存在未提交改动";
+        guidance =
+          "主工作区中的该文件包含未提交的本地修改，与工作树改动冲突。请先提交、暂存或还原主工作区改动，再点击「重试合并」。";
+      } else if (reason) {
+        reasonLabel = reason;
+      }
+
+      const workerBadges = involved
+        .map((n) => '<span class="badge">@' + escapeHtml(n) + "</span>")
+        .join("");
+
+      const inspectBtns = [];
+      if (file && file !== "未知文件") {
+        inspectBtns.push(
+          '<button type="button" class="btn btn-sm" data-action="open-file" data-file-path="' +
+            escapeHtml(file) +
+            '" data-base-dir="' +
+            escapeHtml((sw && sw.workspaceRoot) || "") +
+            '">查看主工作区文件</button>'
+        );
+        for (const wName of involved) {
+          const wObj = workerMap.get(wName);
+          if (wObj && wObj.worktreePath) {
+            inspectBtns.push(
+              '<button type="button" class="btn btn-sm" data-action="open-file" data-file-path="' +
+                escapeHtml(file) +
+                '" data-base-dir="' +
+                escapeHtml(wObj.worktreePath) +
+                '">查看 @' +
+                escapeHtml(wName) +
+                " 改动</button>"
+            );
+          }
+        }
+      }
+
+      return (
+        '<div class="conflict-item">' +
+        '<div class="conflict-item-head">' +
+        '<span class="conflict-file">' +
+        escapeHtml(file) +
+        "</span>" +
+        '<span class="badge badge-fail">' +
+        escapeHtml(reasonLabel) +
+        "</span>" +
+        workerBadges +
+        "</div>" +
+        '<div class="conflict-guide">' +
+        escapeHtml(guidance) +
+        "</div>" +
+        (inspectBtns.length
+          ? '<div class="conflict-actions">' + inspectBtns.join("") + "</div>"
+          : "") +
+        "</div>"
+      );
+    })
+    .join("");
+
+  return (
+    '<div class="banner banner-danger banner-stack">' +
+    '<div class="banner-head">' +
+    "<span><strong>工作树合并存在冲突（" +
+    conflicts.length +
+    " 个文件）</strong>" +
+    escapeHtml(appliedNote) +
+    "</span>" +
+    '<button type="button" class="btn btn-sm btn-primary" data-action="retry-merge"' +
+    (retrying || !state.canCallTools ? " disabled" : "") +
+    ">" +
+    (retrying ? "正在重试..." : "重试合并") +
+    "</button>" +
+    "</div>" +
+    (itemsHtml ? '<div class="conflict-list">' + itemsHtml + "</div>" : "") +
+    "</div>"
+  );
 }
 
 function renderAlertsAndTelemetry() {
@@ -2833,11 +3346,36 @@ function renderAlertsAndTelemetry() {
         " 条</strong></span>" +
         (hasIsolatedWorktrees(sw)
           ? '<span class="badge badge-worktree">' +
-            (isWorktreeMergedCleanly(sw) ? "工作树已合并" : "独立工作树隔离") +
+            (isWorktreeMergedCleanly(sw)
+              ? "工作树已合并"
+              : sw.worktreesCleanedUp
+              ? "工作树已清理"
+              : sw.status === "stopped"
+              ? "工作树已保留"
+              : "独立工作树隔离") +
             "</span>"
           : "") +
         "</div>"
     );
+
+    if (sw.status === "running" && state.pollFailCount > 0) {
+      const retryingPoll = state.busyAction === "retry-poll";
+      assertiveParts.push(
+        renderBannerHtml(
+          "warning",
+          "<strong>连接中断，正在重连：</strong>已连续 " +
+            state.pollFailCount +
+            " 次轮询失败（" +
+            escapeHtml(state.pollError || "网络连接异常") +
+            "），计时器已暂停，恢复连接后将自动同步。",
+          '<button type="button" class="btn btn-sm" data-action="retry-poll"' +
+            (retryingPoll ? " disabled" : "") +
+            ">" +
+            (retryingPoll ? "重试中..." : "立即重试") +
+            "</button>"
+        )
+      );
+    }
 
     const overlaps = normalizeOverlaps(sw.overlappingFiles);
     if (overlaps.length > 0) {
@@ -2862,26 +3400,30 @@ function renderAlertsAndTelemetry() {
         const mergedWorkers = Array.isArray(mergeObj.mergedWorkers)
           ? mergeObj.mergedWorkers
           : [];
-        const detail = ok
-          ? "已合并 " +
+        if (ok) {
+          const detail =
+            "已合并 " +
             (mergedWorkers.length ? mergedWorkers.join("、") : "工作树") +
             "（已应用 " +
             applied.length +
-            " 个文件）"
-          : "合并存在冲突" +
-            (conflicts.length
-              ? "：" +
-                conflicts
-                  .map((c) => (typeof c === "string" ? c : c.file || c.reason || JSON.stringify(c)))
-                  .join("；")
-              : "");
-        const contentHtml =
-          "<strong>工作树合并：</strong>" +
-          escapeHtml(mergeObj.summary || mergeObj.message || detail);
-        if (ok) {
+            " 个文件）";
+          const contentHtml =
+            "<strong>工作树合并：</strong>" +
+            escapeHtml(mergeObj.summary || mergeObj.message || detail);
           politeParts.push(renderBannerHtml("success", contentHtml));
+        } else if (conflicts.length > 0) {
+          assertiveParts.push(renderMergeConflictBannerHtml(sw, mergeObj));
         } else {
-          assertiveParts.push(renderBannerHtml("danger", contentHtml));
+          const detail = mergeObj.summary || mergeObj.message || "合并未完成，请重试。";
+          assertiveParts.push(
+            renderBannerHtml(
+              "danger",
+              "<strong>工作树合并失败：</strong>" + escapeHtml(detail),
+              '<button type="button" class="btn btn-sm btn-primary" data-action="retry-merge"' +
+                (state.busyAction === "merge" ? " disabled" : "") +
+                ">重试合并</button>"
+            )
+          );
         }
       }
     }
@@ -3361,12 +3903,16 @@ function renderComposer() {
 
 function updateComposerDisabled() {
   const sendBtn = document.getElementById("btn-composer-send");
+  const cloneBtn = document.getElementById("btn-clone-swarm");
   const chatBtn = document.getElementById("btn-send-summary");
   const isStopped = Boolean(state.activeSwarm && state.activeSwarm.status === "stopped");
   if (sendBtn) {
     sendBtn.disabled =
       state.busyAction === "send" || !state.canCallTools || isStopped;
     sendBtn.title = isStopped ? "蜂群已停止" : "发送消息到留言板";
+  }
+  if (cloneBtn) {
+    cloneBtn.classList.toggle("hidden", !isStopped);
   }
   if (chatBtn) {
     chatBtn.disabled = state.busyAction === "chat" || !state.canMessage;
@@ -3557,6 +4103,16 @@ function buildLaunchFormHtml(scope) {
   const isolatedId = getLaunchFieldId(scope, "isolatedWorktree");
 
   const launching = state.busyAction === "launch";
+  const isGatewayOffline = Boolean(state.gateway && state.gateway.online === false);
+  const launchDisabled =
+    launching || !state.connected || !state.canCallTools || isGatewayOffline;
+  const launchTitle = !state.connected
+    ? "宿主未连接，请先重新连接"
+    : isGatewayOffline
+    ? "Magpie 网关离线，请先恢复网关连接"
+    : !state.canCallTools
+    ? "当前宿主环境不支持调用服务端工具"
+    : "启动新蜂群";
   return (
     '<div class="launch-form" data-launch-scope="' +
     escapeHtml(scope) +
@@ -3634,8 +4190,10 @@ function buildLaunchFormHtml(scope) {
     '<div class="form-actions">' +
     '<button type="button" class="btn btn-sm" data-action="add-worker">+ 添加 Worker</button>' +
     '<button type="button" class="btn btn-primary" data-action="submit-launch"' +
-    (launching || !state.canCallTools ? " disabled" : "") +
-    ">" +
+    (launchDisabled ? " disabled" : "") +
+    ' title="' +
+    escapeHtml(launchTitle) +
+    '">' +
     (launching ? "启动中..." : "启动蜂群") +
     "</button>" +
     "</div>" +
@@ -3709,13 +4267,64 @@ function renderIdleView() {
   const gwBody = document.getElementById("idle-gateway-body");
   if (gwBody) {
     const gw = state.gateway;
+    const retryingGw =
+      state.busyAction === "retry-gateway" || state.busyAction === "reconnect";
     if (!gw) {
-      gwBody.innerHTML =
-        '<div class="empty-note">正在获取 Magpie 网关状态...</div>';
+      if (state.connectError) {
+        gwBody.innerHTML =
+          '<div class="gateway-meta">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
+          '<span class="status-pill st-failed"><span class="status-dot"></span>宿主未连接</span>' +
+          "</div>" +
+          '<div class="gateway-error-box">' +
+          "无法完成 MCP App 宿主握手：" +
+          escapeHtml(state.connectError) +
+          "</div>" +
+          '<div class="gateway-actions">' +
+          '<button type="button" class="btn btn-sm btn-primary" data-action="reconnect-host"' +
+          (retryingGw ? " disabled" : "") +
+          ">" +
+          (retryingGw ? "正在重连..." : "重新连接") +
+          "</button>" +
+          "</div>" +
+          "</div>";
+      } else if (!state.loading && state.connected) {
+        gwBody.innerHTML =
+          '<div class="gateway-meta">' +
+          '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
+          '<span class="status-pill st-failed"><span class="status-dot"></span>状态未知</span>' +
+          "</div>" +
+          '<div class="gateway-error-box">尚未获取到 Magpie 网关状态，请尝试重新检查。</div>' +
+          '<div class="gateway-actions">' +
+          '<button type="button" class="btn btn-sm" data-action="retry-gateway"' +
+          (retryingGw ? " disabled" : "") +
+          ">" +
+          (retryingGw ? "检查中..." : "重试状态检查") +
+          "</button>" +
+          "</div>" +
+          "</div>";
+      } else {
+        gwBody.innerHTML =
+          '<div class="empty-note">正在获取 Magpie 网关状态...</div>';
+      }
     } else {
       const models = normalizeModels(gw.models);
       const shown = models.slice(0, 12);
       const count = gw.modelCount != null ? gw.modelCount : models.length;
+      const offlineErrorHtml = !gw.online
+        ? '<div class="gateway-error-box">' +
+          (gw.error
+            ? "网关错误：" + escapeHtml(gw.error)
+            : "无法连接到本地 Magpie 网关，请确认网关服务已启动。") +
+          "</div>" +
+          '<div class="gateway-actions">' +
+          '<button type="button" class="btn btn-sm" data-action="retry-gateway"' +
+          (retryingGw ? " disabled" : "") +
+          ">" +
+          (retryingGw ? "检查中..." : "重试状态检查") +
+          "</button>" +
+          "</div>"
+        : "";
       gwBody.innerHTML =
         '<div class="gateway-meta">' +
         '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;">' +
@@ -3734,6 +4343,7 @@ function renderIdleView() {
           ? ' &middot; 默认模型：<strong>' + escapeHtml(gw.defaultModel) + "</strong>"
           : "") +
         "</div>" +
+        offlineErrorHtml +
         (shown.length > 0
           ? '<div class="model-chips">' +
             shown
@@ -3835,11 +4445,26 @@ function syncLaunchFormDynamicHints(root, scope) {
   if (wsInput && !wsInput.value && document.activeElement !== wsInput && state.draft.workspaceRoot) {
     wsInput.value = state.draft.workspaceRoot;
   }
+  const submitBtn = root.querySelector('[data-action="submit-launch"]');
+  if (submitBtn) {
+    const launching = state.busyAction === "launch";
+    const isGatewayOffline = Boolean(state.gateway && state.gateway.online === false);
+    submitBtn.disabled =
+      launching || !state.connected || !state.canCallTools || isGatewayOffline;
+    submitBtn.title = !state.connected
+      ? "宿主未连接，请先重新连接"
+      : isGatewayOffline
+      ? "Magpie 网关离线，请先恢复网关连接"
+      : !state.canCallTools
+      ? "当前宿主环境不支持调用服务端工具"
+      : "启动新蜂群";
+  }
 }
 
 function renderAll() {
   renderHeader();
   renderAlertsAndTelemetry();
+  renderStopConfirmPanel();
   renderIdleView();
   if (state.activeSwarm) {
     renderDagLanes();
@@ -3875,10 +4500,29 @@ function wireEvents() {
   if (refreshBtn) refreshBtn.addEventListener("click", handleRefreshClick);
 
   const stopBtn = document.getElementById("btn-stop");
-  if (stopBtn) stopBtn.addEventListener("click", handleStopSwarm);
+  if (stopBtn) {
+    stopBtn.addEventListener("click", () => {
+      if (!state.activeSwarm || state.activeSwarm.status !== "running") return;
+      state.discardConfirmOpen = false;
+      state.stopConfirmOpen = !state.stopConfirmOpen;
+      renderHeader();
+      renderStopConfirmPanel();
+    });
+  }
 
   const mergeBtn = document.getElementById("btn-merge");
   if (mergeBtn) mergeBtn.addEventListener("click", handleMergeWorktrees);
+
+  const discardBtn = document.getElementById("btn-discard-worktrees");
+  if (discardBtn) {
+    discardBtn.addEventListener("click", () => {
+      if (!state.activeSwarm || state.activeSwarm.status !== "stopped") return;
+      state.stopConfirmOpen = false;
+      state.discardConfirmOpen = !state.discardConfirmOpen;
+      renderHeader();
+      renderStopConfirmPanel();
+    });
+  }
 
   const newBtn = document.getElementById("btn-new-swarm");
   if (newBtn) {
@@ -3964,6 +4608,49 @@ function wireEvents() {
     if (action === "dismiss-error") {
       state.errorBanner = null;
       renderAlertsAndTelemetry();
+      return;
+    }
+
+    if (action === "confirm-stop-keep") {
+      handleStopSwarm({ cleanupWorktrees: false });
+      return;
+    }
+
+    if (action === "confirm-stop-delete" || action === "confirm-discard-worktrees") {
+      handleStopSwarm({ cleanupWorktrees: true });
+      return;
+    }
+
+    if (action === "cancel-stop-confirm") {
+      state.stopConfirmOpen = false;
+      state.discardConfirmOpen = false;
+      renderHeader();
+      renderStopConfirmPanel();
+      return;
+    }
+
+    if (action === "clone-swarm") {
+      handleCloneSwarm();
+      return;
+    }
+
+    if (action === "retry-gateway") {
+      handleRetryGatewayStatus();
+      return;
+    }
+
+    if (action === "reconnect-host") {
+      connectToHost({ isRetry: true });
+      return;
+    }
+
+    if (action === "retry-poll") {
+      pollActiveSwarm({ manual: true });
+      return;
+    }
+
+    if (action === "retry-merge") {
+      handleMergeWorktrees();
       return;
     }
 
@@ -4110,19 +4797,32 @@ function wireEvents() {
 // Bootstrap
 // -----------------------------------------------------------------------------
 
-async function main() {
-  wireEvents();
-  renderAll();
-
+async function connectToHost(opts) {
+  const isRetry = Boolean(opts && opts.isRetry);
+  if (isRetry) {
+    state.busyAction = "reconnect";
+    state.loading = true;
+    renderAll();
+  }
   try {
     await app.connect();
     state.connected = true;
+    state.connectError = null;
+    state.errorBanner = null;
     const ctx = app.getHostContext();
     applyHostContext(ctx);
     const caps = app.getHostCapabilities() || {};
     state.canMessage = Boolean(caps.message);
     state.canCallTools = caps.serverTools !== false;
+    state.busyAction = null;
     renderAll();
+
+    if (isRetry && state.canCallTools) {
+      await refreshSwarmsList();
+      state.loading = false;
+      renderAll();
+      return;
+    }
 
     // If opened without an immediate ontoolresult (e.g. direct/sidebar reload), fetch list
     setTimeout(() => {
@@ -4137,12 +4837,24 @@ async function main() {
     state.loading = false;
     state.connected = false;
     state.canCallTools = false;
+    state.busyAction = null;
+    const msg = err && err.message ? err.message : "独立预览模式";
+    state.connectError = msg;
     state.errorBanner =
       "MCP App 宿主握手未完成（" +
-      (err && err.message ? err.message : "独立预览模式") +
+      msg +
       "）。请在 Antigravity 中通过「Magpie 蜂群看板」打开。";
     renderAll();
+    if (isRetry) {
+      showToast("重新连接失败：" + msg, "danger");
+    }
   }
+}
+
+async function main() {
+  wireEvents();
+  renderAll();
+  await connectToHost({ isRetry: false });
 }
 
 main();
@@ -4195,8 +4907,9 @@ function buildHtmlDocument(cssText, bundledJs) {
     </div>
     <div class="topbar-right">
       <button id="btn-refresh" type="button" class="btn" title="刷新蜂群状态" aria-label="刷新">&#8635; 刷新</button>
-      <button id="btn-stop" type="button" class="btn btn-danger hidden">停止</button>
+      <button id="btn-stop" type="button" class="btn btn-danger hidden" aria-expanded="false">停止</button>
       <button id="btn-merge" type="button" class="btn btn-success hidden">合并工作树</button>
+      <button id="btn-discard-worktrees" type="button" class="btn btn-danger hidden" aria-expanded="false">丢弃工作树</button>
       <button id="btn-new-swarm" type="button" class="btn btn-primary">+ 新建蜂群</button>
     </div>
   </header>
@@ -4207,6 +4920,7 @@ function buildHtmlDocument(cssText, bundledJs) {
       <div id="alerts-assertive" role="alert" aria-live="assertive" aria-atomic="false"></div>
       <div id="alerts-polite" role="status" aria-live="polite" aria-atomic="false"></div>
     </div>
+    <div id="stop-confirm-panel" class="confirm-panel hidden"></div>
     <div id="launcher-drawer" class="drawer-panel hidden"></div>
 
     <div id="idle-view" class="idle-wrap">
@@ -4263,6 +4977,7 @@ function buildHtmlDocument(cssText, bundledJs) {
             <label for="composer-input" class="sr-only">输入留言板消息</label>
             <input id="composer-input" class="composer-input" type="text" placeholder="输入消息并 @唤醒 Worker..." autocomplete="off" />
             <button id="btn-composer-send" type="submit" class="btn btn-primary">发送</button>
+            <button id="btn-clone-swarm" type="button" class="btn btn-primary hidden" data-action="clone-swarm" title="将当前蜂群配置克隆为新草稿">克隆为新蜂群</button>
             <button id="btn-send-summary" type="button" class="btn hidden" title="将当前蜂群 Markdown 摘要发送至对话">发送摘要到对话</button>
           </form>
         </div>

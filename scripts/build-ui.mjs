@@ -1641,6 +1641,8 @@ const state = {
   loading: true,
   loadingNote: "正在连接 Magpie 蜂群看板...",
   activeSwarm: null,
+  activeRevision: null,
+  activeLastSeq: 0,
   swarms: [],
   gateway: null,
   mergeResult: null,
@@ -1655,6 +1657,11 @@ const state = {
   lastBoardFilterKey: "",
   lastRenderedBoardSeqs: [],
   lastWorkerSignature: "",
+  lastHeaderSelectKey: "",
+  lastAlertsKey: "",
+  lastDagKey: "",
+  lastFilterWorkerKey: "",
+  lastFilterKindsKey: "",
   busyAction: null,
   presetUndo: null,
   draft: {
@@ -1689,7 +1696,9 @@ const state = {
 
 let pollTimer = null;
 let elapsedTimer = null;
-let pollInFlight = false;
+let pollInFlightEpoch = null;
+let swarmEpoch = 0;
+let selectRequestSeq = 0;
 let inFlightCalls = 0;
 const toolCallQueue = [];
 let toastTimer = null;
@@ -2121,8 +2130,64 @@ function upsertSwarmSummary(swarm) {
   }
 }
 
+function resetRenderGuards() {
+  state.lastRenderedBoardKey = "";
+  state.lastRenderedSeqCount = 0;
+  state.lastBoardFilterKey = "";
+  state.lastRenderedBoardSeqs = [];
+  state.lastWorkerSignature = "";
+  state.lastHeaderSelectKey = "";
+  state.lastAlertsKey = "";
+  state.lastDagKey = "";
+  state.lastFilterWorkerKey = "";
+  state.lastFilterKindsKey = "";
+}
+
+function computeLastBoardSeq(board) {
+  if (!Array.isArray(board) || board.length === 0) return 0;
+  let maxSeq = 0;
+  for (const m of board) {
+    const seq = Number(m && m.seq) || 0;
+    if (seq > maxSeq) maxSeq = seq;
+  }
+  return maxSeq;
+}
+
+function mergeBoardEntries(existingBoard, deltaEntries) {
+  const merged = Array.isArray(existingBoard) ? existingBoard.slice() : [];
+  if (!Array.isArray(deltaEntries) || deltaEntries.length === 0) {
+    return merged;
+  }
+  const seen = new Set();
+  for (const m of merged) {
+    if (m && m.seq != null) seen.add(m.seq);
+  }
+  for (const entry of deltaEntries) {
+    if (!entry || seen.has(entry.seq)) continue;
+    seen.add(entry.seq);
+    merged.push(entry);
+  }
+  merged.sort((a, b) => (Number(a && a.seq) || 0) - (Number(b && b.seq) || 0));
+  return merged;
+}
+
 function applyStructuredData(data) {
   if (!data || typeof data !== "object") return;
+  if (data.unchanged === true) {
+    if (
+      state.activeSwarm &&
+      (!data.swarmId || data.swarmId === state.activeSwarm.swarmId)
+    ) {
+      if (data.updatedAt) state.activeSwarm.updatedAt = data.updatedAt;
+      if (Number.isInteger(data.revision)) state.activeRevision = data.revision;
+      if (data.status && data.status !== state.activeSwarm.status) {
+        state.activeSwarm.status = data.status;
+        syncTimers();
+      }
+    }
+    return;
+  }
+
   state.loading = false;
   state.errorBanner = null;
 
@@ -2138,19 +2203,34 @@ function applyStructuredData(data) {
   if (Object.prototype.hasOwnProperty.call(data, "mergeResult") && data.mergeResult) {
     state.mergeResult = data.mergeResult;
   }
-  if (data.swarm && typeof data.swarm === "object" && data.swarm.swarmId) {
+  if (data.delta === true && data.swarm && typeof data.swarm === "object" && data.swarm.swarmId) {
+    if (state.activeSwarm && state.activeSwarm.swarmId === data.swarm.swarmId) {
+      const mergedBoard = mergeBoardEntries(state.activeSwarm.board, data.swarm.boardDelta);
+      const nextSwarm = Object.assign({}, state.activeSwarm, data.swarm, {
+        board: mergedBoard,
+      });
+      delete nextSwarm.boardDelta;
+      state.activeSwarm = nextSwarm;
+      state.activeRevision = Number.isInteger(nextSwarm.revision)
+        ? nextSwarm.revision
+        : state.activeRevision;
+      state.activeLastSeq = computeLastBoardSeq(mergedBoard);
+      upsertSwarmSummary(nextSwarm);
+    }
+  } else if (data.swarm && typeof data.swarm === "object" && data.swarm.swarmId) {
     const switching =
       !state.activeSwarm || state.activeSwarm.swarmId !== data.swarm.swarmId;
     state.activeSwarm = data.swarm;
+    state.activeRevision = Number.isInteger(data.swarm.revision)
+      ? data.swarm.revision
+      : null;
+    state.activeLastSeq = computeLastBoardSeq(data.swarm.board);
     if (switching) {
+      swarmEpoch++;
       state.filterWorker = "all";
       state.filterKind = "all";
       state.mergeResult = null;
-      state.lastRenderedBoardKey = "";
-      state.lastRenderedSeqCount = 0;
-      state.lastBoardFilterKey = "";
-      state.lastRenderedBoardSeqs = [];
-      state.lastWorkerSignature = "";
+      resetRenderGuards();
     }
     upsertSwarmSummary(data.swarm);
   }
@@ -2241,23 +2321,52 @@ function updateElapsedDomOnly() {
 
 async function pollActiveSwarm() {
   if (
-    pollInFlight ||
+    pollInFlightEpoch === swarmEpoch ||
     document.hidden ||
     !state.activeSwarm ||
     state.activeSwarm.status !== "running"
   ) {
     return;
   }
+  const requestEpoch = swarmEpoch;
   const swarmId = state.activeSwarm.swarmId;
-  pollInFlight = true;
+  const pollArgs = { swarmId };
+  if (Number.isInteger(state.activeRevision)) {
+    pollArgs.sinceRevision = state.activeRevision;
+    pollArgs.sinceSeq = Number.isInteger(state.activeLastSeq) ? state.activeLastSeq : 0;
+  }
+  pollInFlightEpoch = requestEpoch;
   try {
     const res = await callServerToolSafe(
       "magpie_ui_get_swarm",
-      { swarmId },
+      pollArgs,
       { isPoll: true }
     );
-    if (!res) return;
-    if (res.structuredContent && res.structuredContent.swarm) {
+    if (!res || !res.structuredContent) return;
+    if (requestEpoch !== swarmEpoch || !state.activeSwarm || state.activeSwarm.swarmId !== swarmId) {
+      return;
+    }
+    if (res.structuredContent.unchanged === true) {
+      if (
+        !res.structuredContent.swarmId ||
+        res.structuredContent.swarmId === swarmId
+      ) {
+        if (res.structuredContent.updatedAt) {
+          state.activeSwarm.updatedAt = res.structuredContent.updatedAt;
+        }
+        if (Number.isInteger(res.structuredContent.revision)) {
+          state.activeRevision = res.structuredContent.revision;
+        }
+      }
+      return;
+    }
+    if (res.structuredContent.swarm) {
+      if (
+        res.structuredContent.swarm.swarmId &&
+        res.structuredContent.swarm.swarmId !== swarmId
+      ) {
+        return;
+      }
       const prevStatus = state.activeSwarm ? state.activeSwarm.status : null;
       applyStructuredData(res.structuredContent);
       if (prevStatus === "running" && state.activeSwarm.status !== "running") {
@@ -2268,7 +2377,9 @@ async function pollActiveSwarm() {
   } catch (_) {
     // Transient poll error: keep UI responsive, next tick retries while running
   } finally {
-    pollInFlight = false;
+    if (pollInFlightEpoch === requestEpoch) {
+      pollInFlightEpoch = null;
+    }
   }
 }
 
@@ -2300,18 +2411,29 @@ async function refreshSwarmsList(opts) {
 }
 
 async function selectSwarm(swarmId) {
+  const requestEpoch = ++swarmEpoch;
+  const mySelectSeq = ++selectRequestSeq;
   if (!swarmId) {
     state.activeSwarm = null;
+    state.activeRevision = null;
+    state.activeLastSeq = 0;
     state.drawerOpen = false;
     state.mergeResult = null;
+    state.busyAction = null;
+    resetRenderGuards();
     syncTimers();
     renderAll();
     return;
+  }
+  if (!state.activeSwarm || state.activeSwarm.swarmId !== swarmId) {
+    state.activeRevision = null;
+    state.activeLastSeq = 0;
   }
   state.busyAction = "load";
   renderHeader();
   try {
     const res = await callServerToolSafe("magpie_ui_get_swarm", { swarmId });
+    if (requestEpoch !== swarmEpoch) return;
     if (res && res.isError) {
       showToast(extractTextFromResult(res) || "无法加载该蜂群", "danger");
       return;
@@ -2320,91 +2442,135 @@ async function selectSwarm(swarmId) {
       applyStructuredData(res.structuredContent);
     }
   } catch (err) {
+    if (requestEpoch !== swarmEpoch) return;
     showToast("加载蜂群失败：" + err.message, "danger");
   } finally {
-    state.busyAction = null;
-    renderHeader();
+    if (mySelectSeq === selectRequestSeq && state.busyAction === "load") {
+      state.busyAction = null;
+      renderHeader();
+    }
   }
 }
 
 async function handleRefreshClick() {
+  const requestEpoch = swarmEpoch;
+  const targetSwarmId = state.activeSwarm && state.activeSwarm.swarmId;
   state.busyAction = "refresh";
   renderHeader();
   try {
-    if (state.activeSwarm && state.activeSwarm.swarmId) {
+    if (targetSwarmId) {
       const res = await callServerToolSafe("magpie_ui_get_swarm", {
-        swarmId: state.activeSwarm.swarmId,
+        swarmId: targetSwarmId,
       });
-      if (res && res.structuredContent) {
+      if (
+        requestEpoch === swarmEpoch &&
+        res &&
+        res.structuredContent &&
+        (!res.structuredContent.swarm ||
+          !res.structuredContent.swarm.swarmId ||
+          res.structuredContent.swarm.swarmId === targetSwarmId)
+      ) {
         applyStructuredData(res.structuredContent);
       }
     }
     await refreshSwarmsList({ silent: true });
   } catch (err) {
-    showToast("刷新失败：" + err.message, "danger");
+    if (requestEpoch === swarmEpoch) {
+      showToast("刷新失败：" + err.message, "danger");
+    }
   } finally {
-    state.busyAction = null;
-    renderHeader();
+    if (requestEpoch === swarmEpoch && state.busyAction === "refresh") {
+      state.busyAction = null;
+      renderHeader();
+    }
   }
 }
 
 async function handleStopSwarm() {
   if (!state.activeSwarm) return;
+  const requestEpoch = swarmEpoch;
+  const targetSwarmId = state.activeSwarm.swarmId;
   state.busyAction = "stop";
   renderHeader();
   try {
     const res = await callServerToolSafe("magpie_ui_stop_swarm", {
-      swarmId: state.activeSwarm.swarmId,
+      swarmId: targetSwarmId,
     });
     if (res && res.isError) {
-      showToast(extractTextFromResult(res) || "停止蜂群失败", "danger");
+      if (requestEpoch === swarmEpoch) {
+        showToast(extractTextFromResult(res) || "停止蜂群失败", "danger");
+      }
       return;
     }
     if (res && res.structuredContent) {
-      applyStructuredData(res.structuredContent);
-      showToast("已停止蜂群。", "info");
+      if (requestEpoch === swarmEpoch) {
+        applyStructuredData(res.structuredContent);
+        showToast("已停止蜂群。", "info");
+      } else if (res.structuredContent.swarm) {
+        upsertSwarmSummary(res.structuredContent.swarm);
+        renderHeader();
+      }
     }
   } catch (err) {
-    showToast("停止蜂群失败：" + err.message, "danger");
+    if (requestEpoch === swarmEpoch) {
+      showToast("停止蜂群失败：" + err.message, "danger");
+    }
   } finally {
-    state.busyAction = null;
-    renderHeader();
+    if (requestEpoch === swarmEpoch && state.busyAction === "stop") {
+      state.busyAction = null;
+      renderHeader();
+    }
   }
 }
 
 async function handleMergeWorktrees() {
   if (!state.activeSwarm) return;
+  const requestEpoch = swarmEpoch;
+  const targetSwarmId = state.activeSwarm.swarmId;
   state.busyAction = "merge";
   renderHeader();
   try {
     const res = await callServerToolSafe("magpie_ui_merge_worktrees", {
-      swarmId: state.activeSwarm.swarmId,
+      swarmId: targetSwarmId,
     });
     if (res && res.isError) {
-      showToast(extractTextFromResult(res) || "合并工作树失败", "danger");
+      if (requestEpoch === swarmEpoch) {
+        showToast(extractTextFromResult(res) || "合并工作树失败", "danger");
+      }
       return;
     }
     if (res && res.structuredContent) {
-      applyStructuredData(res.structuredContent);
-      const mr = res.structuredContent.mergeResult;
-      if (mr && mr.ok) {
-        const count = Array.isArray(mr.filesApplied) ? mr.filesApplied.length : 0;
-        showToast("工作树合并成功（已应用 " + count + " 个文件）。", "success");
-      } else {
-        showToast("合并存在冲突，请查看上方提示横幅。", "danger");
+      if (requestEpoch === swarmEpoch) {
+        applyStructuredData(res.structuredContent);
+        const mr = res.structuredContent.mergeResult;
+        if (mr && mr.ok) {
+          const count = Array.isArray(mr.filesApplied) ? mr.filesApplied.length : 0;
+          showToast("工作树合并成功（已应用 " + count + " 个文件）。", "success");
+        } else {
+          showToast("合并存在冲突，请查看上方提示横幅。", "danger");
+        }
+      } else if (res.structuredContent.swarm) {
+        upsertSwarmSummary(res.structuredContent.swarm);
+        renderHeader();
       }
     }
   } catch (err) {
-    showToast("合并工作树失败：" + err.message, "danger");
+    if (requestEpoch === swarmEpoch) {
+      showToast("合并工作树失败：" + err.message, "danger");
+    }
   } finally {
-    state.busyAction = null;
-    renderHeader();
+    if (requestEpoch === swarmEpoch && state.busyAction === "merge") {
+      state.busyAction = null;
+      renderHeader();
+    }
   }
 }
 
 async function handleSendMessage(e) {
   if (e) e.preventDefault();
   if (!state.activeSwarm) return;
+  const requestEpoch = swarmEpoch;
+  const targetSwarmId = state.activeSwarm.swarmId;
   const input = document.getElementById("composer-input");
   const targetEl = document.getElementById("composer-target");
   const kindEl = document.getElementById("composer-kind");
@@ -2418,25 +2584,36 @@ async function handleSendMessage(e) {
   updateComposerDisabled();
   try {
     const res = await callServerToolSafe("magpie_ui_post_message", {
-      swarmId: state.activeSwarm.swarmId,
+      swarmId: targetSwarmId,
       to: [target],
       kind,
       text,
     });
     if (res && res.isError) {
-      showToast(extractTextFromResult(res) || "发送消息失败", "danger");
+      if (requestEpoch === swarmEpoch) {
+        showToast(extractTextFromResult(res) || "发送消息失败", "danger");
+      }
       return;
     }
-    if (input) input.value = "";
+    if (requestEpoch === swarmEpoch && input) input.value = "";
     if (res && res.structuredContent) {
-      applyStructuredData(res.structuredContent);
-      showToast("已发送至 " + target, "success");
+      if (requestEpoch === swarmEpoch) {
+        applyStructuredData(res.structuredContent);
+        showToast("已发送至 " + target, "success");
+      } else if (res.structuredContent.swarm) {
+        upsertSwarmSummary(res.structuredContent.swarm);
+        renderHeader();
+      }
     }
   } catch (err) {
-    showToast("发送失败：" + err.message, "danger");
+    if (requestEpoch === swarmEpoch) {
+      showToast("发送失败：" + err.message, "danger");
+    }
   } finally {
-    state.busyAction = null;
-    updateComposerDisabled();
+    if (requestEpoch === swarmEpoch && state.busyAction === "send") {
+      state.busyAction = null;
+      updateComposerDisabled();
+    }
   }
 }
 
@@ -2929,20 +3106,37 @@ function renderHeader() {
   const select = document.getElementById("swarm-select");
   if (select) {
     const prevVal = sw ? String(sw.swarmId || "") : "";
-    const items = [
-      { value: "", label: "概览 / 全部蜂群（" + state.swarms.length + "）" },
-    ];
-    for (const item of state.swarms) {
-      const id = String(item.swarmId || "");
-      const label =
-        (item.title || id) +
-        " [" +
-        formatStatusLabel(item.status) +
-        (item.workerCount != null ? " " + (item.doneCount || 0) + "/" + item.workerCount : "") +
-        "]";
-      items.push({ value: id, label });
+    const selectKey =
+      prevVal +
+      "|" +
+      state.swarms
+        .map((item) =>
+          [
+            item.swarmId || "",
+            item.title || "",
+            item.status || "",
+            item.doneCount ?? "",
+            item.workerCount ?? "",
+          ].join(":")
+        )
+        .join(",");
+    if (selectKey !== state.lastHeaderSelectKey) {
+      state.lastHeaderSelectKey = selectKey;
+      const items = [
+        { value: "", label: "概览 / 全部蜂群（" + state.swarms.length + "）" },
+      ];
+      for (const item of state.swarms) {
+        const id = String(item.swarmId || "");
+        const label =
+          (item.title || id) +
+          " [" +
+          formatStatusLabel(item.status) +
+          (item.workerCount != null ? " " + (item.doneCount || 0) + "/" + item.workerCount : "") +
+          "]";
+        items.push({ value: id, label });
+      }
+      reconcileSelectOptions(select, items, prevVal);
     }
-    reconcileSelectOptions(select, items, prevVal);
   }
 
   const statusLive = document.getElementById("header-status-live");
@@ -2980,10 +3174,15 @@ function renderHeader() {
   }
   if (elapsedEl) {
     if (sw) {
-      elapsedEl.textContent = formatDuration(getSwarmElapsedMs(sw));
+      const elapsedText = formatDuration(getSwarmElapsedMs(sw));
+      if (elapsedEl.textContent !== elapsedText) {
+        elapsedEl.textContent = elapsedText;
+      }
       elapsedEl.classList.remove("hidden");
     } else {
-      elapsedEl.textContent = "";
+      if (elapsedEl.textContent !== "") {
+        elapsedEl.textContent = "";
+      }
       elapsedEl.classList.add("hidden");
     }
   }
@@ -3032,6 +3231,42 @@ function renderAlertsAndTelemetry() {
   const politeParts = [];
   const sw = state.activeSwarm;
 
+  const workers = sw && Array.isArray(sw.workers) ? sw.workers : [];
+  let totalPrompt = 0;
+  let totalComp = 0;
+  let totalSteps = 0;
+  let doneCount = 0;
+  for (const w of workers) {
+    if (w.status === "done") doneCount += 1;
+    totalSteps += Number(w.stepsExecuted) || 0;
+    if (w.tokens) {
+      totalPrompt += Number(w.tokens.prompt) || 0;
+      totalComp += Number(w.tokens.completion) || 0;
+    }
+  }
+  const boardLen = sw && Array.isArray(sw.board) ? sw.board.length : 0;
+  const overlaps = sw ? normalizeOverlaps(sw.overlappingFiles) : [];
+  const mergeObj = sw ? state.mergeResult || sw.worktreeMergeSummary : null;
+  const alertsKey = JSON.stringify([
+    Boolean(state.loading && !sw),
+    state.loading && !sw ? state.loadingNote || "" : "",
+    state.errorBanner || "",
+    sw ? sw.swarmId : "",
+    sw ? sw.workspaceRoot || "" : "",
+    doneCount,
+    workers.length,
+    totalSteps,
+    totalPrompt,
+    totalComp,
+    boardLen,
+    sw ? hasIsolatedWorktrees(sw) : false,
+    sw ? isWorktreeMergedCleanly(sw) : false,
+    overlaps,
+    mergeObj || null,
+  ]);
+  if (alertsKey === state.lastAlertsKey) return;
+  state.lastAlertsKey = alertsKey;
+
   if (state.loading && !sw) {
     politeParts.push(
       renderBannerHtml("info", escapeHtml(state.loadingNote || "加载中..."))
@@ -3049,21 +3284,6 @@ function renderAlertsAndTelemetry() {
   }
 
   if (sw) {
-    const workers = Array.isArray(sw.workers) ? sw.workers : [];
-    let totalPrompt = 0;
-    let totalComp = 0;
-    let totalSteps = 0;
-    let doneCount = 0;
-    for (const w of workers) {
-      if (w.status === "done") doneCount += 1;
-      totalSteps += Number(w.stepsExecuted) || 0;
-      if (w.tokens) {
-        totalPrompt += Number(w.tokens.prompt) || 0;
-        totalComp += Number(w.tokens.completion) || 0;
-      }
-    }
-    const boardLen = Array.isArray(sw.board) ? sw.board.length : 0;
-
     telemetryParts.push(
       '<div class="telemetry-bar">' +
         (sw.workspaceRoot
@@ -3099,7 +3319,6 @@ function renderAlertsAndTelemetry() {
         "</div>"
     );
 
-    const overlaps = normalizeOverlaps(sw.overlappingFiles);
     if (overlaps.length > 0) {
       assertiveParts.push(
         renderBannerHtml(
@@ -3109,7 +3328,6 @@ function renderAlertsAndTelemetry() {
       );
     }
 
-    const mergeObj = state.mergeResult || sw.worktreeMergeSummary;
     if (mergeObj) {
       if (typeof mergeObj === "string") {
         politeParts.push(
@@ -3485,6 +3703,35 @@ function renderDagLanes() {
 
   const sw = state.activeSwarm;
   const workers = sw && Array.isArray(sw.workers) ? sw.workers : [];
+  const mergedClean = isWorktreeMergedCleanly(sw);
+  const dagKey = JSON.stringify([
+    sw ? sw.swarmId : "",
+    sw ? sw.workspaceRoot || "" : "",
+    mergedClean,
+    Array.from(state.expandedWorkers).sort(),
+    workers.map((w) => [
+      w.name,
+      w.role,
+      w.model,
+      w.phase,
+      w.status,
+      w.dependsOn,
+      w.stepsExecuted,
+      w.wakeups,
+      w.tokens ? w.tokens.prompt : 0,
+      w.tokens ? w.tokens.completion : 0,
+      w.filesRead,
+      w.filesModified,
+      w.verifyResult,
+      Boolean(w.isolatedWorktree),
+      w.worktreePath || "",
+      w.error || "",
+      w.lastSummary || "",
+    ]),
+  ]);
+  if (dagKey === state.lastDagKey) return;
+  state.lastDagKey = dagKey;
+
   if (countEl) {
     const done = workers.filter((w) => w.status === "done").length;
     setTextIfChanged(countEl, "已完成 " + done + "/" + workers.length);
@@ -3521,7 +3768,6 @@ function renderDagLanes() {
     phaseMap.get(p).push(w);
   }
   const phases = Array.from(phaseMap.keys()).sort((a, b) => a - b);
-  const mergedClean = isWorktreeMergedCleanly(sw);
 
   // Index existing phase sections, arrows, and worker cards across the container
   const existingPhases = new Map();
@@ -3664,54 +3910,65 @@ function renderBoardFilters() {
     for (const w of workers) {
       if (w && w.name && !names.includes(w.name)) names.push(w.name);
     }
-    const items = [{ value: "all", label: "全部成员" }];
-    for (const n of names) {
-      items.push({ value: String(n), label: "@" + String(n) });
+    const workerFilterKey =
+      sw.swarmId + "|" + (state.filterWorker || "all") + "|" + names.join(",");
+    if (workerFilterKey !== state.lastFilterWorkerKey) {
+      state.lastFilterWorkerKey = workerFilterKey;
+      const items = [{ value: "all", label: "全部成员" }];
+      for (const n of names) {
+        items.push({ value: String(n), label: "@" + String(n) });
+      }
+      reconcileSelectOptions(workerSelect, items, state.filterWorker || "all");
     }
-    reconcileSelectOptions(workerSelect, items, state.filterWorker || "all");
   }
 
   if (kindWrap) {
-    const kinds = [
-      { id: "all", label: "全部类型" },
-      { id: "brief", label: "任务指派" },
-      { id: "message", label: "消息" },
-      { id: "handoff", label: "交接" },
-      { id: "review", label: "审查" },
-      { id: "fix_request", label: "返工要求" },
-      { id: "done", label: "完成" },
-      { id: "system", label: "系统" },
-    ];
-    const existingByKind = new Map();
-    for (const child of Array.from(kindWrap.children)) {
-      const kindKey = child.getAttribute("data-kind");
-      if (kindKey != null && !existingByKind.has(kindKey)) {
-        existingByKind.set(kindKey, child);
+    const kindFilterKey = String(state.filterKind);
+    if (kindFilterKey !== state.lastFilterKindsKey) {
+      state.lastFilterKindsKey = kindFilterKey;
+      const kinds = [
+        { id: "all", label: "全部类型" },
+        { id: "brief", label: "任务指派" },
+        { id: "message", label: "消息" },
+        { id: "handoff", label: "交接" },
+        { id: "review", label: "审查" },
+        { id: "fix_request", label: "返工要求" },
+        { id: "done", label: "完成" },
+        { id: "system", label: "系统" },
+      ];
+      const existingByKind = new Map();
+      for (const child of Array.from(kindWrap.children)) {
+        const kindKey = child.getAttribute("data-kind");
+        if (kindKey != null && !existingByKind.has(kindKey)) {
+          existingByKind.set(kindKey, child);
+        }
       }
-    }
-    const desiredChips = [];
-    for (const k of kinds) {
-      let btn = existingByKind.get(k.id);
-      if (!btn || btn.tagName !== "BUTTON") {
-        btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "chip-toggle";
-        btn.setAttribute("data-action", "filter-kind");
-        btn.setAttribute("data-kind", k.id);
+      const desiredChips = [];
+      for (const k of kinds) {
+        let btn = existingByKind.get(k.id);
+        if (!btn || btn.tagName !== "BUTTON") {
+          btn = document.createElement("button");
+          btn.type = "button";
+          btn.className = "chip-toggle";
+          btn.setAttribute("data-action", "filter-kind");
+          btn.setAttribute("data-kind", k.id);
+        }
+        setTextIfChanged(btn, k.label);
+        const isActive = state.filterKind === k.id;
+        btn.classList.toggle("active", isActive);
+        setAttrIfChanged(btn, "aria-pressed", isActive ? "true" : "false");
+        desiredChips.push(btn);
       }
-      setTextIfChanged(btn, k.label);
-      const isActive = state.filterKind === k.id;
-      btn.classList.toggle("active", isActive);
-      setAttrIfChanged(btn, "aria-pressed", isActive ? "true" : "false");
-      desiredChips.push(btn);
+      syncChildOrder(kindWrap, desiredChips);
     }
-    syncChildOrder(kindWrap, desiredChips);
   }
 
   syncWorkerFilterButtons();
 
   const autoEl = document.getElementById("chk-autoscroll");
-  if (autoEl) autoEl.checked = state.autoScroll;
+  if (autoEl && autoEl.checked !== state.autoScroll) {
+    autoEl.checked = state.autoScroll;
+  }
 }
 
 function renderBoardFeed() {
@@ -3741,10 +3998,12 @@ function renderBoardFeed() {
         : filtered.length + "/" + board.length + " 条消息";
   }
 
+  const firstSeq = filtered.length ? filtered[0].seq : 0;
   const lastSeq = filtered.length ? filtered[filtered.length - 1].seq : 0;
   const filterKey =
     state.activeSwarm.swarmId + "|" + state.filterWorker + "|" + state.filterKind;
-  const renderKey = filterKey + "|" + filtered.length + "|" + lastSeq;
+  const renderKey =
+    filterKey + "|" + filtered.length + "|" + firstSeq + "|" + lastSeq;
 
   if (renderKey === state.lastRenderedBoardKey) return;
   const hadNewMessages = filtered.length > state.lastRenderedSeqCount;

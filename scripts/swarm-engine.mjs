@@ -372,6 +372,8 @@ function buildWorkerSnapshots(runtime) {
     status: w.status,
     isolatedWorktree: Boolean(w.isolatedWorktree),
     worktreePath: w.worktreePath || null,
+    branch: w.branch || null,
+    baseCommit: w.baseCommit || null,
     stepsExecuted: w.stepsExecuted,
     wakeups: w.wakeups,
     filesRead: [...w.filesRead],

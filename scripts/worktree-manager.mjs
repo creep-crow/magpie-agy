@@ -427,6 +427,21 @@ export async function getWorktreeSummary(worktreePath, baseCommit = null) {
   return { modifiedFiles, diffStat };
 }
 
+async function resolveFallbackBaseCommit(repoRoot, absWorktree, getRepoHead) {
+  try {
+    const repoHead = await getRepoHead();
+    if (!repoHead) return null;
+    const { stdout: wtHeadOut } = await runGit(["rev-parse", "HEAD"], absWorktree);
+    const wtHead = wtHeadOut.trim();
+    if (!wtHead) return null;
+    if (wtHead === repoHead) return repoHead;
+    const { stdout: mergeBaseOut } = await runGit(["merge-base", repoHead, wtHead], repoRoot);
+    return mergeBaseOut.trim() || null;
+  } catch {
+    return null;
+  }
+}
+
 /**
  * Inspects all worker worktrees for modified/added/deleted/untracked files, checks for
  * cross-worker overlaps and dirty main working tree conflicts BEFORE modifying workspaceRoot,
@@ -449,6 +464,16 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
   );
   const mainDirtyFiles = new Set(parsePorcelainZ(mainStatusRes.stdout).keys());
 
+  let repoHeadPromise = null;
+  const getRepoHead = () => {
+    if (!repoHeadPromise) {
+      repoHeadPromise = runGit(["rev-parse", "HEAD"], repoRoot)
+        .then(({ stdout }) => stdout.trim() || null)
+        .catch(() => null);
+    }
+    return repoHeadPromise;
+  };
+
   // 2. Collect changes per worker worktree (bounded concurrency, deterministic input order)
   const rawWorkers = Array.isArray(workers) ? workers : [];
   const collected = await mapWithConcurrency(rawWorkers, DEFAULT_WORKTREE_CONCURRENCY, async (w) => {
@@ -460,7 +485,10 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
       return null;
     }
     const workerName = String(w.name || path.basename(absWt));
-    const { changes, blocked } = await collectWorktreeChanges(absWt, w.baseCommit || null);
+    const explicitBase = typeof w.baseCommit === "string" ? w.baseCommit.trim() : "";
+    const effectiveBaseCommit =
+      explicitBase || (await resolveFallbackBaseCommit(repoRoot, absWt, getRepoHead));
+    const { changes, blocked } = await collectWorktreeChanges(absWt, effectiveBaseCommit);
     return {
       name: workerName,
       worktreePath: absWt,

@@ -222,9 +222,100 @@ const DEFAULT_OPTIONAL_METADATA_FIELDS = [
   "filesModified",
   "activatedGlobRules",
   "protocolsUsed",
-  "injectedSeedFiles",
-  "usage"
+  "injectedSeedFiles"
 ];
+
+const USAGE_ZERO_DEFAULT_FIELDS = [
+  "cachedTokens",
+  "cacheWriteTokens",
+  "reasoningTokens",
+  "missingUsageCalls",
+  "reportedUsageCalls",
+  "promptTokens",
+  "completionTokens",
+  "totalTokens"
+];
+
+const FAILED_ATTEMPT_ZERO_DEFAULT_FIELDS = [
+  "attempts",
+  "promptTokens",
+  "completionTokens",
+  "totalTokens",
+  "cachedTokens",
+  "cacheWriteTokens",
+  "reasoningTokens",
+  "missingUsageCalls"
+];
+
+/**
+ * Losslessly compacts `payload.usage` when needed to satisfy `maxBytes` by omitting
+ * only default zero/null fields that `createUsageAccumulator` reconstructs identically.
+ * Never drops non-zero counters or non-null `estimatedCostUsd`.
+ */
+function compactUsageLosslessly(payload, maxBytes) {
+  if (!payload || !payload.usage || typeof payload.usage !== "object" || Array.isArray(payload.usage)) {
+    return false;
+  }
+  const origBytes = serializedUtf8Bytes(payload.usage);
+  const compacted = { ...payload.usage };
+
+  // Pass 1: Compact failedAttemptUsage by stripping only zero/null defaults (or omitting if all zero/null).
+  if (
+    compacted.failedAttemptUsage &&
+    typeof compacted.failedAttemptUsage === "object" &&
+    !Array.isArray(compacted.failedAttemptUsage)
+  ) {
+    const f = { ...compacted.failedAttemptUsage };
+    for (const key of FAILED_ATTEMPT_ZERO_DEFAULT_FIELDS) {
+      if (f[key] === 0) {
+        delete f[key];
+      }
+    }
+    if (f.estimatedCostUsd === null || f.estimatedCostUsd === undefined) {
+      delete f.estimatedCostUsd;
+    }
+    if (Object.keys(f).length === 0) {
+      delete compacted.failedAttemptUsage;
+    } else {
+      compacted.failedAttemptUsage = f;
+    }
+    payload.usage = compacted;
+    if (serializedPrettyJsonBytes(payload) <= maxBytes) {
+      return serializedUtf8Bytes(payload.usage) < origBytes;
+    }
+  }
+
+  // Pass 2: Omit zero/null default top-level usage fields (never non-zero values).
+  for (const key of USAGE_ZERO_DEFAULT_FIELDS) {
+    if (compacted[key] === 0) {
+      delete compacted[key];
+    }
+  }
+  if (compacted.estimatedCostUsd === null || compacted.estimatedCostUsd === undefined) {
+    delete compacted.estimatedCostUsd;
+  }
+  payload.usage = compacted;
+  if (serializedPrettyJsonBytes(payload) <= maxBytes) {
+    return serializedUtf8Bytes(payload.usage) < origBytes;
+  }
+
+  // Pass 3: Omit derivable totalTokens only when it equals promptTokens + completionTokens.
+  const prompt = Number(compacted.promptTokens || 0);
+  const completion = Number(compacted.completionTokens || 0);
+  if (typeof compacted.totalTokens === "number" && compacted.totalTokens === prompt + completion) {
+    delete compacted.totalTokens;
+  }
+  if (compacted.failedAttemptUsage && typeof compacted.failedAttemptUsage === "object") {
+    const f = compacted.failedAttemptUsage;
+    const fPrompt = Number(f.promptTokens || 0);
+    const fCompletion = Number(f.completionTokens || 0);
+    if (typeof f.totalTokens === "number" && f.totalTokens === fPrompt + fCompletion) {
+      delete f.totalTokens;
+    }
+  }
+  payload.usage = compacted;
+  return serializedUtf8Bytes(payload.usage) < origBytes;
+}
 
 function shrinkStringFieldToFit(payload, fieldName, maxBytes, suffix = "...") {
   if (!payload || typeof payload[fieldName] !== "string" || payload[fieldName].length === 0) {
@@ -514,6 +605,15 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
         truncated = true;
         trimmedFieldsSet.add(field);
       }
+    }
+  }
+
+  // Step 6b: Losslessly compact `usage` (omitting only zero/null defaults) so cumulative
+  // usage counters and cost are never dropped during tight-budget history trimming.
+  if (serializedPrettyJsonBytes(payload) > budget && payload.usage && typeof payload.usage === "object") {
+    if (compactUsageLosslessly(payload, budget)) {
+      truncated = true;
+      trimmedFieldsSet.add("usage");
     }
   }
 

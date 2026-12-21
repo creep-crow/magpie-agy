@@ -4,7 +4,9 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { loadSavedAgent, runMagpieAgentTask } from "./agent-loop.mjs";
 import { runCostQualityEvaluation } from "./cost-quality-eval.mjs";
+import { enforcePersistedHistoryBudget, serializedPrettyJsonBytes } from "./history-budget.mjs";
 import { streamChatCompletion } from "./http-transport.mjs";
 import { askMagpieModel, estimateUsageCostUsd, invokeMagpieRaw } from "./magpie-client.mjs";
 import { MagpieMcpServer } from "./mcp-server.mjs";
@@ -653,6 +655,373 @@ test("concurrent askMagpieModel requests on the same sessionId accumulate usage 
     // Total: 0.034
     assert.equal(saved.usage.estimatedCostUsd, 0.034);
     assert.equal(saved.estimatedCostUsd, 0.034);
+  } finally {
+    server.close();
+    server.closeAllConnections?.();
+    await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("enforcePersistedHistoryBudget preserves cumulative usage losslessly under tight budgets and fails closed rather than dropping non-zero usage", () => {
+  // 1. Tight budget where full usage with all-zero defaults exceeds 1024B, but lossless compaction fits
+  const originalUsage = createUsageAccumulator({
+    promptTokens: 1500,
+    completionTokens: 300,
+    totalTokens: 1800,
+    cachedTokens: 500,
+    cacheWriteTokens: 0,
+    reasoningTokens: 70,
+    estimatedCostUsd: 0.034,
+    reportedUsageCalls: 2,
+    missingUsageCalls: 0
+  }).getSummary();
+
+  const tightPayload = {
+    agentId: "agent_usage_tight",
+    model: "openai/gpt-test",
+    provider: "openai",
+    endpoint: "chat",
+    workspaceRoot: "/tmp/ws",
+    allowWrite: false,
+    allowShell: false,
+    inheritWorkspaceRules: true,
+    createdAt: "2026-12-21T00:00:00.000Z",
+    updatedAt: "2026-12-21T00:00:00.000Z",
+    turnsExecuted: 2,
+    totalStepsExecuted: 2,
+    filesRead: [],
+    filesModified: [],
+    activatedGlobRules: [],
+    injectedSeedFiles: {},
+    protocolsUsed: ["chat"],
+    usage: { ...originalUsage, failedAttemptUsage: { ...originalUsage.failedAttemptUsage } },
+    estimatedCostUsd: originalUsage.estimatedCostUsd,
+    lastSummary: "摘".repeat(600),
+    messages: [
+      { role: "user", content: "old turn " + "A".repeat(400) },
+      { role: "assistant", content: "old reply " + "B".repeat(400) },
+      { role: "user", content: "latest" }
+    ]
+  };
+
+  const res = enforcePersistedHistoryBudget(tightPayload, 1024);
+  assert.ok(res.totalBytes <= 1024, `Expected totalBytes <= 1024, got ${res.totalBytes}`);
+  assert.equal(serializedPrettyJsonBytes(tightPayload), res.totalBytes);
+  // Re-hydrating compacted usage must be 100% lossless
+  const rehydrated = createUsageAccumulator(tightPayload.usage).getSummary();
+  assert.deepEqual(rehydrated, originalUsage);
+
+  // 2. Impossibly tight budget where required fields + non-zero usage exceed maxBytes must fail closed
+  const richUsage = createUsageAccumulator({
+    promptTokens: 1500,
+    completionTokens: 300,
+    totalTokens: 1800,
+    cachedTokens: 500,
+    cacheWriteTokens: 100,
+    reasoningTokens: 70,
+    estimatedCostUsd: 0.034,
+    reportedUsageCalls: 2,
+    missingUsageCalls: 1,
+    failedAttemptUsage: {
+      attempts: 1,
+      promptTokens: 200,
+      completionTokens: 40,
+      totalTokens: 240,
+      cachedTokens: 50,
+      cacheWriteTokens: 10,
+      reasoningTokens: 5,
+      estimatedCostUsd: 0.005,
+      missingUsageCalls: 1
+    }
+  }).getSummary();
+
+  const impossiblePayload = {
+    agentId: "agent_usage_impossible",
+    model: "openai/gpt-test",
+    provider: "openai",
+    endpoint: "chat",
+    workspaceRoot: "/" + "segment/".repeat(60),
+    usage: richUsage,
+    estimatedCostUsd: richUsage.estimatedCostUsd,
+    messages: [{ role: "user", content: "hi" }]
+  };
+
+  assert.throws(
+    () => enforcePersistedHistoryBudget(impossiblePayload, 700),
+    (err) => err instanceof RangeError && err.code === "ERR_HISTORY_BUDGET_EXCEEDED"
+  );
+});
+
+test("concurrent askMagpieModel appends with tight maxSessionHistoryBytes trim history without losing cumulative usage or exceeding budget", async () => {
+  let activeRequests = 0;
+  let releaseAll;
+  const allArrived = new Promise((resolve) => {
+    releaseAll = resolve;
+  });
+
+  const server = http.createServer(async (req, res) => {
+    if (req.url === "/v1/models" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "codex/gpt-6.2-sol",
+              owned_by: "codex",
+              native_endpoints: ["/v1/responses"],
+              service_tiers: [{ id: "priority", multiplier: 2 }],
+              pricing: {
+                prompt: 0.00001,
+                completion: 0.00002,
+                input_cache_read: 0.000002
+              }
+            }
+          ]
+        })
+      );
+      return;
+    }
+
+    const body = await readJsonBody(req);
+    const inputText = JSON.stringify(body.input || body.messages || "");
+    const match = inputText.match(/trim-req-(\d+)/);
+    const reqNum = match ? Number(match[1]) : 99;
+
+    if (reqNum <= 3) {
+      activeRequests += 1;
+      if (activeRequests >= 3) {
+        releaseAll();
+      }
+      await allArrived;
+    }
+
+    const usage = {
+      input_tokens: 1000,
+      output_tokens: 200,
+      total_tokens: 1200,
+      input_tokens_details: { cached_tokens: 400 },
+      output_tokens_details: { reasoning_tokens: 50 }
+    };
+
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(
+      `event: response.completed\ndata: ${JSON.stringify({
+        type: "response.completed",
+        response: {
+          model: "codex/gpt-6.2-sol",
+          status: "completed",
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: `reply-${reqNum}: ` + "汉".repeat(180) }]
+            }
+          ],
+          usage
+        }
+      })}\n\n`
+    );
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-concurrent-trim-usage-"));
+  const dataDir = path.join(tempRoot, "data");
+  const testEnv = {
+    ...process.env,
+    MAGPIE_BASE_URL: baseUrl,
+    MAGPIE_API_KEY: "test-key",
+    PLUGIN_DATA: dataDir,
+    MAGPIE_BRIDGE_DATA_DIR: dataDir
+  };
+  const budget = 2048;
+
+  try {
+    // Fire 3 concurrent turns whose combined payloads far exceed the 2048-byte budget
+    await Promise.all(
+      [1, 2, 3].map((idx) =>
+        askMagpieModel(
+          {
+            prompt: `trim-req-${idx}: ` + "问".repeat(180),
+            model: "codex/gpt-6.2-sol",
+            endpoint: "responses",
+            serviceTier: "priority",
+            sessionId: "sess-trim-usage",
+            maxSessionHistoryBytes: budget
+          },
+          testEnv
+        )
+      )
+    );
+
+    const primaryPath = path.join(dataDir, "sessions", "sess-trim-usage.json");
+    const backupPath = `${primaryPath}.bak`;
+    const [primaryStat, backupStat] = await Promise.all([fsp.stat(primaryPath), fsp.stat(backupPath)]);
+    assert.ok(primaryStat.size <= budget, `Expected primary <= ${budget} bytes, got ${primaryStat.size}`);
+    assert.ok(backupStat.size <= budget, `Expected backup <= ${budget} bytes, got ${backupStat.size}`);
+
+    const savedAfter3 = JSON.parse(await fsp.readFile(primaryPath, "utf8"));
+    assert.ok(savedAfter3.messages.length < 6, "Older messages must be trimmed to respect byte budget");
+    assert.ok(
+      !savedAfter3.messages.some((m) => String(m.content).includes("\uFFFD")),
+      "Trimmed UTF-8 messages must not contain replacement chars"
+    );
+
+    // Cumulative usage across all 3 turns must be 100% preserved despite message trimming
+    const usageAfter3 = createUsageAccumulator(savedAfter3.usage).getSummary();
+    assert.equal(usageAfter3.promptTokens, 3000);
+    assert.equal(usageAfter3.completionTokens, 600);
+    assert.equal(usageAfter3.totalTokens, 3600);
+    assert.equal(usageAfter3.cachedTokens, 1200);
+    assert.equal(usageAfter3.reasoningTokens, 150);
+    assert.equal(usageAfter3.reportedUsageCalls, 3);
+    // Each call: (600*0.00001 + 400*0.000002 + 200*0.00002)*2 = 0.0216 -> 3 * 0.0216 = 0.0648
+    assert.equal(usageAfter3.estimatedCostUsd, 0.0648);
+    assert.equal(savedAfter3.estimatedCostUsd, 0.0648);
+
+    // A 4th sequential turn continues accumulating on top of the preserved usage while staying <= budget
+    await askMagpieModel(
+      {
+        prompt: "trim-req-4: " + "问".repeat(180),
+        model: "codex/gpt-6.2-sol",
+        endpoint: "responses",
+        serviceTier: "priority",
+        sessionId: "sess-trim-usage",
+        maxSessionHistoryBytes: budget
+      },
+      testEnv
+    );
+
+    const statAfter4 = await fsp.stat(primaryPath);
+    assert.ok(statAfter4.size <= budget, `Expected primary <= ${budget} bytes after 4th turn, got ${statAfter4.size}`);
+    const savedAfter4 = JSON.parse(await fsp.readFile(primaryPath, "utf8"));
+    const usageAfter4 = createUsageAccumulator(savedAfter4.usage).getSummary();
+    assert.equal(usageAfter4.promptTokens, 4000);
+    assert.equal(usageAfter4.completionTokens, 800);
+    assert.equal(usageAfter4.totalTokens, 4800);
+    assert.equal(usageAfter4.cachedTokens, 1600);
+    assert.equal(usageAfter4.reasoningTokens, 200);
+    assert.equal(usageAfter4.reportedUsageCalls, 4);
+    assert.equal(usageAfter4.estimatedCostUsd, 0.0864);
+    assert.equal(savedAfter4.estimatedCostUsd, 0.0864);
+  } finally {
+    server.close();
+    server.closeAllConnections?.();
+    await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("resumed runMagpieAgentTask preserves seed deduplication, enforces maxHistoryBytes, and retains cumulative usage across trimmed turns", async () => {
+  const capturedRequests = [];
+  const server = http.createServer(async (req, res) => {
+    if (req.url === "/v1/models" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "openai/gpt-test",
+              owned_by: "openai",
+              tool_call: true,
+              pricing: {
+                prompt: 0.00001,
+                completion: 0.00002
+              }
+            }
+          ]
+        })
+      );
+      return;
+    }
+
+    const body = await readJsonBody(req);
+    capturedRequests.push(body);
+    const turnNum = capturedRequests.length;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: `cmpl_agent_trim_${turnNum}`,
+        model: "openai/gpt-test",
+        choices: [
+          {
+            index: 0,
+            message: { role: "assistant", content: `Agent reply ${turnNum}: ` + "答".repeat(350) },
+            finish_reason: "stop"
+          }
+        ],
+        usage: { prompt_tokens: 100, completion_tokens: 50, total_tokens: 150 }
+      })
+    );
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-agent-trim-usage-"));
+  const dataDir = path.join(tempRoot, "data");
+  const wsDir = path.join(tempRoot, "ws");
+  await fsp.mkdir(wsDir, { recursive: true });
+  await fsp.writeFile(path.join(wsDir, "seed.txt"), "UNIQUE_SEED_CONTENT_TOKEN\n", "utf8");
+
+  const testEnv = {
+    ...process.env,
+    PLUGIN_DATA: dataDir,
+    MAGPIE_BRIDGE_DATA_DIR: dataDir
+  };
+  const agentBudget = 2048;
+
+  try {
+    const turn1 = await runMagpieAgentTask(
+      {
+        model: "openai/gpt-test",
+        endpoint: "chat",
+        workspaceRoot: wsDir,
+        task: "Turn 1 " + "问".repeat(300),
+        seedFiles: ["seed.txt", "./seed.txt"],
+        maxHistoryBytes: agentBudget,
+        configOverrides: { baseUrl, apiKey: "test-key", stream: false }
+      },
+      testEnv
+    );
+
+    const turn2 = await runMagpieAgentTask(
+      {
+        resumeAgentId: turn1.agentId,
+        model: "openai/gpt-test",
+        endpoint: "chat",
+        workspaceRoot: wsDir,
+        task: "Turn 2 " + "问".repeat(300),
+        seedFiles: ["seed.txt"],
+        maxHistoryBytes: agentBudget,
+        configOverrides: { baseUrl, apiKey: "test-key", stream: false }
+      },
+      testEnv
+    );
+
+    // Seed deduplication preserved: turn 2 must not re-inject unchanged seed.txt
+    const turn2UserMsgs = capturedRequests[1].messages.filter((m) => m.role === "user");
+    const lastUser = turn2UserMsgs.at(-1);
+    assert.ok(!lastUser.content.includes("Additional Seed Files"), "Unchanged seed file must not be re-injected");
+
+    // On-disk agent file must respect maxHistoryBytes
+    const agentPath = path.join(dataDir, "agents", `${turn1.agentId}.json`);
+    const agentStat = await fsp.stat(agentPath);
+    assert.ok(agentStat.size <= agentBudget, `Expected agent JSON <= ${agentBudget} bytes, got ${agentStat.size}`);
+
+    // Cumulative usage across both turns must be 100% preserved
+    const saved = await loadSavedAgent(turn1.agentId, testEnv);
+    const hydratedUsage = createUsageAccumulator(saved.usage).getSummary();
+    assert.equal(hydratedUsage.promptTokens, 200);
+    assert.equal(hydratedUsage.completionTokens, 100);
+    assert.equal(hydratedUsage.totalTokens, 300);
+    assert.equal(hydratedUsage.reportedUsageCalls, 2);
+    // Each turn: 100*0.00001 + 50*0.00002 = 0.002 -> 2 turns = 0.004
+    assert.equal(hydratedUsage.estimatedCostUsd, 0.004);
+    assert.equal(turn2.usage.promptTokens, 200);
+    assert.equal(turn2.usage.completionTokens, 100);
+    assert.equal(turn2.estimatedCostUsd, 0.004);
   } finally {
     server.close();
     server.closeAllConnections?.();

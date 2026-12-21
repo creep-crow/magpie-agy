@@ -162,14 +162,9 @@ export function warmupMagpieGateway(env = process.env) {
   void refreshModelsNetwork(cfg).catch(() => {});
 }
 
-export function resolveModelSelection(requestedRaw, allowedModels, cfg) {
+export function assertNotTosBlocked(requestedRaw, cfg) {
   const candidateRaw = String(requestedRaw || cfg.defaultModel || "").trim();
-  if (!candidateRaw) {
-    if (allowedModels.length === 0) {
-      throw new Error("No external models are currently available on the Magpie gateway.");
-    }
-    return { modelId: allowedModels[0].id, meta: allowedModels[0], matchKind: "first-available" };
-  }
+  if (!candidateRaw) return;
 
   if (isTosBlockedModel(candidateRaw, cfg.tosBlockedProviders)) {
     throw new Error(
@@ -180,11 +175,26 @@ export function resolveModelSelection(requestedRaw, allowedModels, cfg) {
   const lower = candidateRaw.toLowerCase();
   const aliased = cfg.aliases?.[lower];
   const target = aliased ? String(aliased).trim() : candidateRaw;
-  const targetLower = target.toLowerCase();
-
   if (isTosBlockedModel(target, cfg.tosBlockedProviders)) {
     throw new Error(`Refused aliased model "${target}" due to Antigravity ToS protection policy.`);
   }
+}
+
+export function resolveModelSelection(requestedRaw, allowedModels, cfg) {
+  const candidateRaw = String(requestedRaw || cfg.defaultModel || "").trim();
+  if (!candidateRaw) {
+    if (allowedModels.length === 0) {
+      throw new Error("No external models are currently available on the Magpie gateway.");
+    }
+    return { modelId: allowedModels[0].id, meta: allowedModels[0], matchKind: "first-available" };
+  }
+
+  assertNotTosBlocked(candidateRaw, cfg);
+
+  const lower = candidateRaw.toLowerCase();
+  const aliased = cfg.aliases?.[lower];
+  const target = aliased ? String(aliased).trim() : candidateRaw;
+  const targetLower = target.toLowerCase();
 
   const exact = allowedModels.find((m) => m.id.toLowerCase() === targetLower);
   if (exact) {
@@ -769,6 +779,7 @@ export async function invokeMagpieRaw(options) {
 
 export async function askMagpieModel(params = {}, env = process.env) {
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
+  assertNotTosBlocked(params.model, cfg);
 
   const [modelsData, preloadedFiles, priorHistory] = await Promise.all([
     fetchMagpieModels({ config: cfg }),

@@ -19,6 +19,7 @@ import {
   warmupMagpieGateway
 } from "./magpie-client.mjs";
 import {
+  assertOptionalBoolean,
   clearSavedAgent,
   listSavedAgents,
   runMagpieAgentTask
@@ -96,7 +97,7 @@ function normalizeRecipients(rawTo) {
 
 function normalizeWorkerDefinitions(rawWorkers) {
   const workers = normalizeObjectArrayArg(rawWorkers, "workers");
-  return workers.map((w) => {
+  return workers.map((w, idx) => {
     if (!w || typeof w !== "object") {
       throw new Error("Each worker entry must be an object with 'name' and 'task'.");
     }
@@ -104,13 +105,18 @@ function normalizeWorkerDefinitions(rawWorkers) {
       name: String(w.name || "").trim(),
       task: String(w.task || "").trim()
     };
+    const workerLabel = out.name || `worker-${idx + 1}`;
     if (w.role !== undefined) out.role = String(w.role).trim();
     if (w.model !== undefined) out.model = w.model;
     if (w.dependsOn !== undefined) out.dependsOn = normalizeStringArrayArg(w.dependsOn);
     if (w.workspaceRoot !== undefined) out.workspaceRoot = w.workspaceRoot;
     if (w.seedFiles !== undefined) out.seedFiles = normalizeStringArrayArg(w.seedFiles);
-    if (w.allowWrite !== undefined) out.allowWrite = Boolean(w.allowWrite);
-    if (w.allowShell !== undefined) out.allowShell = Boolean(w.allowShell);
+    if (w.allowWrite !== undefined) {
+      out.allowWrite = assertOptionalBoolean(w.allowWrite, "allowWrite", `Worker "${workerLabel}"`);
+    }
+    if (w.allowShell !== undefined) {
+      out.allowShell = assertOptionalBoolean(w.allowShell, "allowShell", `Worker "${workerLabel}"`);
+    }
     if (w.isolatedWorktree !== undefined) out.isolatedWorktree = Boolean(w.isolatedWorktree);
     if (w.verifyCommand !== undefined) out.verifyCommand = w.verifyCommand;
     if (w.maxSteps !== undefined) out.maxSteps = Number(w.maxSteps);
@@ -122,6 +128,26 @@ function normalizeWorkerDefinitions(rawWorkers) {
     if (w.system !== undefined) out.system = w.system;
     return out;
   });
+}
+
+function assertVerifyCommandAllowedForSwarm(allowShell, verifyCommand, workers) {
+  const topAllowShell = assertOptionalBoolean(allowShell, "allowShell") ?? false;
+  const topVerify = typeof verifyCommand === "string" ? verifyCommand.trim() : "";
+  if (topVerify && !topAllowShell) {
+    throw new Error("'verifyCommand' requires 'allowShell: true'.");
+  }
+  for (let i = 0; i < workers.length; i++) {
+    const w = workers[i];
+    const label = w.name || `worker-${i + 1}`;
+    const workerAllowShell =
+      w.allowShell !== undefined
+        ? assertOptionalBoolean(w.allowShell, "allowShell", `Worker "${label}"`)
+        : topAllowShell;
+    const workerVerify = typeof w.verifyCommand === "string" ? w.verifyCommand.trim() : "";
+    if (workerVerify && !workerAllowShell) {
+      throw new Error(`Worker "${label}" specifies 'verifyCommand' but 'allowShell' is false.`);
+    }
+  }
 }
 
 function truncateText(text, maxChars) {
@@ -1315,7 +1341,10 @@ class MagpieMcpServer {
     const cliMode = Boolean(options?.cliMode);
 
     if (name === "magpie_swarm") {
+      const topAllowWrite = assertOptionalBoolean(args.allowWrite, "allowWrite") ?? false;
+      const topAllowShell = assertOptionalBoolean(args.allowShell, "allowShell") ?? false;
       const workers = normalizeWorkerDefinitions(args.workers);
+      assertVerifyCommandAllowedForSwarm(topAllowShell, args.verifyCommand, workers);
       const swarmParams = {
         title: args.title,
         workers,
@@ -1323,8 +1352,8 @@ class MagpieMcpServer {
         endpoint: args.endpoint,
         inheritWorkspaceRules: args.inheritWorkspaceRules,
         workspaceRoot: this.resolveEffectiveCwd(args.workspaceRoot),
-        allowWrite: Boolean(args.allowWrite),
-        allowShell: Boolean(args.allowShell),
+        allowWrite: topAllowWrite,
+        allowShell: topAllowShell,
         isolatedWorktree: Boolean(args.isolatedWorktree),
         autoMergeWorktrees: Boolean(args.autoMergeWorktrees),
         verifyCommand: args.verifyCommand,
@@ -1614,7 +1643,10 @@ class MagpieMcpServer {
     }
 
     if (name === "magpie_ui_start_swarm") {
+      const topAllowWrite = assertOptionalBoolean(args.allowWrite, "allowWrite") ?? false;
+      const topAllowShell = assertOptionalBoolean(args.allowShell, "allowShell") ?? false;
       const workers = normalizeWorkerDefinitions(args.workers);
+      assertVerifyCommandAllowedForSwarm(topAllowShell, args.verifyCommand, workers);
       const { swarmId, snapshot } = await startMagpieSwarm(
         {
           title: args.title,
@@ -1623,8 +1655,8 @@ class MagpieMcpServer {
           endpoint: args.endpoint,
           inheritWorkspaceRules: args.inheritWorkspaceRules,
           workspaceRoot: this.resolveEffectiveCwd(args.workspaceRoot),
-          allowWrite: Boolean(args.allowWrite),
-          allowShell: Boolean(args.allowShell),
+          allowWrite: topAllowWrite,
+          allowShell: topAllowShell,
           isolatedWorktree: Boolean(args.isolatedWorktree),
           autoMergeWorktrees: Boolean(args.autoMergeWorktrees),
           verifyCommand: args.verifyCommand,
@@ -1753,6 +1785,16 @@ class MagpieMcpServer {
         throw new Error("'task' is required for magpie_agent_task.");
       }
       const isResume = Boolean(args.resumeAgentId && String(args.resumeAgentId).trim());
+      const explicitAllowWrite = assertOptionalBoolean(args.allowWrite, "allowWrite");
+      const explicitAllowShell = assertOptionalBoolean(args.allowShell, "allowShell");
+      const resolvedAllowWrite =
+        explicitAllowWrite !== undefined ? explicitAllowWrite : isResume ? undefined : false;
+      const resolvedAllowShell =
+        explicitAllowShell !== undefined ? explicitAllowShell : isResume ? undefined : false;
+      const trimmedVerifyCommand = typeof args.verifyCommand === "string" ? args.verifyCommand.trim() : "";
+      if (trimmedVerifyCommand && resolvedAllowShell === false) {
+        throw new Error("'verifyCommand' requires 'allowShell: true'.");
+      }
       const res = await runMagpieAgentTask(
         {
           task: args.task,
@@ -1766,18 +1808,8 @@ class MagpieMcpServer {
               ? undefined
               : this.resolveEffectiveCwd(args.workspaceRoot),
           seedFiles: normalizeStringArrayArg(args.seedFiles),
-          allowWrite:
-            args.allowWrite !== undefined
-              ? Boolean(args.allowWrite)
-              : isResume
-                ? undefined
-                : false,
-          allowShell:
-            args.allowShell !== undefined
-              ? Boolean(args.allowShell)
-              : isResume
-                ? undefined
-                : false,
+          allowWrite: resolvedAllowWrite,
+          allowShell: resolvedAllowShell,
           verifyCommand: args.verifyCommand,
           maxSteps: args.maxSteps,
           reasoningEffort: args.reasoningEffort,

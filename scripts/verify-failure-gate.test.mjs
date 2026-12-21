@@ -91,6 +91,15 @@ function getWorkerNameFromMessages(messages) {
   return match ? match[1] : "unknown";
 }
 
+function buildNodeVerifyCommand(script, platform = process.platform, execPath = process.execPath) {
+  if (platform === "win32") {
+    const psQuote = (value) => `'${String(value).replace(/'/g, "''")}'`;
+    return `& ${psQuote(execPath)} -e ${psQuote(script)}`;
+  }
+  const shQuote = (value) => `'${String(value).replace(/'/g, "'\\''")}'`;
+  return `${shQuote(execPath)} -e ${shQuote(script)}`;
+}
+
 test("non-zero verifyCommand fails worker, cascades downstream DAG, skips autoMergeWorktrees, and marks swarm failed", async () => {
   const { tmpRoot, repoDir, dataDir } = await createTempGitRepo("magpie-verify-fail-");
   const callsByWorker = new Map();
@@ -160,7 +169,7 @@ test("non-zero verifyCommand fails worker, cascades downstream DAG, skips autoMe
             isolatedWorktree: true,
             allowWrite: true,
             allowShell: true,
-            verifyCommand: `${JSON.stringify(process.execPath)} -e "process.exit(1)"`,
+            verifyCommand: buildNodeVerifyCommand("process.exit(1)"),
             maxSteps: 6
           },
           {
@@ -290,7 +299,9 @@ test("passing verifyCommand (exit 0) marks worker done, unlocks downstream, and 
             isolatedWorktree: true,
             allowWrite: true,
             allowShell: true,
-            verifyCommand: `${JSON.stringify(process.execPath)} -e "const fs=require('node:fs'); process.exit(fs.existsSync('good.txt') ? 0 : 1)"`,
+            verifyCommand: buildNodeVerifyCommand(
+              "const fs=require('node:fs'); process.exit(fs.existsSync('good.txt') ? 0 : 1)"
+            ),
             maxSteps: 6
           },
           {
@@ -395,7 +406,9 @@ test("final-step edit gets one post-turn verification pass so valid late edits s
             isolatedWorktree: true,
             allowWrite: true,
             allowShell: true,
-            verifyCommand: `${JSON.stringify(process.execPath)} -e "const fs=require('node:fs'); process.exit(fs.existsSync('late-fix.txt') ? 0 : 1)"`,
+            verifyCommand: buildNodeVerifyCommand(
+              "const fs=require('node:fs'); process.exit(fs.existsSync('late-fix.txt') ? 0 : 1)"
+            ),
             maxSteps: 1
           }
         ]
@@ -551,7 +564,9 @@ test("peer handoff (fix_request) keeps worker in waiting state instead of failin
             allowWrite: false,
             allowShell: true,
             isolatedWorktree: false,
-            verifyCommand: `${JSON.stringify(process.execPath)} -e "const fs=require('node:fs'); process.exit(fs.existsSync('fix.txt') ? 0 : 1)"`
+            verifyCommand: buildNodeVerifyCommand(
+              "const fs=require('node:fs'); process.exit(fs.existsSync('fix.txt') ? 0 : 1)"
+            )
           }
         ]
       },
@@ -688,7 +703,9 @@ test("rework worker failing verification skips reworkRequester wakeup and marks 
             allowWrite: true,
             allowShell: true,
             isolatedWorktree: false,
-            verifyCommand: `${JSON.stringify(process.execPath)} -e "const fs=require('node:fs'); process.exit(fs.readFileSync('good.flag','utf8').trim() === 'ok' ? 0 : 1)"`,
+            verifyCommand: buildNodeVerifyCommand(
+              "const fs=require('node:fs'); process.exit(fs.readFileSync('good.flag','utf8').trim() === 'ok' ? 0 : 1)"
+            ),
             maxSteps: 6
           },
           {

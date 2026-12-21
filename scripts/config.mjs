@@ -361,8 +361,21 @@ export function maskSecret(secret) {
   return `${s.slice(0, 3)}...${s.slice(-3)}`;
 }
 
+export function normalizeBlockedProviders(blockedProviders = DEFAULT_TOS_BLOCKED_PROVIDERS) {
+  const source = Array.isArray(blockedProviders)
+    ? blockedProviders
+    : DEFAULT_TOS_BLOCKED_PROVIDERS;
+  return Array.from(
+    new Set(
+      source
+        .map((p) => String(p ?? "").trim().toLowerCase())
+        .filter(Boolean)
+    )
+  ).sort();
+}
+
 export function isTosBlockedModel(modelObjOrId, blockedProviders = DEFAULT_TOS_BLOCKED_PROVIDERS) {
-  const blocked = new Set(blockedProviders.map((p) => String(p).toLowerCase()));
+  const blocked = new Set(normalizeBlockedProviders(blockedProviders));
   if (typeof modelObjOrId === "string") {
     const lower = modelObjOrId.trim().toLowerCase();
     const prefix = lower.includes("/") ? lower.split("/")[0] : "";

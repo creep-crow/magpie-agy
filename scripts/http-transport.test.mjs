@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
+import { getEventListeners } from "node:events";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
@@ -986,5 +987,273 @@ test("CLI --cli config --url updates loopback baseUrl without leaking unrelated 
     canaryServer.close();
     canaryServer.closeAllConnections?.();
     await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("requestJson aborts pre-aborted and in-flight requests, closes upstream socket, and cleans up abort listeners", async () => {
+  let requestCount = 0;
+  let holdStartedResolve = null;
+  let holdClosedResolve = null;
+  const holdStarted = new Promise((resolve) => {
+    holdStartedResolve = resolve;
+  });
+  const holdClosed = new Promise((resolve) => {
+    holdClosedResolve = resolve;
+  });
+
+  const server = http.createServer((req, res) => {
+    requestCount++;
+    if (req.url === "/ok") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+    if (req.url === "/hold") {
+      res.socket.once("close", () => holdClosedResolve(true));
+      holdStartedResolve();
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Pre-aborted signal must reject immediately without opening a request
+    const preAborted = new AbortController();
+    preAborted.abort("already stopped");
+    await assert.rejects(
+      () => requestJson(`${baseUrl}/ok`, { signal: preAborted.signal, timeoutMs: 5000 }),
+      (err) => {
+        assert.equal(err.name, "AbortError");
+        assert.equal(err.retryable, false);
+        return true;
+      }
+    );
+    assert.equal(requestCount, 0);
+
+    // 2. Normal completions reusing one AbortSignal must not leak abort listeners
+    const reused = new AbortController();
+    for (let i = 0; i < 3; i++) {
+      const data = await requestJson(`${baseUrl}/ok`, { signal: reused.signal, timeoutMs: 5000 });
+      assert.deepEqual(data, { ok: true });
+      assert.equal(getEventListeners(reused.signal, "abort").length, 0);
+    }
+
+    // 3. In-flight abort must reject with non-retryable AbortError and close the upstream socket
+    const inflight = new AbortController();
+    const pendingReq = requestJson(`${baseUrl}/hold`, { signal: inflight.signal, timeoutMs: 10_000 });
+    await holdStarted;
+    inflight.abort();
+
+    await assert.rejects(
+      () => pendingReq,
+      (err) => {
+        assert.equal(err.name, "AbortError");
+        assert.equal(err.retryable, false);
+        return true;
+      }
+    );
+    const closed = await Promise.race([
+      holdClosed,
+      new Promise((resolve) => setTimeout(() => resolve(false), 2000))
+    ]);
+    assert.equal(closed, true, "Server must observe upstream socket closure when requestJson is aborted");
+    assert.equal(getEventListeners(inflight.signal, "abort").length, 0);
+  } finally {
+    server.close();
+    server.closeAllConnections?.();
+  }
+});
+
+test("streamChatCompletion aborts in-flight SSE streams, closes upstream socket, and cleans up abort listeners", async () => {
+  let requestCount = 0;
+  let firstChunkWrittenResolve = null;
+  let streamSocketClosedResolve = null;
+  const firstChunkWritten = new Promise((resolve) => {
+    firstChunkWrittenResolve = resolve;
+  });
+  const streamSocketClosed = new Promise((resolve) => {
+    streamSocketClosedResolve = resolve;
+  });
+
+  const server = http.createServer((req, res) => {
+    requestCount++;
+    if (req.url === "/sse-ok") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(
+        `data: ${JSON.stringify({
+          model: "openai/gpt-5",
+          choices: [{ finish_reason: "stop", delta: { content: "Done" } }]
+        })}\n\n`
+      );
+      res.end("data: [DONE]\n\n");
+      return;
+    }
+    if (req.url === "/sse-hold") {
+      res.socket.once("close", () => streamSocketClosedResolve(true));
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(
+        `data: ${JSON.stringify({
+          model: "openai/gpt-5",
+          choices: [{ delta: { content: "Partial " } }]
+        })}\n\n`,
+        () => firstChunkWrittenResolve()
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. Pre-aborted signal rejects without sending a request
+    const preAborted = new AbortController();
+    preAborted.abort();
+    await assert.rejects(
+      () =>
+        streamChatCompletion(`${baseUrl}/sse-ok`, {
+          body: { model: "openai/gpt-5", messages: [{ role: "user", content: "hi" }] },
+          signal: preAborted.signal,
+          timeoutMs: 5000
+        }),
+      (err) => {
+        assert.equal(err.name, "AbortError");
+        assert.equal(err.retryable, false);
+        return true;
+      }
+    );
+    assert.equal(requestCount, 0);
+
+    // 2. Normal SSE completion cleans up abort listener on reused signal
+    const reused = new AbortController();
+    const okRes = await streamChatCompletion(`${baseUrl}/sse-ok`, {
+      body: { model: "openai/gpt-5", messages: [{ role: "user", content: "hi" }] },
+      signal: reused.signal,
+      timeoutMs: 5000
+    });
+    assert.equal(okRes.content, "Done");
+    assert.equal(getEventListeners(reused.signal, "abort").length, 0);
+
+    // 3. In-flight SSE stream abort closes upstream socket and cleans up listener
+    const inflight = new AbortController();
+    const pendingStream = streamChatCompletion(`${baseUrl}/sse-hold`, {
+      body: { model: "openai/gpt-5", messages: [{ role: "user", content: "hi" }] },
+      signal: inflight.signal,
+      timeoutMs: 10_000
+    });
+    await firstChunkWritten;
+    inflight.abort();
+
+    await assert.rejects(
+      () => pendingStream,
+      (err) => {
+        assert.equal(err.name, "AbortError");
+        assert.equal(err.retryable, false);
+        return true;
+      }
+    );
+    const closed = await Promise.race([
+      streamSocketClosed,
+      new Promise((resolve) => setTimeout(() => resolve(false), 2000))
+    ]);
+    assert.equal(closed, true, "Server must observe upstream socket closure when streamChatCompletion is aborted");
+    assert.equal(getEventListeners(inflight.signal, "abort").length, 0);
+  } finally {
+    server.close();
+    server.closeAllConnections?.();
+  }
+});
+
+test("invokeMagpieRaw propagates AbortSignal across protocols, closes upstream sockets, and skips failover/fallback", async () => {
+  const cases = [
+    { name: "chat streaming", endpoint: "chat", stream: true, modelId: "openai/gpt-5", expectedPath: "/v1/chat/completions" },
+    { name: "chat non-streaming", endpoint: "chat", stream: false, modelId: "openai/gpt-5", expectedPath: "/v1/chat/completions" },
+    { name: "responses streaming", endpoint: "responses", stream: true, modelId: "openai/gpt-5", expectedPath: "/v1/responses" },
+    { name: "messages streaming", endpoint: "messages", stream: true, modelId: "anthropic/claude-sonnet-4-5", expectedPath: "/v1/messages" }
+  ];
+
+  const allowedModels = [
+    { id: "openai/gpt-5", owned_by: "openai" },
+    { id: "openai/gpt-4.1", owned_by: "openai" },
+    { id: "anthropic/claude-sonnet-4-5", owned_by: "anthropic" },
+    { id: "anthropic/claude-haiku-4-5", owned_by: "anthropic" }
+  ];
+
+  for (const tc of cases) {
+    const requestsSeen = [];
+    let reqArrivedResolve = null;
+    let socketClosedResolve = null;
+    const reqArrived = new Promise((resolve) => {
+      reqArrivedResolve = resolve;
+    });
+    const socketClosed = new Promise((resolve) => {
+      socketClosedResolve = resolve;
+    });
+
+    const server = http.createServer((req, res) => {
+      requestsSeen.push(req.url);
+      res.socket.once("close", () => socketClosedResolve(true));
+      reqArrivedResolve();
+      // Hold open indefinitely until aborted by client
+    });
+
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    const baseUrl = `http://127.0.0.1:${port}`;
+    const controller = new AbortController();
+
+    try {
+      const pending = invokeMagpieRaw({
+        config: {
+          baseUrl,
+          apiKey: "test-key",
+          timeoutMs: 10_000,
+          stream: tc.stream,
+          autoFallback: true,
+          tosBlockedProviders: ["agy"]
+        },
+        allowedModels,
+        modelId: tc.modelId,
+        modelMeta: allowedModels.find((m) => m.id === tc.modelId),
+        messages: [{ role: "user", content: "hello" }],
+        endpoint: tc.endpoint,
+        signal: controller.signal
+      });
+
+      await reqArrived;
+      controller.abort();
+
+      await assert.rejects(
+        () => pending,
+        (err) => {
+          assert.equal(err.name, "AbortError", `${tc.name}: expected AbortError`);
+          assert.equal(err.retryable, false, `${tc.name}: abort error must not be retryable`);
+          return true;
+        }
+      );
+
+      const closed = await Promise.race([
+        socketClosed,
+        new Promise((resolve) => setTimeout(() => resolve(false), 2000))
+      ]);
+      assert.equal(closed, true, `${tc.name}: server must see socket closure on abort`);
+      assert.deepEqual(
+        requestsSeen,
+        [tc.expectedPath],
+        `${tc.name}: abort must not trigger auto-failover or protocol fallback`
+      );
+      assert.equal(getEventListeners(controller.signal, "abort").length, 0, `${tc.name}: no leaked abort listeners`);
+    } finally {
+      server.close();
+      server.closeAllConnections?.();
+    }
   }
 });

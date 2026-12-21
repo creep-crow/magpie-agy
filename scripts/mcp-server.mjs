@@ -760,9 +760,8 @@ async function runDoctorCheck(cfg, { cliMode = false } = {}) {
     };
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : String(err);
-    const recovery = cliMode
-      ? `Verify that your Magpie gateway is running at \`${cfg.baseUrl}\`, or update settings via \`node scripts/mcp-server.mjs --cli config --url <url> --key <key>\` or set \`MAGPIE_BASE_URL\` / \`MAGPIE_API_KEY\`.`
-      : `Verify that your Magpie gateway is running at \`${cfg.baseUrl}\`, or update \`baseUrl\` / \`apiKey\` via \`magpie_config\`.`;
+    const recovery =
+      `Verify that your Magpie gateway is running at \`${cfg.baseUrl}\`, or update settings via \`node scripts/mcp-server.mjs --cli config --url <url> --key <key>\` or set \`MAGPIE_BASE_URL\` / \`MAGPIE_API_KEY\`.`;
     const text = [
       "# Magpie Gateway Bridge — Health Check Failed",
       `- **Gateway URL**: \`${cfg.baseUrl}\``,
@@ -1032,7 +1031,7 @@ const TOOL_DEFINITIONS = [
   {
     name: "magpie_config",
     description:
-      "Check Magpie gateway health ('doctor'), inspect or update persistent gateway settings, or manage multi-turn sessions and saved subagents.",
+      "Check Magpie gateway health ('doctor'), inspect or update non-connection preferences (defaultModel, defaultReasoningEffort, timeoutMs, aliases), or manage multi-turn sessions and saved subagents. Gateway baseUrl/apiKey must be configured via CLI (--cli config) or MAGPIE_BASE_URL / MAGPIE_API_KEY.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1048,8 +1047,6 @@ const TOOL_DEFINITIONS = [
             "clear_agent"
           ]
         },
-        baseUrl: { type: "string" },
-        apiKey: { type: "string" },
         defaultModel: { type: "string" },
         defaultReasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
         timeoutMs: { type: "integer" },
@@ -1845,14 +1842,21 @@ class MagpieMcpServer {
         };
       }
       if (action === "update") {
+        if (!cliMode && (args.baseUrl !== undefined || args.apiKey !== undefined)) {
+          throw new Error(
+            "Updating gateway connection settings ('baseUrl' / 'apiKey') is disabled over MCP. " +
+              "Update them via CLI (`node scripts/mcp-server.mjs --cli config --url <url> --key <key>`) " +
+              "or set `MAGPIE_BASE_URL` / `MAGPIE_API_KEY` environment variables instead."
+          );
+        }
         let parsedAliases = args.aliases;
         if (typeof parsedAliases === "string" && parsedAliases.trim().startsWith("{")) {
           parsedAliases = JSON.parse(parsedAliases);
         }
         const updated = await updateStoredConfig(
           {
-            baseUrl: args.baseUrl,
-            apiKey: args.apiKey,
+            baseUrl: cliMode ? args.baseUrl : undefined,
+            apiKey: cliMode ? args.apiKey : undefined,
             defaultModel: args.defaultModel,
             defaultReasoningEffort: args.defaultReasoningEffort,
             timeoutMs: args.timeoutMs,

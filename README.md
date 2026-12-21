@@ -187,7 +187,7 @@ By default, native model reasoning effort and standard `1x` quota are preserved.
 | `magpie_batch` | Execute 2–12 independent prompts or per-file tasks concurrently in a single call. |
 | `magpie_council` | Query 2–6 Magpie models in parallel over shared preloaded files for cross-review or architecture comparison. |
 | `magpie_list_models` | List available external models, providers, context windows, reasoning levels, optional service tiers, and aliases (0 ms SWR cache, optional `refresh`). |
-| `magpie_config` | Run gateway health & ToS guardrail checks (`doctor`), inspect (`status`) or persist configuration (`update`), and manage multi-turn sessions (`list_sessions`, `clear_session`) or saved subagents (`list_agents`, `clear_agent`). |
+| `magpie_config` | Run gateway health & ToS guardrail checks (`doctor`), inspect (`status`) or persist non-connection preferences (`update`), and manage multi-turn sessions (`list_sessions`, `clear_session`) or saved subagents (`list_agents`, `clear_agent`). Gateway connection settings (`baseUrl` / `apiKey`) are managed via `--cli config` or environment variables. |
 
 ### MCP App UI Resource & App-Only Tools (6)
 
@@ -318,8 +318,9 @@ Settings are resolved in the following order (highest priority first):
 
 1. **Per-Call Arguments / CLI Flags** (`model`, `endpoint`, `reasoningEffort`, `serviceTier`, `workspaceRoot`, etc.)
 2. **Environment Variables**
-   - `MAGPIE_BASE_URL` — Gateway base URL (default: `http://127.0.0.1:3425`)
-   - `MAGPIE_API_KEY` — Gateway API key (default: `magpie`)
+   - `MAGPIE_BASE_URL` — Gateway base URL (default: `http://127.0.0.1:3425`; remote non-loopback gateways also require `MAGPIE_ALLOWED_HOSTS`)
+   - `MAGPIE_API_KEY` — Gateway API key (default: `magpie` on loopback hosts; bound to the origin of `MAGPIE_BASE_URL` or the default loopback origin)
+   - `MAGPIE_ALLOWED_HOSTS` — Comma-separated allowlist of non-loopback hostnames or `host:port` entries required when connecting to a remote gateway (loopback hosts `127.0.0.1`, `::1`, `localhost` are allowed by default; wildcards such as `*` are ignored)
    - `MAGPIE_DEFAULT_MODEL` — Fallback model ID when omitted (default: `auto/gpt-6.2-sol`)
    - `MAGPIE_DEFAULT_EFFORT` — Optional global reasoning effort override (default: unset / model native default)
    - `MAGPIE_TIMEOUT_MS` — Request timeout in milliseconds (`5000`–`600000`, default: `180000`)
@@ -327,7 +328,7 @@ Settings are resolved in the following order (highest priority first):
    - `MAGPIE_SWARM_UI_HTML` — Custom HTML path for live MCP App UI development overrides
    - `MAGPIE_BRIDGE_DATA_DIR` — Custom data directory override when `PLUGIN_DATA` is unset
 3. **Persistent Plugin Config** (`${PLUGIN_DATA}/config.json`, fallback `~/.gemini/cache/magpie-bridge/config.json`)
-   - Survives plugin upgrades and can be updated via `magpie_config` (`action: "update"`) or `--cli config`.
+   - Survives plugin upgrades. Non-connection preferences (default model, effort, timeout, aliases, blocked providers) can be updated via `magpie_config` (`action: "update"`) or `--cli config`; gateway connection settings (`baseUrl` and `apiKey`) must be maintained via `--cli config` (`--url` / `--key`) or environment variables (`MAGPIE_BASE_URL` / `MAGPIE_API_KEY`).
    - Persistent runtime state is stored cleanly under `${PLUGIN_DATA}/`:
      - `config.json` — Saved gateway URL, API key, default model, and custom aliases
      - `models-cache.json` — L2 disk cache for `/v1/models`

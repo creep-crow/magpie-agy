@@ -1,6 +1,7 @@
 import http from "node:http";
 import https from "node:https";
 import { StringDecoder } from "node:string_decoder";
+import { validateGatewayUrl } from "./config.mjs";
 
 const httpAgent = new http.Agent({
   keepAlive: true,
@@ -42,7 +43,12 @@ export function makeHttpError(status, message, url) {
  * Fast pooled HTTP/HTTPS JSON request with TCP_NODELAY and keep-alive reuse.
  */
 export function requestJson(rawUrl, options = {}) {
-  const parsedUrl = new URL(rawUrl);
+  let parsedUrl;
+  try {
+    parsedUrl = validateGatewayUrl(rawUrl, options.env || process.env);
+  } catch (err) {
+    return Promise.reject(err);
+  }
   const { mod, agent } = pickTransport(parsedUrl);
   const method = options.method || "GET";
   const payloadBuf =
@@ -118,7 +124,12 @@ export function requestJson(rawUrl, options = {}) {
  * if an upstream ignores `stream: true` and responds with `application/json`.
  */
 export function streamSseRequest(rawUrl, options = {}) {
-  const parsedUrl = new URL(rawUrl);
+  let parsedUrl;
+  try {
+    parsedUrl = validateGatewayUrl(rawUrl, options.env || process.env);
+  } catch (err) {
+    return Promise.reject(err);
+  }
   const { mod, agent } = pickTransport(parsedUrl);
   const method = options.method || "POST";
   const startedAt = options.startedAt || Date.now();

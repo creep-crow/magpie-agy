@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
@@ -51,6 +52,39 @@ const READ_ONLY_BUILTIN_TOOLS = new Set([
 ]);
 
 let tmpAgentWriteCounter = 0;
+
+export async function writeFileNoFollow(filePath, content) {
+  try {
+    const st = await fsp.lstat(filePath);
+    if (st.isSymbolicLink()) {
+      throw new Error(`Refusing to write through symbolic link "${filePath}".`);
+    }
+  } catch (err) {
+    if (err?.code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  const noFollowFlag = typeof fs.constants.O_NOFOLLOW === "number" ? fs.constants.O_NOFOLLOW : 0;
+  const flags =
+    fs.constants.O_WRONLY | fs.constants.O_CREAT | fs.constants.O_TRUNC | noFollowFlag;
+
+  let handle;
+  try {
+    handle = await fsp.open(filePath, flags, 0o666);
+  } catch (err) {
+    if (err?.code === "ELOOP") {
+      throw new Error(`Refusing to write through symbolic link "${filePath}".`);
+    }
+    throw err;
+  }
+
+  try {
+    await handle.writeFile(content, "utf8");
+  } finally {
+    await handle.close();
+  }
+}
 
 export async function walkWorkspaceFiles(rootDir, currentDir, out, maxEntries = 200) {
   if (out.length >= maxEntries) return;
@@ -695,7 +729,7 @@ async function executeAgentToolCall(
         ? content.split(target).join(replacement)
         : content.slice(0, firstIdx) + replacement + content.slice(firstIdx + target.length);
     }
-    await fsp.writeFile(filePath, content, "utf8");
+    await writeFileNoFollow(filePath, content);
     tracker.filesModified.add(rel);
     tracker.dirtySinceVerify = true;
     return finalizeFileWriteResult(
@@ -713,7 +747,7 @@ async function executeAgentToolCall(
     const rel = path.relative(workspaceRoot, filePath).replace(/\\/g, "/");
     const contentStr = String(args.content ?? "");
     await fsp.mkdir(path.dirname(filePath), { recursive: true });
-    await fsp.writeFile(filePath, contentStr, "utf8");
+    await writeFileNoFollow(filePath, contentStr);
     tracker.filesModified.add(rel);
     tracker.dirtySinceVerify = true;
     return finalizeFileWriteResult(
@@ -743,7 +777,7 @@ async function executeAgentToolCall(
     const updated = args.replaceAll
       ? existing.split(target).join(replacement)
       : existing.slice(0, firstIdx) + replacement + existing.slice(firstIdx + target.length);
-    await fsp.writeFile(filePath, updated, "utf8");
+    await writeFileNoFollow(filePath, updated);
     tracker.filesModified.add(rel);
     tracker.dirtySinceVerify = true;
     return finalizeFileWriteResult(

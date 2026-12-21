@@ -15,6 +15,13 @@ export const IGNORED_DIRS = new Set([
 
 export const SENSITIVE_BASENAME_RE = /^\.env(?:\..+)?$/i;
 
+const MAX_SYMLINK_HOPS = 40;
+const PATH_SPLIT_RE = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+
+function splitPathSegments(rawPath) {
+  return rawPath ? rawPath.split(PATH_SPLIT_RE).filter(Boolean) : [];
+}
+
 export function canonicalizeExistingPath(targetPath) {
   const abs = path.resolve(targetPath);
   try {
@@ -24,6 +31,64 @@ export function canonicalizeExistingPath(targetPath) {
   } catch {
     return abs;
   }
+}
+
+function resolvePathWithSymlinks(targetPath, rawLabel, maxHops = MAX_SYMLINK_HOPS) {
+  const absPath = path.resolve(targetPath);
+  const parsed = path.parse(absPath);
+  let current = parsed.root;
+  const rest = absPath.slice(parsed.root.length);
+  const queue = splitPathSegments(rest);
+  let hops = 0;
+
+  while (queue.length > 0) {
+    const seg = queue.shift();
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      current = path.dirname(current);
+      continue;
+    }
+
+    const next = path.join(current, seg);
+    let st;
+    try {
+      st = fs.lstatSync(next);
+    } catch (err) {
+      if (err?.code === "ENOENT" || err?.code === "ENOTDIR") {
+        current = next;
+        continue;
+      }
+      if (err?.code === "ELOOP") {
+        throw new Error(`Symlink loop detected while resolving "${rawLabel}".`);
+      }
+      throw err;
+    }
+
+    if (st.isSymbolicLink()) {
+      hops += 1;
+      if (hops > maxHops) {
+        throw new Error(
+          `Symlink loop detected while resolving "${rawLabel}" (exceeded ${maxHops} hops).`
+        );
+      }
+      const linkTarget = fs.readlinkSync(next);
+      if (path.isAbsolute(linkTarget)) {
+        const targetParsed = path.parse(linkTarget);
+        current = targetParsed.root;
+        const targetRest = linkTarget.slice(targetParsed.root.length);
+        const targetSegs = splitPathSegments(targetRest);
+        queue.unshift(...targetSegs);
+      } else {
+        const targetSegs = splitPathSegments(linkTarget);
+        queue.unshift(...targetSegs);
+      }
+      continue;
+    }
+
+    current = next;
+  }
+
+  return current;
 }
 
 export function isSameOrInside(candidateAbs, rootAbs) {
@@ -67,32 +132,24 @@ export function resolveConfinedPath(
   if (rejectEmpty && !raw) {
     throw new Error("Path must not be empty.");
   }
-  const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(workspaceRoot, raw);
+  const canonicalRoot = canonicalizeExistingPath(workspaceRoot);
+  const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(canonicalRoot, raw);
+  const effectivePath = resolvePathWithSymlinks(resolved, raw);
 
-  let probe = resolved;
-  while (!fs.existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    probe = parent;
-  }
-  const realProbe = canonicalizeExistingPath(probe);
-  const tail = path.relative(probe, resolved);
-  const effectivePath = tail ? path.join(realProbe, tail) : realProbe;
-
-  if (!isSameOrInside(effectivePath, workspaceRoot)) {
-    throw new Error(`Path "${raw}" escapes workspace boundary (${workspaceRoot}).`);
+  if (!isSameOrInside(effectivePath, canonicalRoot)) {
+    throw new Error(`Path "${raw}" escapes workspace boundary (${canonicalRoot}).`);
   }
 
   const base = path.basename(effectivePath);
   const isSensitive = checkAllSegments
-    ? isSensitiveRelPath(path.relative(workspaceRoot, effectivePath)) || SENSITIVE_BASENAME_RE.test(base)
+    ? isSensitiveRelPath(path.relative(canonicalRoot, effectivePath)) || SENSITIVE_BASENAME_RE.test(base)
     : SENSITIVE_BASENAME_RE.test(base);
   if (isSensitive) {
     throw new Error(`Access to "${base}" is restricted in autonomous agent mode.`);
   }
 
   if (forWrite) {
-    const relSegments = path.relative(workspaceRoot, effectivePath).split(/[\\/]/);
+    const relSegments = splitPathSegments(path.relative(canonicalRoot, effectivePath));
     if (relSegments.includes(".git")) {
       throw new Error("Writing inside .git directory is forbidden.");
     }

@@ -791,7 +791,7 @@ async function executeWorkerJob(runtime, worker, reason) {
       const peerNames = runtime.workers.filter((w) => w.name !== worker.name).map((w) => w.name);
       const boardTools = buildSwarmBoardToolSpecs(peerNames);
       const usesSwarmRoot =
-        !worker.customWorkspaceRoot || worker.customWorkspaceRoot === runtime.workspaceRoot;
+        !worker.isolatedWorktree && effectiveWorkspace === runtime.workspaceRoot;
 
       worker.actor = await createMagpieAgentActor(
         {
@@ -1291,6 +1291,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
   const shouldPreloadRules = workerStates.some(
     (w) =>
       w.inheritWorkspaceRules !== false &&
+      !w.isolatedWorktree &&
       (!w.customWorkspaceRoot || w.customWorkspaceRoot === workspaceRoot)
   );
   const [{ allowedModels }, , preloadedRules] = await Promise.all([

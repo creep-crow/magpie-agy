@@ -6,7 +6,6 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import { performance } from "node:perf_hooks";
 import {
   cleanupSwarmWorktrees,
   createWorkerWorktree,
@@ -106,8 +105,60 @@ async function startMockGateway() {
   };
 }
 
+function normalizePathForCompare(targetPath) {
+  const abs = path.resolve(targetPath);
+  let canonical = abs;
+  try {
+    canonical =
+      typeof fs.realpathSync.native === "function"
+        ? fs.realpathSync.native(abs)
+        : fs.realpathSync(abs);
+  } catch {
+    canonical = abs;
+  }
+  return process.platform === "win32" || process.platform === "darwin"
+    ? canonical.toLowerCase()
+    : canonical;
+}
+
+function createConcurrencyGate(targetCount, { settleMs = 25, timeoutMs = 5000 } = {}) {
+  let released = false;
+  let releaseFn;
+  let settleTimer = null;
+  let safetyTimer = null;
+
+  const promise = new Promise((resolve) => {
+    releaseFn = () => {
+      if (released) return;
+      released = true;
+      if (settleTimer) clearTimeout(settleTimer);
+      if (safetyTimer) clearTimeout(safetyTimer);
+      resolve();
+    };
+  });
+
+  return {
+    async arrive(activeCount) {
+      if (released) return;
+      if (!safetyTimer) {
+        safetyTimer = setTimeout(releaseFn, timeoutMs);
+      }
+      if (activeCount >= targetCount && !settleTimer) {
+        if (settleMs > 0) {
+          settleTimer = setTimeout(releaseFn, settleMs);
+        } else {
+          releaseFn();
+        }
+      }
+      await promise;
+    },
+    release: releaseFn
+  };
+}
+
 test("mergeSwarmWorktrees inspects 8 worktrees concurrently with bounded parallelism and deterministic output", async () => {
   const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-merge8-");
+  const origAccess = fsp.access;
   const origLstat = fsp.lstat;
   try {
     await fsp.mkdir(path.join(repoDir, "src"), { recursive: true });
@@ -119,6 +170,7 @@ test("mergeSwarmWorktrees inspects 8 worktrees concurrently with bounded paralle
     runGitSync(["commit", "-m", "initial"], repoDir);
 
     const workers = [];
+    const worktreePaths = new Set();
     for (let i = 0; i < 8; i++) {
       const wt = await createWorkerWorktree({
         swarmId: "swarm-merge8",
@@ -131,6 +183,7 @@ test("mergeSwarmWorktrees inspects 8 worktrees concurrently with bounded paralle
       if (i === 0) {
         await fsp.rm(path.join(wt.worktreePath, "src", "to-delete.js"));
       }
+      worktreePaths.add(normalizePathForCompare(wt.worktreePath));
       workers.push({
         name: `worker-${i}`,
         worktreePath: wt.worktreePath,
@@ -139,8 +192,31 @@ test("mergeSwarmWorktrees inspects 8 worktrees concurrently with bounded paralle
       });
     }
 
-    // Instrument fsp.lstat with a small delay to deterministically assert parallel execution
-    // (fails immediately if mergeSwarmWorktrees reverts to sequential collection or sync lstatSync)
+    // Use controlled synchronization barriers instead of wall-clock budgets to verify
+    // both concurrent overlap and the bounded concurrency limit (6) across platforms.
+    const EXPECTED_CONCURRENCY = 6;
+    const accessGate = createConcurrencyGate(EXPECTED_CONCURRENCY, { settleMs: 25, timeoutMs: 5000 });
+    let activeAccess = 0;
+    let peakAccess = 0;
+    let accessCalls = 0;
+    fsp.access = async (targetPath, ...rest) => {
+      const isTracked =
+        typeof targetPath === "string" && worktreePaths.has(normalizePathForCompare(targetPath));
+      if (!isTracked) {
+        return origAccess.call(fsp, targetPath, ...rest);
+      }
+      accessCalls++;
+      activeAccess++;
+      if (activeAccess > peakAccess) peakAccess = activeAccess;
+      try {
+        await accessGate.arrive(activeAccess);
+        return await origAccess.call(fsp, targetPath, ...rest);
+      } finally {
+        activeAccess--;
+      }
+    };
+
+    const lstatGate = createConcurrencyGate(2, { settleMs: 0, timeoutMs: 5000 });
     let activeLstat = 0;
     let peakLstat = 0;
     let lstatCalls = 0;
@@ -149,16 +225,14 @@ test("mergeSwarmWorktrees inspects 8 worktrees concurrently with bounded paralle
       activeLstat++;
       if (activeLstat > peakLstat) peakLstat = activeLstat;
       try {
-        await new Promise((r) => setTimeout(r, 15));
+        await lstatGate.arrive(activeLstat);
         return await origLstat.apply(fsp, args);
       } finally {
         activeLstat--;
       }
     };
 
-    const t0 = performance.now();
     const res = await mergeSwarmWorktrees({ workspaceRoot: repoDir, workers });
-    const elapsedMs = performance.now() - t0;
 
     assert.equal(res.ok, true);
     assert.deepEqual(
@@ -167,12 +241,18 @@ test("mergeSwarmWorktrees inspects 8 worktrees concurrently with bounded paralle
     );
     assert.deepEqual(res.conflicts, []);
     assert.equal(res.filesApplied.length, 17); // 8 modified + 8 added + 1 deleted
+    assert.equal(accessCalls, 8, `Expected fsp.access for all 8 worktrees, got ${accessCalls}`);
+    assert.equal(
+      peakAccess,
+      EXPECTED_CONCURRENCY,
+      `Expected bounded worktree concurrency peak of ${EXPECTED_CONCURRENCY}, got ${peakAccess}`
+    );
     assert.ok(lstatCalls >= 16, `Expected async fsp.lstat calls for changed files, got ${lstatCalls}`);
     assert.ok(peakLstat >= 2, `Expected concurrent fsp.lstat execution (peak >= 2), got ${peakLstat}`);
-    assert.ok(
-      elapsedMs < lstatCalls * 15,
-      `Expected parallel wall time (${elapsedMs.toFixed(1)}ms) < sequential bound (${lstatCalls * 15}ms)`
-    );
+
+    // Restore hooks before cleanup
+    fsp.access = origAccess;
+    fsp.lstat = origLstat;
 
     // Verify disk contents in main repo
     for (let i = 0; i < 8; i++) {
@@ -188,6 +268,7 @@ test("mergeSwarmWorktrees inspects 8 worktrees concurrently with bounded paralle
     assert.deepEqual(clean.errors, []);
     assert.equal(clean.removed.length, 8);
   } finally {
+    fsp.access = origAccess;
     fsp.lstat = origLstat;
     await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
@@ -276,14 +357,22 @@ test("cleanupSwarmWorktrees removes 8 worktrees & branches cleanly, prunes paren
     );
 
     const origRm = fsp.rm;
+    const EXPECTED_CONCURRENCY = 6;
+    const rmGate = createConcurrencyGate(EXPECTED_CONCURRENCY, { settleMs: 25, timeoutMs: 5000 });
+    const trackedWorktreePaths = new Set(created.map((wt) => normalizePathForCompare(wt.worktreePath)));
     let activeRm = 0;
     let peakRm = 0;
-    fsp.rm = async (...args) => {
+    fsp.rm = async (targetPath, ...rest) => {
+      const isTracked =
+        typeof targetPath === "string" && trackedWorktreePaths.has(normalizePathForCompare(targetPath));
+      if (!isTracked) {
+        return origRm.call(fsp, targetPath, ...rest);
+      }
       activeRm++;
       if (activeRm > peakRm) peakRm = activeRm;
       try {
-        await new Promise((r) => setTimeout(r, 15));
-        return await origRm.apply(fsp, args);
+        await rmGate.arrive(activeRm);
+        return await origRm.call(fsp, targetPath, ...rest);
       } finally {
         activeRm--;
       }
@@ -301,7 +390,11 @@ test("cleanupSwarmWorktrees removes 8 worktrees & branches cleanly, prunes paren
       res.removed,
       created.map((wt) => path.resolve(wt.worktreePath))
     );
-    assert.ok(peakRm >= 2, `Expected concurrent worktree cleanup (peak fsp.rm >= 2), got ${peakRm}`);
+    assert.equal(
+      peakRm,
+      EXPECTED_CONCURRENCY,
+      `Expected bounded cleanup concurrency peak of ${EXPECTED_CONCURRENCY}, got ${peakRm}`
+    );
 
     // Parent swarm directory should be pruned
     const swarmParentDir = path.dirname(created[0].worktreePath);
@@ -489,6 +582,141 @@ test("runSwarm preloads workspace rules once for shared root, zero times when di
     await gateway.close();
     await fsp.rm(rootA, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(rootB, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("isolated worktree workers load committed rules from their own worktree instead of uncommitted main workspace rules", async () => {
+  const gateway = await startMockGateway();
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-rules-wt-");
+  const origReadFile = fsp.readFile;
+  const worktreesToCleanup = [];
+
+  try {
+    // Commit baseline AGENTS.md in git HEAD
+    await fsp.writeFile(
+      path.join(repoDir, "AGENTS.md"),
+      "# Committed Rules\nMARKER_COMMITTED_WORKTREE_RULE\n",
+      "utf8"
+    );
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial committed rules"], repoDir);
+
+    // Overwrite AGENTS.md in main working tree without committing
+    await fsp.writeFile(
+      path.join(repoDir, "AGENTS.md"),
+      "# Uncommitted Main Rules\nMARKER_UNCOMMITTED_MAIN_RULE\n",
+      "utf8"
+    );
+
+    const realMainAgents = normalizePathForCompare(path.join(repoDir, "AGENTS.md"));
+    const realWorktreesRoot = normalizePathForCompare(path.join(dataDir, "worktrees"));
+
+    let readsMain = 0;
+    let readsWorktree = 0;
+    fsp.readFile = async (filePath, ...rest) => {
+      if (typeof filePath === "string" && path.basename(filePath) === "AGENTS.md") {
+        try {
+          const resolved = normalizePathForCompare(filePath);
+          if (resolved === realMainAgents) {
+            readsMain++;
+          } else if (resolved.startsWith(realWorktreesRoot + path.sep)) {
+            readsWorktree++;
+          }
+        } catch {
+          // ignore
+        }
+      }
+      return origReadFile.call(fsp, filePath, ...rest);
+    };
+
+    const baseEnv = { ...process.env, PLUGIN_DATA: dataDir };
+    const cfgOverrides = { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" };
+
+    // Case 1: All workers isolated -> main workspace AGENTS.md is not preloaded; each worktree reads its committed AGENTS.md
+    readsMain = 0;
+    readsWorktree = 0;
+    gateway.capturedSystems.length = 0;
+    const snapAllIso = await startMagpieSwarm(
+      {
+        title: "All Isolated Worktrees",
+        model: "mock/test-model",
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        allowWrite: true,
+        isolatedWorktree: true,
+        autoMergeWorktrees: false,
+        concurrency: 2,
+        configOverrides: cfgOverrides,
+        workers: [
+          { name: "iso-1", task: "Task 1" },
+          { name: "iso-2", task: "Task 2" }
+        ]
+      },
+      baseEnv
+    );
+    for (const w of snapAllIso.snapshot.workers) {
+      if (w.worktreePath) worktreesToCleanup.push(w.worktreePath);
+    }
+
+    assert.equal(snapAllIso.snapshot.status, "completed");
+    assert.equal(readsMain, 0, `Expected 0 reads of uncommitted main AGENTS.md when all workers are isolated, got ${readsMain}`);
+    assert.equal(readsWorktree, 2, `Expected each isolated worktree to read its own committed AGENTS.md, got ${readsWorktree}`);
+    assert.equal(gateway.capturedSystems.length, 2);
+    for (const sys of gateway.capturedSystems) {
+      assert.ok(sys.includes("MARKER_COMMITTED_WORKTREE_RULE"), "Isolated worker missing committed worktree rule");
+      assert.equal(
+        sys.includes("MARKER_UNCOMMITTED_MAIN_RULE"),
+        false,
+        "Isolated worker must not receive uncommitted main workspace rules"
+      );
+    }
+
+    // Case 2: Mixed swarm (1 shared-root worker + 1 isolated worktree worker)
+    readsMain = 0;
+    readsWorktree = 0;
+    gateway.capturedSystems.length = 0;
+    const snapMixed = await startMagpieSwarm(
+      {
+        title: "Mixed Main and Isolated Worktree",
+        model: "mock/test-model",
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        autoMergeWorktrees: false,
+        concurrency: 2,
+        configOverrides: cfgOverrides,
+        workers: [
+          { name: "main-worker", allowWrite: false, isolatedWorktree: false, task: "Inspect main" },
+          { name: "wt-worker", allowWrite: true, isolatedWorktree: true, task: "Edit in worktree" }
+        ]
+      },
+      baseEnv
+    );
+    for (const w of snapMixed.snapshot.workers) {
+      if (w.worktreePath) worktreesToCleanup.push(w.worktreePath);
+    }
+
+    assert.equal(snapMixed.snapshot.status, "completed");
+    assert.equal(readsMain, 1, `Expected main AGENTS.md to be preloaded once for main-worker, got ${readsMain}`);
+    assert.equal(readsWorktree, 1, `Expected isolated worktree AGENTS.md to be read once for wt-worker, got ${readsWorktree}`);
+    assert.equal(gateway.capturedSystems.length, 2);
+
+    const mainSystems = gateway.capturedSystems.filter((s) => s.includes("MARKER_UNCOMMITTED_MAIN_RULE"));
+    const wtSystems = gateway.capturedSystems.filter((s) => s.includes("MARKER_COMMITTED_WORKTREE_RULE"));
+    assert.equal(mainSystems.length, 1, "Expected exactly 1 worker (main-worker) to receive main workspace rules");
+    assert.equal(wtSystems.length, 1, "Expected exactly 1 worker (wt-worker) to receive committed worktree rules");
+    assert.equal(
+      wtSystems[0].includes("MARKER_UNCOMMITTED_MAIN_RULE"),
+      false,
+      "Isolated worktree worker must not inherit uncommitted main workspace preloaded rules"
+    );
+  } finally {
+    fsp.readFile = origReadFile;
+    if (worktreesToCleanup.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees: worktreesToCleanup }).catch(() => {});
+    }
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
   }
 });

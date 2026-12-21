@@ -543,7 +543,8 @@ async function executeProtocolAttempt({
   baseNotes,
   maxTokens,
   temperature,
-  responseFormat
+  responseFormat,
+  signal
 }) {
   const startedAt = Date.now();
   const provider = modelMeta?.owned_by || String(modelId || "").split("/")[0] || "unknown";
@@ -568,6 +569,7 @@ async function executeProtocolAttempt({
       maxTokens,
       temperature,
       responseFormat,
+      signal,
       startedAt
     });
     return buildProtocolAttemptResult(res, { ...resultContext, protocolUsed: "responses" });
@@ -585,6 +587,7 @@ async function executeProtocolAttempt({
       maxTokens,
       temperature,
       responseFormat,
+      signal,
       startedAt
     });
     return buildProtocolAttemptResult(res, { ...resultContext, protocolUsed: "messages" });
@@ -614,7 +617,8 @@ async function executeProtocolAttempt({
       body,
       startedAt,
       timeoutMs: cfg.timeoutMs,
-      firstByteTimeoutMs
+      firstByteTimeoutMs,
+      signal
     });
 
     return buildProtocolAttemptResult(streamed, { ...resultContext, protocolUsed: "chat" });
@@ -624,7 +628,8 @@ async function executeProtocolAttempt({
     method: "POST",
     headers: authHeaders,
     body,
-    timeoutMs: cfg.timeoutMs
+    timeoutMs: cfg.timeoutMs,
+    signal
   });
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     throw new Error(
@@ -653,7 +658,8 @@ async function executeSingleAttempt({
   maxTokens,
   temperature,
   responseFormat,
-  endpoint
+  endpoint,
+  signal
 }) {
   if (
     isTosBlockedModel(modelId, cfg.tosBlockedProviders) ||
@@ -693,12 +699,16 @@ async function executeSingleAttempt({
     baseNotes,
     maxTokens,
     temperature,
-    responseFormat
+    responseFormat,
+    signal
   };
 
   try {
     return await executeProtocolAttempt(attemptArgs);
   } catch (err) {
+    if (signal?.aborted || err?.name === "AbortError") {
+      throw err;
+    }
     const status = Number(err?.status || 0);
     if (
       isAuto &&
@@ -725,6 +735,9 @@ export async function invokeMagpieRaw(options) {
   try {
     return await executeSingleAttempt({ ...options, cfg });
   } catch (err) {
+    if (options?.signal?.aborted || err?.name === "AbortError") {
+      throw err;
+    }
     if (cfg.autoFallback !== false && err?.retryable && Array.isArray(options.allowedModels)) {
       const alt = findFallbackCandidate(options.modelId, options.allowedModels);
       if (alt) {

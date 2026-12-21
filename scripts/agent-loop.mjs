@@ -26,6 +26,7 @@ import {
   runPostEditSyntaxCheck,
   searchWorkspaceText
 } from "./code-intel.mjs";
+import { createUsageAccumulator } from "./usage-accounting.mjs";
 import {
   IGNORED_DIRS,
   SENSITIVE_BASENAME_RE,
@@ -1453,6 +1454,9 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     Array.isArray(priorSession?.activatedGlobRules) ? priorSession.activatedGlobRules : []
   );
 
+  const usageAccumulator = createUsageAccumulator(priorSession?.usage);
+  const initialUsage = usageAccumulator.getSummary();
+
   // Backward-compatible seed tracking: missing or malformed metadata on legacy sessions defaults to empty.
   const injectedSeedFiles = new Map();
   if (
@@ -1480,9 +1484,34 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     compactedToolOutputs: 0,
     dirtySinceVerify: false,
     verifyResult: null,
-    totalPromptTokens: 0,
-    totalCompletionTokens: 0,
+    usageAccumulator,
+    totalPromptTokens: initialUsage.promptTokens,
+    totalCompletionTokens: initialUsage.completionTokens,
     turnsExecuted: Number(priorSession?.turnsExecuted || 0)
+  };
+
+  const syncUsageTotals = () => {
+    const summary = tracker.usageAccumulator.getSummary();
+    tracker.totalPromptTokens = summary.promptTokens;
+    tracker.totalCompletionTokens = summary.completionTokens;
+    return summary;
+  };
+
+  const recordFailedTurnError = (err) => {
+    if (!err || typeof err !== "object") return;
+    if (err.failedAttemptUsage && typeof err.failedAttemptUsage === "object") {
+      tracker.usageAccumulator.mergeFailedAttemptSummary(err.failedAttemptUsage);
+    } else if (Array.isArray(err.failedAttempts) && err.failedAttempts.length > 0) {
+      for (const fa of err.failedAttempts) {
+        tracker.usageAccumulator.recordFailedAttempt(fa);
+      }
+    } else if (err.partialUsage) {
+      tracker.usageAccumulator.recordFailedAttempt({
+        usage: err.partialUsage,
+        error: String(err.message || "").slice(0, 200)
+      });
+    }
+    syncUsageTotals();
   };
 
   let injectedInitialContext = hasPriorMessages;
@@ -1508,6 +1537,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     tracker,
 
     getStats() {
+      const usageSummary = syncUsageTotals();
       return {
         resolvedModel: resolved.modelId,
         provider: resolved.meta?.owned_by || resolved.modelId.split("/")[0] || "unknown",
@@ -1523,8 +1553,10 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         commandsRun: [...tracker.commandsRun],
         verifyResult: tracker.verifyResult,
         stepLogs: [...tracker.stepLogs],
-        totalPromptTokens: tracker.totalPromptTokens,
-        totalCompletionTokens: tracker.totalCompletionTokens
+        totalPromptTokens: usageSummary.promptTokens,
+        totalCompletionTokens: usageSummary.completionTokens,
+        usage: usageSummary,
+        estimatedCostUsd: usageSummary.estimatedCostUsd
       };
     },
 
@@ -1668,6 +1700,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
             signal
           );
         } catch (err) {
+          recordFailedTurnError(err);
           if (err?.name === "AbortError" || shouldStop()) {
             stopped = true;
             exhaustedSteps = false;
@@ -1679,10 +1712,8 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         if (turn.protocolUsed) {
           tracker.protocolsUsed.add(turn.protocolUsed);
         }
-        tracker.totalPromptTokens += Number(turn.usage?.prompt_tokens ?? turn.usage?.input_tokens ?? 0);
-        tracker.totalCompletionTokens += Number(
-          turn.usage?.completion_tokens ?? turn.usage?.output_tokens ?? 0
-        );
+        tracker.usageAccumulator.recordCall(turn);
+        syncUsageTotals();
 
         if (shouldStop()) {
           stopped = true;
@@ -1934,10 +1965,8 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
           if (wrapTurn.protocolUsed) {
             tracker.protocolsUsed.add(wrapTurn.protocolUsed);
           }
-          tracker.totalPromptTokens += Number(wrapTurn.usage?.prompt_tokens ?? wrapTurn.usage?.input_tokens ?? 0);
-          tracker.totalCompletionTokens += Number(
-            wrapTurn.usage?.completion_tokens ?? wrapTurn.usage?.output_tokens ?? 0
-          );
+          tracker.usageAccumulator.recordCall(wrapTurn);
+          syncUsageTotals();
           finalAnswer = wrapTurn.content || "(Step limit reached.)";
           if (wrapTurn.assistantMessage && typeof wrapTurn.assistantMessage === "object") {
             messages.push({
@@ -1949,6 +1978,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
             messages.push({ role: "assistant", content: finalAnswer });
           }
         } catch (err) {
+          recordFailedTurnError(err);
           if (err?.name === "AbortError" || shouldStop()) {
             stopped = true;
           } else {
@@ -2032,6 +2062,8 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
       activatedGlobRules: res.activatedGlobRules,
       injectedSeedFiles: Object.fromEntries(actor.injectedSeedFiles),
       protocolsUsed: res.protocolsUsed,
+      usage: res.usage,
+      estimatedCostUsd: res.estimatedCostUsd ?? null,
       lastSummary: truncateUtf8Text(res.finalAnswer || "", 1200),
       messages: sanitizeMessagesForAgentStorage(actor.messages)
     };
@@ -2063,6 +2095,8 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
     stepLogs: res.stepLogs,
     totalPromptTokens: res.totalPromptTokens,
     totalCompletionTokens: res.totalCompletionTokens,
+    usage: res.usage,
+    estimatedCostUsd: res.estimatedCostUsd ?? null,
     latencyMs: res.latencyMs,
     finalAnswer: res.finalAnswer
   };

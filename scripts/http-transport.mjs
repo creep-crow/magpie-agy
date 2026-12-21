@@ -1,6 +1,7 @@
 import http from "node:http";
 import https from "node:https";
 import { StringDecoder } from "node:string_decoder";
+import { mergeStreamUsage, normalizeChatUsage } from "./usage-accounting.mjs";
 import { validateGatewayUrl } from "./config.mjs";
 
 const httpAgent = new http.Agent({
@@ -540,7 +541,7 @@ export function parseChatCompletionResponse(data, fallbackModel, timing = {}) {
     assistantMessage: buildChatAssistantMessage(content, reasoning, toolCalls),
     toolCalls,
     finishReason: choice?.finish_reason || "stop",
-    usage: payload.usage || null,
+    usage: normalizeChatUsage(payload.usage),
     ttftMs: timing?.ttftMs,
     latencyMs: timing?.latencyMs
   };
@@ -548,104 +549,136 @@ export function parseChatCompletionResponse(data, fallbackModel, timing = {}) {
 
 /**
  * Streams an OpenAI-compatible /v1/chat/completions response over SSE using a pooled keep-alive socket.
- * Automatically handles non-SSE JSON fallback if an upstream ignores stream=true.
+ * Automatically retries once without `stream_options` if a proxy rejects it with HTTP 400,
+ * handles non-SSE JSON fallback if an upstream ignores stream=true, and normalizes proxy usage fields.
  */
 export async function streamChatCompletion(rawUrl, options = {}) {
   const startedAt = options.startedAt || Date.now();
   const timeoutMs = options.timeoutMs || 180_000;
   const firstByteTimeoutMs = Math.min(timeoutMs, options.firstByteTimeoutMs || 60_000);
 
-  const bodyObj = {
-    ...options.body,
-    stream: true,
-    stream_options: { include_usage: true }
-  };
-
-  let resolvedModel = bodyObj.model;
-  let finishReason = "stop";
-  let usage = null;
-  const contentParts = [];
-  const reasoningParts = [];
-  const toolCallMap = new Map();
-
-  const sseRes = await streamSseRequest(rawUrl, {
-    method: "POST",
-    headers: options.headers,
-    body: bodyObj,
-    startedAt,
-    timeoutMs,
-    firstByteTimeoutMs,
-    signal: options.signal,
-    onEvent: ({ data: evt, done, markFirstContent }) => {
-      if (done || !evt || typeof evt !== "object") return;
-
-      if (evt.error) {
-        const err = new Error(`Magpie stream error: ${evt.error.message || JSON.stringify(evt.error)}`);
-        err.retryable = false;
-        throw err;
-      }
-
-      if (evt.model) resolvedModel = evt.model;
-      if (evt.usage) usage = evt.usage;
-
-      const choice = Array.isArray(evt.choices) ? evt.choices[0] : null;
-      if (!choice) return;
-      if (choice.finish_reason) finishReason = choice.finish_reason;
-
-      const delta = choice.delta || choice.message || {};
-      if (delta.content) {
-        markFirstContent();
-        contentParts.push(typeof delta.content === "string" ? delta.content : String(delta.content));
-      }
-      const rChunk = delta.reasoning_content ?? delta.reasoning;
-      if (typeof rChunk === "string" && rChunk) {
-        markFirstContent();
-        reasoningParts.push(rChunk);
-      }
-      if (Array.isArray(delta.tool_calls)) {
-        markFirstContent();
-        for (const tc of delta.tool_calls) {
-          const idx = tc.index ?? 0;
-          let acc = toolCallMap.get(idx);
-          if (!acc) {
-            acc = {
-              id: tc.id || `call_${idx}`,
-              type: tc.type || "function",
-              function: { name: "", arguments: "" }
-            };
-            toolCallMap.set(idx, acc);
-          }
-          if (tc.id) acc.id = tc.id;
-          if (tc.type) acc.type = tc.type;
-          if (tc.function?.name) acc.function.name += tc.function.name;
-          if (tc.function?.arguments) acc.function.arguments += tc.function.arguments;
-        }
-      }
+  const runAttempt = async (includeStreamOptions) => {
+    const bodyObj = {
+      ...options.body,
+      stream: true
+    };
+    if (includeStreamOptions) {
+      bodyObj.stream_options = { include_usage: true };
+    } else {
+      delete bodyObj.stream_options;
     }
-  });
 
-  if (!sseRes.isSse) {
-    return parseChatCompletionResponse(sseRes.json, bodyObj.model, {
+    let resolvedModel = bodyObj.model;
+    let finishReason = "stop";
+    let usage = null;
+    const contentParts = [];
+    const reasoningParts = [];
+    const toolCallMap = new Map();
+
+    let sseRes;
+    try {
+      sseRes = await streamSseRequest(rawUrl, {
+        method: "POST",
+        headers: options.headers,
+        body: bodyObj,
+        startedAt,
+        timeoutMs,
+        firstByteTimeoutMs,
+        signal: options.signal,
+        onEvent: ({ data: evt, done, markFirstContent }) => {
+          if (done || !evt || typeof evt !== "object") return;
+
+          if (evt.error) {
+            const err = new Error(`Magpie stream error: ${evt.error.message || JSON.stringify(evt.error)}`);
+            err.retryable =
+              evt.error.type === "overloaded_error" ||
+              evt.error.type === "rate_limit_error" ||
+              evt.error.code === "rate_limit_exceeded";
+            throw err;
+          }
+
+          if (evt.model) resolvedModel = evt.model;
+          if (evt.usage) usage = mergeStreamUsage(usage, evt.usage);
+
+          const choice = Array.isArray(evt.choices) ? evt.choices[0] : null;
+          if (!choice) return;
+          if (choice.finish_reason) finishReason = choice.finish_reason;
+
+          const delta = choice.delta || choice.message || {};
+          if (delta.content) {
+            markFirstContent();
+            contentParts.push(typeof delta.content === "string" ? delta.content : String(delta.content));
+          }
+          const rChunk = delta.reasoning_content ?? delta.reasoning;
+          if (typeof rChunk === "string" && rChunk) {
+            markFirstContent();
+            reasoningParts.push(rChunk);
+          }
+          if (Array.isArray(delta.tool_calls)) {
+            markFirstContent();
+            for (const tc of delta.tool_calls) {
+              const idx = tc.index ?? 0;
+              let acc = toolCallMap.get(idx);
+              if (!acc) {
+                acc = {
+                  id: tc.id || `call_${idx}`,
+                  type: tc.type || "function",
+                  function: { name: "", arguments: "" }
+                };
+                toolCallMap.set(idx, acc);
+              }
+              if (tc.id) acc.id = tc.id;
+              if (tc.type) acc.type = tc.type;
+              if (tc.function?.name) acc.function.name += tc.function.name;
+              if (tc.function?.arguments) acc.function.arguments += tc.function.arguments;
+            }
+          }
+        }
+      });
+    } catch (err) {
+      if (err && typeof err === "object" && usage && !err.partialUsage) {
+        err.partialUsage = normalizeChatUsage(usage);
+      }
+      throw err;
+    }
+
+    if (!sseRes.isSse) {
+      return parseChatCompletionResponse(sseRes.json, bodyObj.model, {
+        ttftMs: sseRes.ttftMs,
+        latencyMs: sseRes.latencyMs
+      });
+    }
+
+    const content = contentParts.join("");
+    const reasoning = reasoningParts.length > 0 ? reasoningParts.join("") : null;
+    const toolCalls = Array.from(toolCallMap.entries())
+      .sort((a, b) => a[0] - b[0])
+      .map(([, v]) => v);
+
+    return {
+      model: resolvedModel,
+      content,
+      reasoning,
+      assistantMessage: buildChatAssistantMessage(content, reasoning, toolCalls),
+      toolCalls,
+      finishReason,
+      usage: normalizeChatUsage(usage),
       ttftMs: sseRes.ttftMs,
       latencyMs: sseRes.latencyMs
-    });
-  }
-
-  const content = contentParts.join("");
-  const reasoning = reasoningParts.length > 0 ? reasoningParts.join("") : null;
-  const toolCalls = Array.from(toolCallMap.entries())
-    .sort((a, b) => a[0] - b[0])
-    .map(([, v]) => v);
-
-  return {
-    model: resolvedModel,
-    content,
-    reasoning,
-    assistantMessage: buildChatAssistantMessage(content, reasoning, toolCalls),
-    toolCalls,
-    finishReason,
-    usage,
-    ttftMs: sseRes.ttftMs,
-    latencyMs: sseRes.latencyMs
+    };
   };
+
+  try {
+    return await runAttempt(true);
+  } catch (err) {
+    if (
+      !options.signal?.aborted &&
+      err?.name !== "AbortError" &&
+      Number(err?.status) === 400 &&
+      !err?.receivedAnyPayload
+    ) {
+      return await runAttempt(false);
+    }
+    throw err;
+  }
 }

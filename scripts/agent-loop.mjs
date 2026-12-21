@@ -6,6 +6,7 @@ import path from "node:path";
 import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
 import { loadContextFiles, parseFileSpec } from "./context-loader.mjs";
 import {
+  assertNotTosBlocked,
   fetchMagpieModels,
   getModelInputModalities,
   invokeMagpieRaw,
@@ -1070,6 +1071,8 @@ function raceWithSignal(promise, signal) {
 export async function createMagpieAgentActor(params = {}, env = process.env) {
   const priorSession = params.priorSession && typeof params.priorSession === "object" ? params.priorSession : null;
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
+  const requestedModel = params.model || priorSession?.model;
+  assertNotTosBlocked(requestedModel, cfg);
   const workspaceRoot = canonicalizeExistingPath(
     params.workspaceRoot || priorSession?.workspaceRoot || process.cwd()
   );
@@ -1126,7 +1129,6 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
       : Promise.resolve(null)
   ]);
 
-  const requestedModel = params.model || priorSession?.model;
   const resolved = resolveModelSelection(requestedModel, allowedModels, cfg);
   if (resolved.meta && resolved.meta.tool_call === false) {
     throw new Error(`Model "${resolved.modelId}" does not advertise tool_call support.`);

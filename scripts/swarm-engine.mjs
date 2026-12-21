@@ -18,7 +18,8 @@ import {
   detectGitRepo,
   getWorkerWorktreeBranch,
   getWorktreeSummary,
-  mergeSwarmWorktrees
+  mergeSwarmWorktrees,
+  snapshotWorkerWorktree
 } from "./worktree-manager.mjs";
 
 const VALID_ROLES = new Set(["author", "verifier", "researcher"]);
@@ -372,6 +373,9 @@ function buildWorkerSnapshots(runtime) {
     status: w.status,
     isolatedWorktree: Boolean(w.isolatedWorktree),
     worktreePath: w.worktreePath || null,
+    branch: w.branch || null,
+    baseCommit: w.baseCommit || null,
+    snapshotCommit: w.snapshotCommit || null,
     stepsExecuted: w.stepsExecuted,
     wakeups: w.wakeups,
     filesRead: [...w.filesRead],
@@ -382,7 +386,10 @@ function buildWorkerSnapshots(runtime) {
       completion: w.tokens.completion
     },
     lastSummary: w.lastSummary || "",
-    error: w.error || null
+    error: w.error || null,
+    ...(Array.isArray(w.stagingConflicts) && w.stagingConflicts.length > 0
+      ? { stagingConflicts: w.stagingConflicts.map((c) => ({ ...c, workers: [...(c.workers || [])] })) }
+      : {})
   }));
 }
 
@@ -825,6 +832,7 @@ async function finalizeSwarmIfIdle(runtime) {
       if (!w.lastSummary) {
         w.lastSummary = "Completed waiting state after peers finished.";
       }
+      await snapshotIsolatedWorker(w);
     }
     bumpRevision(runtime);
     // Check if settling unlocked any remaining pending DAG workers
@@ -904,6 +912,96 @@ function pumpScheduler(runtime) {
   }
 }
 
+async function snapshotIsolatedWorker(worker) {
+  if (!worker || !worker.isolatedWorktree || !worker.worktreePath || !fs.existsSync(worker.worktreePath)) {
+    return null;
+  }
+  const snap = await snapshotWorkerWorktree({
+    worktreePath: worker.worktreePath,
+    baseCommit: worker.baseCommit || null,
+    workerName: worker.name
+  });
+  worker.snapshotCommit = snap.snapshotCommit;
+  const mergedSet = new Set([...(worker.filesModified || []), ...(snap.modifiedFiles || [])]);
+  worker.filesModified = Array.from(mergedSet).sort((a, b) => a.localeCompare(b));
+  return snap;
+}
+
+function resolveTransitiveDependsOn(allWorkers, allowedNameSet) {
+  const byName = new Map((allWorkers || []).map((w) => [w.name, w]));
+  const memo = new Map();
+
+  function getAncestors(name, visiting) {
+    if (memo.has(name)) return memo.get(name);
+    const result = new Set();
+    if (visiting.has(name)) return result;
+    visiting.add(name);
+    const w = byName.get(name);
+    for (const dep of Array.isArray(w?.dependsOn) ? w.dependsOn : []) {
+      if (!dep || dep === name) continue;
+      if (allowedNameSet.has(dep)) {
+        result.add(dep);
+      }
+      for (const trans of getAncestors(dep, visiting)) {
+        result.add(trans);
+      }
+    }
+    visiting.delete(name);
+    memo.set(name, result);
+    return result;
+  }
+
+  const out = new Map();
+  for (const name of allowedNameSet) {
+    out.set(name, Array.from(getAncestors(name, new Set())));
+  }
+  return out;
+}
+
+function collectIsolatedUpstreamWorkers(runtime, worker) {
+  if (!worker || !Array.isArray(worker.dependsOn) || worker.dependsOn.length === 0) {
+    return [];
+  }
+  const visited = new Set();
+  const isolatedSet = new Set();
+
+  function visit(depName) {
+    if (!depName || visited.has(depName)) return;
+    visited.add(depName);
+    const dep = runtime.workerMap.get(depName);
+    if (!dep) return;
+    for (const parent of dep.dependsOn || []) {
+      visit(parent);
+    }
+    if (dep.isolatedWorktree && dep.worktreePath && fs.existsSync(dep.worktreePath)) {
+      isolatedSet.add(dep.name);
+    }
+  }
+
+  for (const depName of worker.dependsOn) {
+    visit(depName);
+  }
+
+  if (isolatedSet.size === 0) return [];
+
+  const effectiveDeps = resolveTransitiveDependsOn(runtime.workers, isolatedSet);
+  const upstreams = [];
+  for (const w of runtime.workers) {
+    if (!isolatedSet.has(w.name)) continue;
+    upstreams.push({
+      name: w.name,
+      phase: w.phase,
+      worktreePath: w.worktreePath,
+      branch: w.branch,
+      baseCommit: w.baseCommit,
+      snapshotCommit: w.snapshotCommit || null,
+      dependsOn: effectiveDeps.get(w.name) || []
+    });
+  }
+  upstreams.sort((a, b) => a.phase - b.phase);
+  return upstreams;
+}
+
 async function executeWorkerJob(runtime, worker, reason) {
   if (isSwarmStopped(runtime)) {
     if (worker.status === "pending" || worker.status === "working" || worker.status === "waiting") {
@@ -929,22 +1027,43 @@ async function executeWorkerJob(runtime, worker, reason) {
   worker.status = "working";
   worker.waitingOnPeer = null;
   worker.error = null;
+  worker.stagingConflicts = null;
   schedulePersist(runtime);
 
   try {
-    // 1. Lazily create isolated git worktree on first launch if enabled
+    // 1. Lazily create isolated git worktree on first launch if enabled or if any
+    //    direct/transitive upstream dependency ran in an isolated worktree
     let effectiveWorkspace = worker.customWorkspaceRoot || runtime.workspaceRoot;
     if (!worker.actor) {
-      if (worker.isolatedWorktree) {
+      const canStageFromSwarmRepo =
+        !worker.customWorkspaceRoot || worker.customWorkspaceRoot === runtime.workspaceRoot;
+      const upstreamWorktrees = canStageFromSwarmRepo
+        ? collectIsolatedUpstreamWorkers(runtime, worker)
+        : [];
+
+      if (worker.isolatedWorktree || upstreamWorktrees.length > 0) {
+        for (const upstream of upstreamWorktrees) {
+          if (!upstream.snapshotCommit) {
+            const upstreamWorker = runtime.workerMap.get(upstream.name);
+            const snap = await snapshotIsolatedWorker(upstreamWorker);
+            if (snap?.snapshotCommit) {
+              upstream.snapshotCommit = snap.snapshotCommit;
+            }
+          }
+        }
+
         const wt = await createWorkerWorktree({
           swarmId: runtime.swarmId,
           workerName: worker.name,
           workspaceRoot: runtime.workspaceRoot,
-          dataDir: runtime.cfg.dataDir
+          dataDir: runtime.cfg.dataDir,
+          upstreamWorktrees
         });
+        worker.isolatedWorktree = true;
         worker.worktreePath = wt.worktreePath;
         worker.branch = wt.branch;
         worker.baseCommit = wt.baseCommit;
+        worker.snapshotCommit = wt.baseCommit;
         effectiveWorkspace = wt.effectiveWorkdir || wt.worktreePath;
         schedulePersist(runtime);
       }
@@ -968,7 +1087,7 @@ async function executeWorkerJob(runtime, worker, reason) {
           reasoningEffort: worker.reasoningEffort,
           serviceTier: worker.serviceTier,
           system: buildWorkerSystemPrompt(runtime, worker),
-          prelistedFiles: runtime.sharedFileMap,
+          prelistedFiles: usesSwarmRoot ? runtime.sharedFileMap : undefined,
           preloadedModels: runtime.allowedModels,
           preloadedRules: usesSwarmRoot ? runtime.preloadedRules : undefined,
           extraTools: boardTools,
@@ -1140,18 +1259,8 @@ async function executeWorkerJob(runtime, worker, reason) {
       return;
     }
 
-    // Refresh worktree modified files if isolated
-    if (worker.isolatedWorktree && worker.worktreePath && fs.existsSync(worker.worktreePath)) {
-      try {
-        const wtSum = await getWorktreeSummary(worker.worktreePath, worker.baseCommit);
-        const mergedSet = new Set([...worker.filesModified, ...wtSum.modifiedFiles]);
-        worker.filesModified = Array.from(mergedSet).sort((a, b) => a.localeCompare(b));
-      } catch {
-        // ignore
-      }
-    }
-
     if (turnFlags.finishedViaTool) {
+      await snapshotIsolatedWorker(worker);
       worker.status = "done";
       // If this worker was doing rework for a waiting verifier and didn't explicitly mention it, wake the verifier back up!
       if (worker.reworkRequester) {
@@ -1172,6 +1281,16 @@ async function executeWorkerJob(runtime, worker, reason) {
         }
       }
     } else if (turnFlags.postedPeerRequest) {
+      // Refresh worktree modified files if isolated while waiting
+      if (worker.isolatedWorktree && worker.worktreePath && fs.existsSync(worker.worktreePath)) {
+        try {
+          const wtSum = await getWorktreeSummary(worker.worktreePath, worker.baseCommit);
+          const mergedSet = new Set([...worker.filesModified, ...wtSum.modifiedFiles]);
+          worker.filesModified = Array.from(mergedSet).sort((a, b) => a.localeCompare(b));
+        } catch {
+          // ignore
+        }
+      }
       // Worker intentionally paused after sending a fix_request/handoff to an active peer
       worker.status = "waiting";
       worker.waitingOnPeer = turnFlags.requestedPeerName;
@@ -1181,6 +1300,7 @@ async function executeWorkerJob(runtime, worker, reason) {
     } else {
       // Worker concluded via plain text without calling finish_task
       worker.lastSummary = turnRes.finalAnswer || worker.lastSummary || "Completed.";
+      await snapshotIsolatedWorker(worker);
       worker.status = "done";
       if (!turnFlags.postedDone && runtime.board.length < runtime.maxBoardMessages) {
         const doneText = worker.lastSummary.startsWith("[done]")
@@ -1222,6 +1342,13 @@ async function executeWorkerJob(runtime, worker, reason) {
     } else {
       worker.status = "failed";
       worker.error = err instanceof Error ? err.message : String(err);
+      if (Array.isArray(err?.conflicts) && err.conflicts.length > 0) {
+        worker.stagingConflicts = err.conflicts.map((c) => ({
+          file: c.file,
+          reason: c.reason,
+          workers: Array.isArray(c.workers) ? [...c.workers] : []
+        }));
+      }
       appendBoardMessage(runtime, {
         from: "system",
         to: ["@all"],
@@ -1261,13 +1388,17 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env) {
     };
   }
 
+  const existingNameSet = new Set(existingWorktrees.map((w) => w.name));
+  const effectiveDeps = resolveTransitiveDependsOn(runtimeOrSnapshot.workers || [], existingNameSet);
+
   const mergeResult = await mergeSwarmWorktrees({
     workspaceRoot,
     workers: existingWorktrees.map((w) => ({
       name: w.name,
       worktreePath: w.worktreePath,
       branch: w.branch || getWorkerWorktreeBranch(runtimeOrSnapshot.swarmId, w.name),
-      baseCommit: w.baseCommit || null
+      baseCommit: w.baseCommit || null,
+      dependsOn: effectiveDeps.get(w.name) || []
     }))
   });
 
@@ -1428,6 +1559,8 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       worktreePath: null,
       branch: null,
       baseCommit: null,
+      snapshotCommit: null,
+      stagingConflicts: null,
       verifyCommand,
       maxSteps: Math.max(1, Math.min(50, Number(spec?.maxSteps ?? params.maxSteps) || 16)),
       maxWakeups: Math.max(1, Math.min(20, Number(spec?.maxWakeups) || DEFAULT_MAX_WAKEUPS)),

@@ -106,16 +106,12 @@ async function statPathSafe(filePath) {
   }
 }
 
-async function collectCandidateStats(
-  resolvedDir,
-  candidateFiles,
-  concurrency = DEFAULT_REBUILD_CONCURRENCY
-) {
+async function collectCandidateStats(resolvedDir, candidateFiles, concurrency = DEFAULT_REBUILD_CONCURRENCY) {
   const statsByFile = new Map();
   await mapWithConcurrency(candidateFiles, concurrency, async (fileName) => {
     try {
       const st = await fsp.stat(path.join(resolvedDir, fileName));
-      if (st && st.isFile()) {
+      if (st?.isFile()) {
         statsByFile.set(fileName, toFileStatTuple(st));
       }
     } catch {
@@ -157,16 +153,14 @@ function isIndexInSync(indexData, statsByFile, liveOverrides = null) {
   const entries = indexData.entries;
   const fileStats = indexData.fileStats;
   const ignoredSet =
-    Array.isArray(indexData.ignoredFiles) && indexData.ignoredFiles.length > 0
-      ? new Set(indexData.ignoredFiles)
-      : null;
+    Array.isArray(indexData.ignoredFiles) && indexData.ignoredFiles.length > 0 ? new Set(indexData.ignoredFiles) : null;
   for (const [name, currentStat] of statsByFile.entries()) {
     const hasEntry = Object.hasOwn(entries, name);
-    const isIgnored = Boolean(ignoredSet && ignoredSet.has(name));
+    const isIgnored = Boolean(ignoredSet?.has(name));
     if (!hasEntry && !isIgnored) {
       return false;
     }
-    if (liveOverrides && liveOverrides.has(name)) {
+    if (liveOverrides?.has(name)) {
       continue;
     }
     if (!fileStatMatches(fileStats[name], currentStat)) {
@@ -181,7 +175,7 @@ function buildIndexPayload(entries, fileStats, ignoredFiles) {
     version: INDEX_VERSION,
     fileCount: Object.keys(entries).length + ignoredFiles.length,
     entries,
-    fileStats
+    fileStats,
   };
   if (ignoredFiles.length > 0) {
     payload.ignoredFiles = ignoredFiles;
@@ -195,7 +189,7 @@ function buildIndexPayload(entries, fileStats, ignoredFiles) {
 export function createMetadataIndex({
   extractSummary,
   concurrency = DEFAULT_REBUILD_CONCURRENCY,
-  resolveIndexPath = getMetadataIndexPath
+  resolveIndexPath = getMetadataIndexPath,
 }) {
   // resolvedDir -> { mtimeMs, size, data }
   const cache = new Map();
@@ -283,7 +277,7 @@ export function createMetadataIndex({
     const files = Array.from(statsByFile.keys());
     await mapWithConcurrency(files, concurrency, async (fileName) => {
       const currentStat = statsByFile.get(fileName);
-      if (liveOverrides && liveOverrides.has(fileName)) {
+      if (liveOverrides?.has(fileName)) {
         const liveSummary = liveOverrides.get(fileName);
         if (liveSummary && typeof liveSummary === "object") {
           entries[fileName] = liveSummary;
@@ -301,7 +295,7 @@ export function createMetadataIndex({
           fileStats[fileName] = currentStat;
           return;
         }
-        if (prevIgnored && prevIgnored.has(fileName)) {
+        if (prevIgnored?.has(fileName)) {
           ignoredFiles.push(fileName);
           fileStats[fileName] = currentStat;
           return;
@@ -367,7 +361,7 @@ export function createMetadataIndex({
       if ((dirVersions.get(resolvedDir) || 0) === versionBefore && dirStatBefore !== null) {
         const [dirStatNow, indexStatNow] = await Promise.all([
           statPathSafe(resolvedDir),
-          statPathSafe(resolveIndexPath(resolvedDir))
+          statPathSafe(resolveIndexPath(resolvedDir)),
         ]);
         const dirUnchanged = dirStatNow !== null && dirStatNow.mtimeMs === dirStatBefore.mtimeMs;
         const indexUnchanged =
@@ -513,6 +507,6 @@ export function createMetadataIndex({
     upsert,
     remove,
     clear,
-    invalidateCache
+    invalidateCache,
   };
 }

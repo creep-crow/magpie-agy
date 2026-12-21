@@ -7,18 +7,8 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
-import {
-  normalizeBaseUrl,
-  resolveRuntimeConfig,
-  updateStoredConfig,
-  validateGatewayUrl
-} from "./config.mjs";
-import {
-  parseChatCompletionResponse,
-  requestJson,
-  streamChatCompletion,
-  streamSseRequest
-} from "./http-transport.mjs";
+import { normalizeBaseUrl, resolveRuntimeConfig, updateStoredConfig, validateGatewayUrl } from "./config.mjs";
+import { parseChatCompletionResponse, requestJson, streamChatCompletion, streamSseRequest } from "./http-transport.mjs";
 import { askMagpieModel, invokeMagpieRaw, loadSessionHistory } from "./magpie-client.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -34,14 +24,14 @@ test("parseChatCompletionResponse parses string content, usage, model, and timin
           finish_reason: "length",
           message: {
             role: "assistant",
-            content: "Hello world"
-          }
-        }
+            content: "Hello world",
+          },
+        },
       ],
-      usage
+      usage,
     },
     "openai/gpt-5",
-    { ttftMs: 42, latencyMs: 128 }
+    { ttftMs: 42, latencyMs: 128 },
   );
 
   assert.deepEqual(result, {
@@ -50,13 +40,13 @@ test("parseChatCompletionResponse parses string content, usage, model, and timin
     reasoning: null,
     assistantMessage: {
       role: "assistant",
-      content: "Hello world"
+      content: "Hello world",
     },
     toolCalls: [],
     finishReason: "length",
     usage,
     ttftMs: 42,
-    latencyMs: 128
+    latencyMs: 128,
   });
   assert.equal("reasoning_content" in result.assistantMessage, false);
   assert.equal("tool_calls" in result.assistantMessage, false);
@@ -74,21 +64,21 @@ test("parseChatCompletionResponse normalizes array content parts", () => {
               { type: "text", text: "Part 2" },
               { type: "image_url" },
               null,
-              { type: "text", text: " Part 3" }
-            ]
-          }
-        }
-      ]
+              { type: "text", text: " Part 3" },
+            ],
+          },
+        },
+      ],
     },
     "fallback/model",
-    { ttftMs: 10, latencyMs: 25 }
+    { ttftMs: 10, latencyMs: 25 },
   );
 
   assert.equal(result.model, "fallback/model");
   assert.equal(result.content, "Part 1 Part 2 Part 3");
   assert.deepEqual(result.assistantMessage, {
     role: "assistant",
-    content: "Part 1 Part 2 Part 3"
+    content: "Part 1 Part 2 Part 3",
   });
   assert.equal(result.ttftMs, 10);
   assert.equal(result.latencyMs, 25);
@@ -102,13 +92,13 @@ test("parseChatCompletionResponse handles reasoning_content and reasoning fallba
           message: {
             content: "Answer",
             reasoning_content: "Primary chain of thought",
-            reasoning: "Fallback reasoning"
-          }
-        }
-      ]
+            reasoning: "Fallback reasoning",
+          },
+        },
+      ],
     },
     "test/model",
-    { ttftMs: 5, latencyMs: 15 }
+    { ttftMs: 5, latencyMs: 15 },
   );
   assert.equal(withPrimary.reasoning, "Primary chain of thought");
   assert.equal(withPrimary.assistantMessage.reasoning_content, "Primary chain of thought");
@@ -120,13 +110,13 @@ test("parseChatCompletionResponse handles reasoning_content and reasoning fallba
           message: {
             content: "Answer",
             reasoning_content: "",
-            reasoning: "Fallback reasoning"
-          }
-        }
-      ]
+            reasoning: "Fallback reasoning",
+          },
+        },
+      ],
     },
     "test/model",
-    { ttftMs: 5, latencyMs: 15 }
+    { ttftMs: 5, latencyMs: 15 },
   );
   assert.equal(withFallback.reasoning, "Fallback reasoning");
   assert.equal(withFallback.assistantMessage.reasoning_content, "Fallback reasoning");
@@ -138,13 +128,13 @@ test("parseChatCompletionResponse handles reasoning_content and reasoning fallba
           message: {
             content: "Answer",
             reasoning_content: "",
-            reasoning: 12345
-          }
-        }
-      ]
+            reasoning: 12345,
+          },
+        },
+      ],
     },
     "test/model",
-    { ttftMs: 5, latencyMs: 15 }
+    { ttftMs: 5, latencyMs: 15 },
   );
   assert.equal(withEmptyAndNonString.reasoning, null);
   assert.equal("reasoning_content" in withEmptyAndNonString.assistantMessage, false);
@@ -155,8 +145,8 @@ test("parseChatCompletionResponse preserves tool calls and sets assistantMessage
     {
       id: "call_1",
       type: "function",
-      function: { name: "read_file", arguments: '{"path":"README.md"}' }
-    }
+      function: { name: "read_file", arguments: '{"path":"README.md"}' },
+    },
   ];
 
   const toolOnly = parseChatCompletionResponse(
@@ -166,13 +156,13 @@ test("parseChatCompletionResponse preserves tool calls and sets assistantMessage
           finish_reason: "tool_calls",
           message: {
             content: null,
-            tool_calls: toolCalls
-          }
-        }
-      ]
+            tool_calls: toolCalls,
+          },
+        },
+      ],
     },
     "test/model",
-    { ttftMs: 12, latencyMs: 20 }
+    { ttftMs: 12, latencyMs: 20 },
   );
 
   assert.equal(toolOnly.content, "");
@@ -181,7 +171,7 @@ test("parseChatCompletionResponse preserves tool calls and sets assistantMessage
   assert.deepEqual(toolOnly.assistantMessage, {
     role: "assistant",
     content: null,
-    tool_calls: toolCalls
+    tool_calls: toolCalls,
   });
 
   const toolWithTextAndReasoning = parseChatCompletionResponse(
@@ -192,20 +182,20 @@ test("parseChatCompletionResponse preserves tool calls and sets assistantMessage
           message: {
             content: "Let me inspect that.",
             reasoning: "Need to read README first.",
-            tool_calls: toolCalls
-          }
-        }
-      ]
+            tool_calls: toolCalls,
+          },
+        },
+      ],
     },
     "test/model",
-    { ttftMs: 15, latencyMs: 30 }
+    { ttftMs: 15, latencyMs: 30 },
   );
 
   assert.deepEqual(toolWithTextAndReasoning.assistantMessage, {
     role: "assistant",
     content: "Let me inspect that.",
     reasoning_content: "Need to read README first.",
-    tool_calls: toolCalls
+    tool_calls: toolCalls,
   });
 });
 
@@ -213,7 +203,7 @@ test("parseChatCompletionResponse handles missing choices, missing message, and 
   for (const input of [null, undefined, {}, { choices: [] }, { choices: [{}] }]) {
     const result = parseChatCompletionResponse(input, "fallback/model", {
       ttftMs: 7,
-      latencyMs: 9
+      latencyMs: 9,
     });
     assert.deepEqual(result, {
       model: "fallback/model",
@@ -221,13 +211,13 @@ test("parseChatCompletionResponse handles missing choices, missing message, and 
       reasoning: null,
       assistantMessage: {
         role: "assistant",
-        content: ""
+        content: "",
       },
       toolCalls: [],
       finishReason: "stop",
       usage: null,
       ttftMs: 7,
-      latencyMs: 9
+      latencyMs: 9,
     });
   }
 });
@@ -239,8 +229,8 @@ test("streamChatCompletion handles SSE and non-SSE JSON fallback consistently", 
       res.write(
         `data: ${JSON.stringify({
           model: "openai/gpt-5-streamed",
-          choices: [{ delta: { reasoning_content: "Think ", content: "Hi " } }]
-        })}\n\n`
+          choices: [{ delta: { reasoning_content: "Think ", content: "Hi " } }],
+        })}\n\n`,
       );
       res.write(
         `data: ${JSON.stringify({
@@ -255,14 +245,14 @@ test("streamChatCompletion handles SSE and non-SSE JSON fallback consistently", 
                     index: 0,
                     id: "call_sse_1",
                     type: "function",
-                    function: { name: "ping", arguments: '{"ok":true}' }
-                  }
-                ]
-              }
-            }
+                    function: { name: "ping", arguments: '{"ok":true}' },
+                  },
+                ],
+              },
+            },
           ],
-          usage: { prompt_tokens: 10, completion_tokens: 5 }
-        })}\n\n`
+          usage: { prompt_tokens: 10, completion_tokens: 5 },
+        })}\n\n`,
       );
       res.end("data: [DONE]\n\n");
       return;
@@ -283,14 +273,14 @@ test("streamChatCompletion handles SSE and non-SSE JSON fallback consistently", 
                   {
                     id: "call_json_1",
                     type: "function",
-                    function: { name: "ping", arguments: '{"ok":true}' }
-                  }
-                ]
-              }
-            }
+                    function: { name: "ping", arguments: '{"ok":true}' },
+                  },
+                ],
+              },
+            },
           ],
-          usage: { prompt_tokens: 10, completion_tokens: 5 }
-        })
+          usage: { prompt_tokens: 10, completion_tokens: 5 },
+        }),
       );
       return;
     }
@@ -306,7 +296,7 @@ test("streamChatCompletion handles SSE and non-SSE JSON fallback consistently", 
   try {
     const sseResult = await streamChatCompletion(`${baseUrl}/sse`, {
       body: { model: "openai/gpt-5", messages: [{ role: "user", content: "hello" }] },
-      timeoutMs: 5000
+      timeoutMs: 5000,
     });
     assert.equal(sseResult.model, "openai/gpt-5-streamed");
     assert.equal(sseResult.content, "Hi there!");
@@ -321,16 +311,16 @@ test("streamChatCompletion handles SSE and non-SSE JSON fallback consistently", 
         {
           id: "call_sse_1",
           type: "function",
-          function: { name: "ping", arguments: '{"ok":true}' }
-        }
-      ]
+          function: { name: "ping", arguments: '{"ok":true}' },
+        },
+      ],
     });
     assert.equal(typeof sseResult.ttftMs, "number");
     assert.equal(typeof sseResult.latencyMs, "number");
 
     const jsonResult = await streamChatCompletion(`${baseUrl}/json-fallback`, {
       body: { model: "openai/gpt-5", messages: [{ role: "user", content: "hello" }] },
-      timeoutMs: 5000
+      timeoutMs: 5000,
     });
     assert.equal(jsonResult.model, "openai/gpt-5-json");
     assert.equal(jsonResult.content, "Hi there!");
@@ -345,9 +335,9 @@ test("streamChatCompletion handles SSE and non-SSE JSON fallback consistently", 
         {
           id: "call_json_1",
           type: "function",
-          function: { name: "ping", arguments: '{"ok":true}' }
-        }
-      ]
+          function: { name: "ping", arguments: '{"ok":true}' },
+        },
+      ],
     });
     assert.equal(typeof jsonResult.ttftMs, "number");
     assert.equal(typeof jsonResult.latencyMs, "number");
@@ -373,8 +363,8 @@ test("invokeMagpieRaw returns the 15-field protocol result shape for both stream
             `data: ${JSON.stringify({
               model: "openai/gpt-5",
               choices: [{ finish_reason: "stop", delta: { content: "Streamed reply" } }],
-              usage: { prompt_tokens: 1000, completion_tokens: 500 }
-            })}\n\n`
+              usage: { prompt_tokens: 1000, completion_tokens: 500 },
+            })}\n\n`,
           );
           res.end("data: [DONE]\n\n");
           return;
@@ -388,12 +378,12 @@ test("invokeMagpieRaw returns the 15-field protocol result shape for both stream
                 finish_reason: "stop",
                 message: {
                   content: "JSON reply",
-                  reasoning: "Quick thought"
-                }
-              }
+                  reasoning: "Quick thought",
+                },
+              },
             ],
-            usage: { prompt_tokens: 1000, completion_tokens: 500 }
-          })
+            usage: { prompt_tokens: 1000, completion_tokens: 500 },
+          }),
         );
       });
       return;
@@ -409,7 +399,7 @@ test("invokeMagpieRaw returns the 15-field protocol result shape for both stream
     id: "openai/gpt-5",
     owned_by: "openai",
     reasoning: true,
-    pricing: { prompt: 0.00001, completion: 0.00002 }
+    pricing: { prompt: 0.00001, completion: 0.00002 },
   };
 
   try {
@@ -419,12 +409,12 @@ test("invokeMagpieRaw returns the 15-field protocol result shape for both stream
         apiKey: "test-key",
         timeoutMs: 5000,
         stream: false,
-        tosBlockedProviders: ["agy"]
+        tosBlockedProviders: ["agy"],
       },
       modelId: "openai/gpt-5",
       modelMeta,
       messages: [{ role: "user", content: "hello" }],
-      endpoint: "chat"
+      endpoint: "chat",
     });
 
     assert.equal(nonStreamRes.model, "openai/gpt-5");
@@ -435,7 +425,7 @@ test("invokeMagpieRaw returns the 15-field protocol result shape for both stream
     assert.deepEqual(nonStreamRes.assistantMessage, {
       role: "assistant",
       content: "JSON reply",
-      reasoning_content: "Quick thought"
+      reasoning_content: "Quick thought",
     });
     assert.deepEqual(nonStreamRes.toolCalls, []);
     assert.equal(nonStreamRes.finishReason, "stop");
@@ -452,12 +442,12 @@ test("invokeMagpieRaw returns the 15-field protocol result shape for both stream
         apiKey: "test-key",
         timeoutMs: 5000,
         stream: true,
-        tosBlockedProviders: ["agy"]
+        tosBlockedProviders: ["agy"],
       },
       modelId: "openai/gpt-5",
       modelMeta,
       messages: [{ role: "user", content: "hello" }],
-      endpoint: "chat"
+      endpoint: "chat",
     });
 
     assert.equal(streamRes.model, "openai/gpt-5");
@@ -467,7 +457,7 @@ test("invokeMagpieRaw returns the 15-field protocol result shape for both stream
     assert.equal(streamRes.reasoning, null);
     assert.deepEqual(streamRes.assistantMessage, {
       role: "assistant",
-      content: "Streamed reply"
+      content: "Streamed reply",
     });
     assert.deepEqual(streamRes.toolCalls, []);
     assert.equal(streamRes.finishReason, "stop");
@@ -489,8 +479,8 @@ test("invokeMagpieRaw non-streaming chat preserves tool_calls responses with mes
     {
       id: "call_tool_only_1",
       type: "function",
-      function: { name: "lookup_status", arguments: '{"id":42}' }
-    }
+      function: { name: "lookup_status", arguments: '{"id":42}' },
+    },
   ];
 
   const server = http.createServer((req, res) => {
@@ -505,12 +495,12 @@ test("invokeMagpieRaw non-streaming chat preserves tool_calls responses with mes
               message: {
                 role: "assistant",
                 content: null,
-                tool_calls: toolCalls
-              }
-            }
+                tool_calls: toolCalls,
+              },
+            },
           ],
-          usage: { prompt_tokens: 100, completion_tokens: 20 }
-        })
+          usage: { prompt_tokens: 100, completion_tokens: 20 },
+        }),
       );
       return;
     }
@@ -529,12 +519,12 @@ test("invokeMagpieRaw non-streaming chat preserves tool_calls responses with mes
         apiKey: "test-key",
         timeoutMs: 5000,
         stream: false,
-        tosBlockedProviders: ["agy"]
+        tosBlockedProviders: ["agy"],
       },
       modelId: "openai/gpt-5",
       modelMeta: { id: "openai/gpt-5", owned_by: "openai" },
       messages: [{ role: "user", content: "check status" }],
-      endpoint: "chat"
+      endpoint: "chat",
     });
 
     assert.equal(res.content, "");
@@ -543,7 +533,7 @@ test("invokeMagpieRaw non-streaming chat preserves tool_calls responses with mes
     assert.deepEqual(res.assistantMessage, {
       role: "assistant",
       content: null,
-      tool_calls: toolCalls
+      tool_calls: toolCalls,
     });
   } finally {
     server.close();
@@ -560,10 +550,10 @@ test("askMagpieModel rejects non-streaming JSON null without modifying saveToFil
           data: [
             {
               id: "openai/gpt-5",
-              owned_by: "openai"
-            }
-          ]
-        })
+              owned_by: "openai",
+            },
+          ],
+        }),
       );
       return;
     }
@@ -602,12 +592,12 @@ test("askMagpieModel rejects non-streaming JSON null without modifying saveToFil
               baseUrl,
               apiKey: "test-key",
               timeoutMs: 5000,
-              stream: false
-            }
+              stream: false,
+            },
           },
-          env
+          env,
         ),
-      /Invalid JSON chat completion payload/
+      /Invalid JSON chat completion payload/,
     );
 
     const fileContent = await fsp.readFile(outFile, "utf8");
@@ -635,7 +625,7 @@ test("normalizeBaseUrl and validateGatewayUrl enforce schemes, reject credential
     "file:///etc/passwd",
     "ftp://placeholder-user:placeholder-pass@127.0.0.1:3425?token=placeholder-query-val",
     "javascript:alert(1)",
-    "ws://127.0.0.1:3425"
+    "ws://127.0.0.1:3425",
   ]) {
     for (const fn of [normalizeBaseUrl, validateGatewayUrl]) {
       assert.throws(
@@ -646,7 +636,7 @@ test("normalizeBaseUrl and validateGatewayUrl enforce schemes, reject credential
           assert.equal(err.message.includes("placeholder-pass"), false);
           assert.equal(err.message.includes("placeholder-query-val"), false);
           return true;
-        }
+        },
       );
     }
   }
@@ -661,7 +651,7 @@ test("normalizeBaseUrl and validateGatewayUrl enforce schemes, reject credential
         assert.equal(err.message.includes("placeholder-pass"), false);
         assert.equal(err.message.includes("placeholder-query-val"), false);
         return true;
-      }
+      },
     );
   }
 
@@ -670,18 +660,18 @@ test("normalizeBaseUrl and validateGatewayUrl enforce schemes, reject credential
     {
       url: "http://placeholder-user:placeholder-pass@127.0.0.1:3425?token=placeholder-query-val",
       expectedHost: "127.0.0.1:3425",
-      forbidden: ["placeholder-user", "placeholder-pass", "placeholder-query-val"]
+      forbidden: ["placeholder-user", "placeholder-pass", "placeholder-query-val"],
     },
     {
       url: "http://placeholder-user@localhost:3425",
       expectedHost: "localhost:3425",
-      forbidden: ["placeholder-user"]
+      forbidden: ["placeholder-user"],
     },
     {
       url: "https://:placeholder-secret@127.0.0.1:8443",
       expectedHost: "127.0.0.1:8443",
-      forbidden: ["placeholder-secret"]
-    }
+      forbidden: ["placeholder-secret"],
+    },
   ]) {
     for (const fn of [normalizeBaseUrl, validateGatewayUrl]) {
       assert.throws(
@@ -693,7 +683,7 @@ test("normalizeBaseUrl and validateGatewayUrl enforce schemes, reject credential
             assert.equal(err.message.includes(token), false, `Error message must not leak "${token}": ${err.message}`);
           }
           return true;
-        }
+        },
       );
     }
   }
@@ -707,7 +697,7 @@ test("normalizeBaseUrl and validateGatewayUrl enforce schemes, reject credential
       assert.equal(err.message.includes("placeholder-query-val"), false);
       assert.equal(err.message.includes("api_key="), false);
       return true;
-    }
+    },
   );
   assert.throws(
     () => normalizeBaseUrl("http://127.0.0.1:3425#placeholder-frag-val"),
@@ -716,7 +706,7 @@ test("normalizeBaseUrl and validateGatewayUrl enforce schemes, reject credential
       assert.ok(err.message.includes("127.0.0.1:3425"));
       assert.equal(err.message.includes("placeholder-frag-val"), false);
       return true;
-    }
+    },
   );
 
   // Non-loopback hosts blocked by default
@@ -724,7 +714,7 @@ test("normalizeBaseUrl and validateGatewayUrl enforce schemes, reject credential
     "http://169.254.169.254/latest/meta-data",
     "https://evil.example.com",
     "http://0.0.0.0:3425",
-    "http://127.0.0.1.evil.com:3425"
+    "http://127.0.0.1.evil.com:3425",
   ]) {
     assert.throws(() => normalizeBaseUrl(bad, {}), /Blocked non-loopback/i);
     assert.throws(() => validateGatewayUrl(bad, {}), /Blocked non-loopback/i);
@@ -733,26 +723,26 @@ test("normalizeBaseUrl and validateGatewayUrl enforce schemes, reject credential
   // Explicit MAGPIE_ALLOWED_HOSTS opt-in (wildcard '*' must be ignored)
   assert.throws(
     () => normalizeBaseUrl("https://evil.example.com", { MAGPIE_ALLOWED_HOSTS: "*" }),
-    /Blocked non-loopback/i
+    /Blocked non-loopback/i,
   );
   assert.equal(
     normalizeBaseUrl("https://gateway.example.com:8443/v1/", {
-      MAGPIE_ALLOWED_HOSTS: "gateway.example.com"
+      MAGPIE_ALLOWED_HOSTS: "gateway.example.com",
     }),
-    "https://gateway.example.com:8443"
+    "https://gateway.example.com:8443",
   );
   assert.equal(
     normalizeBaseUrl("https://gateway.example.com:8443/v1", {
-      MAGPIE_ALLOWED_HOSTS: "gateway.example.com:8443"
+      MAGPIE_ALLOWED_HOSTS: "gateway.example.com:8443",
     }),
-    "https://gateway.example.com:8443"
+    "https://gateway.example.com:8443",
   );
   assert.throws(
     () =>
       normalizeBaseUrl("https://gateway.example.com:9443", {
-        MAGPIE_ALLOWED_HOSTS: "gateway.example.com:8443"
+        MAGPIE_ALLOWED_HOSTS: "gateway.example.com:8443",
       }),
-    /Blocked non-loopback/i
+    /Blocked non-loopback/i,
   );
 });
 
@@ -762,7 +752,7 @@ test("requestJson and streamSseRequest enforce URL and host validation at the tr
     "ftp://127.0.0.1:3425/v1/models",
     "http://user:pass@127.0.0.1:3425/v1/models",
     "http://169.254.169.254/latest/meta-data",
-    "https://untrusted.example.com/v1/models"
+    "https://untrusted.example.com/v1/models",
   ];
 
   for (const url of disallowedUrls) {
@@ -777,10 +767,7 @@ test("updateStoredConfig and resolveRuntimeConfig bind API keys to their origin"
 
   try {
     // 1. Persist baseUrl + apiKey -> apiKeyOrigin is stored alongside apiKey
-    const initial = await updateStoredConfig(
-      { baseUrl: "http://127.0.0.1:4100/v1", apiKey: "SECRET_ORIGIN_A" },
-      env
-    );
+    const initial = await updateStoredConfig({ baseUrl: "http://127.0.0.1:4100/v1", apiKey: "SECRET_ORIGIN_A" }, env);
     assert.equal(initial.baseUrl, "http://127.0.0.1:4100");
     assert.equal(initial.apiKey, "SECRET_ORIGIN_A");
 
@@ -806,7 +793,7 @@ test("updateStoredConfig and resolveRuntimeConfig bind API keys to their origin"
     // and must NOT be attached to a different stored or overridden origin
     const envWithCanary = {
       PLUGIN_DATA: tmpDir,
-      MAGPIE_API_KEY: "CANARY_ENV_KEY"
+      MAGPIE_API_KEY: "CANARY_ENV_KEY",
     };
     const cfgOnMovedStored = resolveRuntimeConfig({}, envWithCanary);
     assert.equal(cfgOnMovedStored.baseUrl, "http://127.0.0.1:4300");
@@ -820,7 +807,7 @@ test("updateStoredConfig and resolveRuntimeConfig bind API keys to their origin"
       PLUGIN_DATA: tmpDir,
       MAGPIE_ALLOWED_HOSTS: "gateway.example.com",
       MAGPIE_BASE_URL: "https://gateway.example.com/v1",
-      MAGPIE_API_KEY: "REMOTE_KEY_OK"
+      MAGPIE_API_KEY: "REMOTE_KEY_OK",
     };
     const remoteCfg = resolveRuntimeConfig({}, remoteEnv);
     assert.equal(remoteCfg.baseUrl, "https://gateway.example.com");
@@ -841,7 +828,7 @@ test("MCP stdio magpie_config rejects baseUrl/apiKey mutation and never leaks MA
       method: req.method,
       url: req.url,
       authorization: req.headers.authorization || null,
-      xApiKey: req.headers["x-api-key"] || null
+      xApiKey: req.headers["x-api-key"] || null,
     });
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify({ data: [] }));
@@ -860,7 +847,7 @@ test("MCP stdio magpie_config rejects baseUrl/apiKey mutation and never leaks MA
 
   const child = spawn(process.execPath, [MCP_SERVER_PATH], {
     env: childEnv,
-    stdio: ["pipe", "pipe", "pipe"]
+    stdio: ["pipe", "pipe", "pipe"],
   });
 
   let stdoutBuf = "";
@@ -868,8 +855,7 @@ test("MCP stdio magpie_config rejects baseUrl/apiKey mutation and never leaks MA
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
     stdoutBuf += chunk;
-    let idx;
-    while ((idx = stdoutBuf.indexOf("\n")) !== -1) {
+    for (let idx = stdoutBuf.indexOf("\n"); idx !== -1; idx = stdoutBuf.indexOf("\n")) {
       const line = stdoutBuf.slice(0, idx).trim();
       stdoutBuf = stdoutBuf.slice(idx + 1);
       if (!line) continue;
@@ -893,12 +879,12 @@ test("MCP stdio magpie_config rejects baseUrl/apiKey mutation and never leaks MA
     await sendRpc(1, "initialize", {
       protocolVersion: "2025-06-18",
       capabilities: {},
-      clientInfo: { name: "security-verifier", version: "1.0.0" }
+      clientInfo: { name: "security-verifier", version: "1.0.0" },
     });
 
     const baseUrlRes = await sendRpc(2, "tools/call", {
       name: "magpie_config",
-      arguments: { action: "update", baseUrl: canaryUrl }
+      arguments: { action: "update", baseUrl: canaryUrl },
     });
     assert.equal(baseUrlRes.isError, true);
     assert.match(baseUrlRes.content?.[0]?.text || "", /disabled over MCP/i);
@@ -906,7 +892,7 @@ test("MCP stdio magpie_config rejects baseUrl/apiKey mutation and never leaks MA
 
     const apiKeyRes = await sendRpc(3, "tools/call", {
       name: "magpie_config",
-      arguments: { action: "update", apiKey: "injected-key" }
+      arguments: { action: "update", apiKey: "injected-key" },
     });
     assert.equal(apiKeyRes.isError, true);
     assert.match(apiKeyRes.content?.[0]?.text || "", /disabled over MCP/i);
@@ -955,7 +941,7 @@ test("CLI --cli config --url updates loopback baseUrl without leaking unrelated 
     new Promise((resolve, reject) => {
       const proc = spawn(process.execPath, [MCP_SERVER_PATH, "--cli", ...args], {
         env,
-        stdio: ["ignore", "pipe", "pipe"]
+        stdio: ["ignore", "pipe", "pipe"],
       });
       let stdout = "";
       let stderr = "";
@@ -1031,7 +1017,7 @@ test("requestJson aborts pre-aborted and in-flight requests, closes upstream soc
         assert.equal(err.name, "AbortError");
         assert.equal(err.retryable, false);
         return true;
-      }
+      },
     );
     assert.equal(requestCount, 0);
 
@@ -1055,12 +1041,9 @@ test("requestJson aborts pre-aborted and in-flight requests, closes upstream soc
         assert.equal(err.name, "AbortError");
         assert.equal(err.retryable, false);
         return true;
-      }
+      },
     );
-    const closed = await Promise.race([
-      holdClosed,
-      new Promise((resolve) => setTimeout(() => resolve(false), 2000))
-    ]);
+    const closed = await Promise.race([holdClosed, new Promise((resolve) => setTimeout(() => resolve(false), 2000))]);
     assert.equal(closed, true, "Server must observe upstream socket closure when requestJson is aborted");
     assert.equal(getEventListeners(inflight.signal, "abort").length, 0);
   } finally {
@@ -1087,8 +1070,8 @@ test("streamChatCompletion aborts in-flight SSE streams, closes upstream socket,
       res.write(
         `data: ${JSON.stringify({
           model: "openai/gpt-5",
-          choices: [{ finish_reason: "stop", delta: { content: "Done" } }]
-        })}\n\n`
+          choices: [{ finish_reason: "stop", delta: { content: "Done" } }],
+        })}\n\n`,
       );
       res.end("data: [DONE]\n\n");
       return;
@@ -1099,9 +1082,9 @@ test("streamChatCompletion aborts in-flight SSE streams, closes upstream socket,
       res.write(
         `data: ${JSON.stringify({
           model: "openai/gpt-5",
-          choices: [{ delta: { content: "Partial " } }]
+          choices: [{ delta: { content: "Partial " } }],
         })}\n\n`,
-        () => firstChunkWrittenResolve()
+        () => firstChunkWrittenResolve(),
       );
       return;
     }
@@ -1122,13 +1105,13 @@ test("streamChatCompletion aborts in-flight SSE streams, closes upstream socket,
         streamChatCompletion(`${baseUrl}/sse-ok`, {
           body: { model: "openai/gpt-5", messages: [{ role: "user", content: "hi" }] },
           signal: preAborted.signal,
-          timeoutMs: 5000
+          timeoutMs: 5000,
         }),
       (err) => {
         assert.equal(err.name, "AbortError");
         assert.equal(err.retryable, false);
         return true;
-      }
+      },
     );
     assert.equal(requestCount, 0);
 
@@ -1137,7 +1120,7 @@ test("streamChatCompletion aborts in-flight SSE streams, closes upstream socket,
     const okRes = await streamChatCompletion(`${baseUrl}/sse-ok`, {
       body: { model: "openai/gpt-5", messages: [{ role: "user", content: "hi" }] },
       signal: reused.signal,
-      timeoutMs: 5000
+      timeoutMs: 5000,
     });
     assert.equal(okRes.content, "Done");
     assert.equal(getEventListeners(reused.signal, "abort").length, 0);
@@ -1147,7 +1130,7 @@ test("streamChatCompletion aborts in-flight SSE streams, closes upstream socket,
     const pendingStream = streamChatCompletion(`${baseUrl}/sse-hold`, {
       body: { model: "openai/gpt-5", messages: [{ role: "user", content: "hi" }] },
       signal: inflight.signal,
-      timeoutMs: 10_000
+      timeoutMs: 10_000,
     });
     await firstChunkWritten;
     inflight.abort();
@@ -1158,11 +1141,11 @@ test("streamChatCompletion aborts in-flight SSE streams, closes upstream socket,
         assert.equal(err.name, "AbortError");
         assert.equal(err.retryable, false);
         return true;
-      }
+      },
     );
     const closed = await Promise.race([
       streamSocketClosed,
-      new Promise((resolve) => setTimeout(() => resolve(false), 2000))
+      new Promise((resolve) => setTimeout(() => resolve(false), 2000)),
     ]);
     assert.equal(closed, true, "Server must observe upstream socket closure when streamChatCompletion is aborted");
     assert.equal(getEventListeners(inflight.signal, "abort").length, 0);
@@ -1174,17 +1157,41 @@ test("streamChatCompletion aborts in-flight SSE streams, closes upstream socket,
 
 test("invokeMagpieRaw propagates AbortSignal across protocols, closes upstream sockets, and skips failover/fallback", async () => {
   const cases = [
-    { name: "chat streaming", endpoint: "chat", stream: true, modelId: "openai/gpt-5", expectedPath: "/v1/chat/completions" },
-    { name: "chat non-streaming", endpoint: "chat", stream: false, modelId: "openai/gpt-5", expectedPath: "/v1/chat/completions" },
-    { name: "responses streaming", endpoint: "responses", stream: true, modelId: "openai/gpt-5", expectedPath: "/v1/responses" },
-    { name: "messages streaming", endpoint: "messages", stream: true, modelId: "anthropic/claude-sonnet-4-5", expectedPath: "/v1/messages" }
+    {
+      name: "chat streaming",
+      endpoint: "chat",
+      stream: true,
+      modelId: "openai/gpt-5",
+      expectedPath: "/v1/chat/completions",
+    },
+    {
+      name: "chat non-streaming",
+      endpoint: "chat",
+      stream: false,
+      modelId: "openai/gpt-5",
+      expectedPath: "/v1/chat/completions",
+    },
+    {
+      name: "responses streaming",
+      endpoint: "responses",
+      stream: true,
+      modelId: "openai/gpt-5",
+      expectedPath: "/v1/responses",
+    },
+    {
+      name: "messages streaming",
+      endpoint: "messages",
+      stream: true,
+      modelId: "anthropic/claude-sonnet-4-5",
+      expectedPath: "/v1/messages",
+    },
   ];
 
   const allowedModels = [
     { id: "openai/gpt-5", owned_by: "openai" },
     { id: "openai/gpt-4.1", owned_by: "openai" },
     { id: "anthropic/claude-sonnet-4-5", owned_by: "anthropic" },
-    { id: "anthropic/claude-haiku-4-5", owned_by: "anthropic" }
+    { id: "anthropic/claude-haiku-4-5", owned_by: "anthropic" },
   ];
 
   for (const tc of cases) {
@@ -1218,14 +1225,14 @@ test("invokeMagpieRaw propagates AbortSignal across protocols, closes upstream s
           timeoutMs: 10_000,
           stream: tc.stream,
           autoFallback: true,
-          tosBlockedProviders: ["agy"]
+          tosBlockedProviders: ["agy"],
         },
         allowedModels,
         modelId: tc.modelId,
         modelMeta: allowedModels.find((m) => m.id === tc.modelId),
         messages: [{ role: "user", content: "hello" }],
         endpoint: tc.endpoint,
-        signal: controller.signal
+        signal: controller.signal,
       });
 
       await reqArrived;
@@ -1237,18 +1244,18 @@ test("invokeMagpieRaw propagates AbortSignal across protocols, closes upstream s
           assert.equal(err.name, "AbortError", `${tc.name}: expected AbortError`);
           assert.equal(err.retryable, false, `${tc.name}: abort error must not be retryable`);
           return true;
-        }
+        },
       );
 
       const closed = await Promise.race([
         socketClosed,
-        new Promise((resolve) => setTimeout(() => resolve(false), 2000))
+        new Promise((resolve) => setTimeout(() => resolve(false), 2000)),
       ]);
       assert.equal(closed, true, `${tc.name}: server must see socket closure on abort`);
       assert.deepEqual(
         requestsSeen,
         [tc.expectedPath],
-        `${tc.name}: abort must not trigger auto-failover or protocol fallback`
+        `${tc.name}: abort must not trigger auto-failover or protocol fallback`,
       );
       assert.equal(getEventListeners(controller.signal, "abort").length, 0, `${tc.name}: no leaked abort listeners`);
     } finally {

@@ -4,7 +4,7 @@ import {
   mergeMagpieSwarmWorktrees,
   postToMagpieSwarm,
   startMagpieSwarm,
-  stopMagpieSwarm
+  stopMagpieSwarm,
 } from "./swarm-engine.mjs";
 
 /**
@@ -17,7 +17,7 @@ export {
   mergeMagpieSwarmWorktrees,
   postToMagpieSwarm,
   startMagpieSwarm,
-  stopMagpieSwarm
+  stopMagpieSwarm,
 };
 
 let deprecationWarned = false;
@@ -29,8 +29,8 @@ function emitDeprecationWarning() {
     "`scripts/swarm-runner.mjs` (`runMagpieSwarm`) is deprecated and will be removed in a future breaking release. Import `startMagpieSwarm` directly from `./scripts/swarm-engine.mjs` instead.",
     {
       type: "DeprecationWarning",
-      code: "DEP_MAGPIE_SWARM_RUNNER"
-    }
+      code: "DEP_MAGPIE_SWARM_RUNNER",
+    },
   );
 }
 
@@ -63,17 +63,14 @@ export async function runMagpieSwarm(params = {}, env = process.env, options = {
   const { swarmId, snapshot, timedOutWaiting } = await startSwarm(
     {
       ...params,
-      background: false
+      background: false,
     },
-    env
+    env,
   );
 
   const results = (snapshot.workers || []).map((w) => {
     const ok = w.status === "done";
-    const provider =
-      typeof w.model === "string" && w.model.includes("/")
-        ? w.model.split("/")[0]
-        : "unknown";
+    const provider = typeof w.model === "string" && w.model.includes("/") ? w.model.split("/")[0] : "unknown";
     const base = {
       ok,
       name: w.name,
@@ -91,12 +88,12 @@ export async function runMagpieSwarm(params = {}, env = process.env, options = {
       totalPromptTokens: w.tokens?.prompt || 0,
       totalCompletionTokens: w.tokens?.completion || 0,
       latencyMs: snapshot.wallTimeMs,
-      finalAnswer: w.lastSummary || ""
+      finalAnswer: w.lastSummary || "",
     };
     if (!ok) {
       return {
         ...base,
-        error: w.error || `Worker ended with status "${w.status}".`
+        error: w.error || `Worker ended with status "${w.status}".`,
       };
     }
     return base;
@@ -110,6 +107,6 @@ export async function runMagpieSwarm(params = {}, env = process.env, options = {
     totalWorkers: results.length,
     succeeded: results.filter((r) => r.ok).length,
     overlappingFiles: snapshot.overlappingFiles || [],
-    results
+    results,
   };
 }

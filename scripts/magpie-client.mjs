@@ -2,47 +2,24 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
-import {
-  getSessionsDir,
-  isTosBlockedModel,
-  normalizeBlockedProviders,
-  resolveRuntimeConfig
-} from "./config.mjs";
-import {
-  buildUserMessageContent,
-  materializeContextForModel,
-  preloadRawContextSpecs
-} from "./context-loader.mjs";
-import {
-  enforcePersistedHistoryBudget
-} from "./history-budget.mjs";
-import {
-  parseChatCompletionResponse,
-  requestJson,
-  streamChatCompletion
-} from "./http-transport.mjs";
-import {
-  readJsonFileWithRecovery,
-  removeJsonFileWithArtifacts,
-  updateJsonFileLocked
-} from "./json-store.mjs";
+import { getSessionsDir, isTosBlockedModel, normalizeBlockedProviders, resolveRuntimeConfig } from "./config.mjs";
+import { buildUserMessageContent, materializeContextForModel, preloadRawContextSpecs } from "./context-loader.mjs";
+import { enforcePersistedHistoryBudget } from "./history-budget.mjs";
+import { parseChatCompletionResponse, requestJson, streamChatCompletion } from "./http-transport.mjs";
+import { readJsonFileWithRecovery, removeJsonFileWithArtifacts, updateJsonFileLocked } from "./json-store.mjs";
 import { createMetadataIndex } from "./metadata-index.mjs";
-import {
-  invokeAnthropicMessagesEndpoint,
-  invokeResponsesEndpoint,
-  prepareChatMessages
-} from "./native-protocols.mjs";
+import { invokeAnthropicMessagesEndpoint, invokeResponsesEndpoint, prepareChatMessages } from "./native-protocols.mjs";
 import {
   createUsageAccumulator,
   extractNormalizedUsage,
   resolveServiceTierPricing,
-  summarizeFailedAttempts
+  summarizeFailedAttempts,
 } from "./usage-accounting.mjs";
 import { canonicalizeExistingPath, resolveConfinedPath } from "./workspace-paths.mjs";
 
 const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"];
-const MODEL_FRESH_TTL_MS = 60_000;   // 0ms hot hit without background fetch
-const MODEL_STALE_MAX_MS = 600_000;  // 0ms SWR hit + background refresh
+const MODEL_FRESH_TTL_MS = 60_000; // 0ms hot hit without background fetch
+const MODEL_STALE_MAX_MS = 600_000; // 0ms SWR hit + background refresh
 const MODEL_DISK_MAX_MS = 3_600_000; // 1h L2 disk cache for cold CLI/server startup
 const MAX_MODEL_CACHE_ENTRIES = 64;
 const PROTOCOL_FALLBACK_STATUSES = new Set([400, 404, 415, 501]);
@@ -146,7 +123,7 @@ function tryLoadDiskModelsSync(cfg, keys = getModelCacheKeys(cfg)) {
           apiKeyHash: keys.apiKeyHash,
           fetchedAt: savedAt,
           allowedModels,
-          blockedModels
+          blockedModels,
         });
         return true;
       }
@@ -166,7 +143,7 @@ async function refreshModelsNetwork(cfg, keys = getModelCacheKeys(cfg)) {
     const payload = await requestJson(`${requestBaseUrl}/v1/models`, {
       method: "GET",
       headers: cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {},
-      timeoutMs: Math.min(cfg.timeoutMs, 10_000)
+      timeoutMs: Math.min(cfg.timeoutMs, 10_000),
     });
     const rawList = Array.isArray(payload?.data) ? payload.data : [];
     const { allowedModels, blockedModels } = partitionModels(rawList, cfg.tosBlockedProviders);
@@ -177,7 +154,7 @@ async function refreshModelsNetwork(cfg, keys = getModelCacheKeys(cfg)) {
       apiKeyHash: keys.apiKeyHash,
       fetchedAt: now,
       allowedModels,
-      blockedModels
+      blockedModels,
     });
 
     if (cfg.modelsCachePath) {
@@ -185,7 +162,7 @@ async function refreshModelsNetwork(cfg, keys = getModelCacheKeys(cfg)) {
         baseUrl: keys.baseUrl,
         apiKeyFingerprint: keys.apiKeyHash,
         savedAt: now,
-        data: rawList
+        data: rawList,
       });
       const tmpPath = `${cfg.modelsCachePath}.${process.pid}.${Math.random().toString(36).slice(2, 10)}.tmp`;
       fsp
@@ -199,7 +176,7 @@ async function refreshModelsNetwork(cfg, keys = getModelCacheKeys(cfg)) {
       allowedModels,
       blockedModels,
       cached: false,
-      baseUrl: cfg.baseUrl
+      baseUrl: cfg.baseUrl,
     };
   })();
 
@@ -239,7 +216,7 @@ export async function fetchMagpieModels(options = {}) {
           blockedModels: entry.blockedModels,
           cached: true,
           cacheMode: "memory-fresh",
-          baseUrl: cfg.baseUrl
+          baseUrl: cfg.baseUrl,
         };
       }
       if (age < MODEL_STALE_MAX_MS) {
@@ -249,7 +226,7 @@ export async function fetchMagpieModels(options = {}) {
           blockedModels: entry.blockedModels,
           cached: true,
           cacheMode: "swr",
-          baseUrl: cfg.baseUrl
+          baseUrl: cfg.baseUrl,
         };
       }
       modelCache.delete(keys.partitionedKey);
@@ -273,7 +250,7 @@ export function assertNotTosBlocked(requestedRaw, cfg) {
 
   if (isTosBlockedModel(candidateRaw, cfg.tosBlockedProviders)) {
     throw new Error(
-      `Refused model "${candidateRaw}": routing Antigravity (AGY) account models through Magpie is blocked to protect Google Antigravity ToS compliance. Use Antigravity's built-in model selector for native AGY models, and use magpie-bridge only for external providers (e.g., codex/*, cpa/*, ai-studio/*, auto/*).`
+      `Refused model "${candidateRaw}": routing Antigravity (AGY) account models through Magpie is blocked to protect Google Antigravity ToS compliance. Use Antigravity's built-in model selector for native AGY models, and use magpie-bridge only for external providers (e.g., codex/*, cpa/*, ai-studio/*, auto/*).`,
     );
   }
 
@@ -317,7 +294,7 @@ export function resolveModelSelection(requestedRaw, allowedModels, cfg) {
   }
 
   const displayExact = allowedModels.find(
-    (m) => typeof m.display_name === "string" && m.display_name.trim().toLowerCase() === targetLower
+    (m) => typeof m.display_name === "string" && m.display_name.trim().toLowerCase() === targetLower,
   );
   if (displayExact) {
     return { modelId: displayExact.id, meta: displayExact, matchKind: "display_name" };
@@ -326,7 +303,7 @@ export function resolveModelSelection(requestedRaw, allowedModels, cfg) {
   const substringMatches = allowedModels.filter(
     (m) =>
       m.id.toLowerCase().includes(targetLower) ||
-      (typeof m.display_name === "string" && m.display_name.toLowerCase().includes(targetLower))
+      (typeof m.display_name === "string" && m.display_name.toLowerCase().includes(targetLower)),
   );
   if (substringMatches.length > 0) {
     const autoPreferred = substringMatches.find((m) => m.id.toLowerCase().startsWith("auto/")) || substringMatches[0];
@@ -337,12 +314,17 @@ export function resolveModelSelection(requestedRaw, allowedModels, cfg) {
     return { modelId: target, meta: null, matchKind: "passthrough" };
   }
 
-  const sampleIds = allowedModels.slice(0, 10).map((m) => m.id).join(", ");
+  const sampleIds = allowedModels
+    .slice(0, 10)
+    .map((m) => m.id)
+    .join(", ");
   throw new Error(`Model "${candidateRaw}" did not match any Magpie model. Available examples: ${sampleIds}`);
 }
 
 function findFallbackCandidate(failedModelId, allowedModels) {
-  const parts = String(failedModelId || "").toLowerCase().split("/");
+  const parts = String(failedModelId || "")
+    .toLowerCase()
+    .split("/");
   const suffix = parts.length > 1 ? parts.slice(1).join("/") : parts[0];
   const siblings = allowedModels.filter((m) => {
     if (m.id.toLowerCase() === failedModelId.toLowerCase()) return false;
@@ -360,16 +342,22 @@ function findFallbackCandidate(failedModelId, allowedModels) {
  * and native `/v1/messages` for Claude models advertising `/v1/messages`.
  */
 export function selectProtocolEndpoint(requestedEndpoint, modelId, modelMeta) {
-  const rawEndpoint = String(requestedEndpoint || "auto").trim().toLowerCase();
+  const rawEndpoint = String(requestedEndpoint || "auto")
+    .trim()
+    .toLowerCase();
   if (rawEndpoint === "chat" || rawEndpoint === "responses" || rawEndpoint === "messages") {
     return { protocol: rawEndpoint, isAuto: false };
   }
 
-  const idLower = String(modelId || "").trim().toLowerCase();
-  const metaIdLower = String(modelMeta?.id || "").trim().toLowerCase();
+  const idLower = String(modelId || "")
+    .trim()
+    .toLowerCase();
+  const metaIdLower = String(modelMeta?.id || "")
+    .trim()
+    .toLowerCase();
   const eps = Array.isArray(modelMeta?.native_endpoints) ? modelMeta.native_endpoints : null;
 
-  if (eps && eps.includes("/v1/responses") && !eps.includes("/v1/chat/completions")) {
+  if (eps?.includes("/v1/responses") && !eps.includes("/v1/chat/completions")) {
     return { protocol: "responses", isAuto: true };
   }
   if ((idLower.includes("claude") || metaIdLower.includes("claude")) && eps && eps.includes("/v1/messages")) {
@@ -396,10 +384,10 @@ export function selectProtocolEndpoint(requestedEndpoint, modelId, modelMeta) {
 export function adaptReasoningEffort(rawEffort, modelMeta, defaultEffort = "") {
   const notes = [];
   const candidate =
-    rawEffort !== undefined && rawEffort !== null && String(rawEffort).trim() !== ""
-      ? rawEffort
-      : defaultEffort;
-  const requested = String(candidate || "").trim().toLowerCase();
+    rawEffort !== undefined && rawEffort !== null && String(rawEffort).trim() !== "" ? rawEffort : defaultEffort;
+  const requested = String(candidate || "")
+    .trim()
+    .toLowerCase();
 
   if (!requested || requested === "default" || requested === "auto" || requested === "none" || requested === "off") {
     return { effort: null, notes };
@@ -437,7 +425,9 @@ export function adaptReasoningEffort(rawEffort, modelMeta, defaultEffort = "") {
  */
 export function adaptServiceTier(rawTier, modelMeta) {
   const notes = [];
-  const requested = String(rawTier || "").trim().toLowerCase();
+  const requested = String(rawTier || "")
+    .trim()
+    .toLowerCase();
   if (!requested || requested === "auto" || requested === "default" || requested === "standard") {
     return { serviceTier: null, notes };
   }
@@ -453,13 +443,11 @@ export function adaptServiceTier(rawTier, modelMeta) {
   }
 
   const found = tiers.find(
-    (t) =>
-      String(t.id || "").toLowerCase() === normalized ||
-      String(t.name || "").toLowerCase() === requested
+    (t) => String(t.id || "").toLowerCase() === normalized || String(t.name || "").toLowerCase() === requested,
   );
   if (!found) {
     notes.push(
-      `Ignored unsupported serviceTier "${rawTier}" for ${modelMeta.id} (supported: ${tiers.map((t) => t.id).join(", ")}).`
+      `Ignored unsupported serviceTier "${rawTier}" for ${modelMeta.id} (supported: ${tiers.map((t) => t.id).join(", ")}).`,
     );
     return { serviceTier: null, notes };
   }
@@ -476,7 +464,7 @@ export function estimateUsageCostUsd(usage, pricing, options = {}) {
   const { effectivePricing, multiplier: resolvedMultiplier } = resolveServiceTierPricing(
     opts.serviceTier ?? usage.service_tier ?? null,
     pricing,
-    opts.modelMeta || null
+    opts.modelMeta || null,
   );
   const multiplier =
     typeof opts.serviceTierMultiplier === "number" &&
@@ -508,7 +496,7 @@ export function getModelInputModalities(modelMeta) {
     : ["text", "image"];
   return {
     supportsImage: inputs.includes("image"),
-    supportsAudio: inputs.includes("audio")
+    supportsAudio: inputs.includes("audio"),
   };
 }
 
@@ -532,7 +520,7 @@ export async function loadSessionHistory(sessionId, env = process.env) {
   const filePath = path.join(getSessionsDir(env), `${safeId}.json`);
   const loaded = await readJsonFileWithRecovery(filePath, {
     validate: isValidSessionData,
-    fallback: () => ({ sessionId: safeId, messages: [] })
+    fallback: () => ({ sessionId: safeId, messages: [] }),
   });
   return loaded.data;
 }
@@ -557,7 +545,7 @@ function extractSessionSummary(raw, fileName) {
     sessionId: raw.sessionId || fileName.slice(0, -5),
     lastModel: raw.lastModel || "unknown",
     turns: Array.isArray(raw.messages) ? Math.floor(raw.messages.length / 2) : 0,
-    updatedAt: raw.updatedAt || null
+    updatedAt: raw.updatedAt || null,
   };
 }
 
@@ -574,15 +562,14 @@ function buildSessionPayload(safeId, modelId, messages, env = process.env, optio
     Number.isFinite(Number(opts.maxMessages)) && Number(opts.maxMessages) > 0
       ? Math.max(1, Math.round(Number(opts.maxMessages)))
       : 40;
-  const usageSummary =
-    opts.usageSummary ?? (typeof opts.promptTokens === "number" ? opts : null);
+  const usageSummary = opts.usageSummary ?? (typeof opts.promptTokens === "number" ? opts : null);
 
   const normalizedMessages = (Array.isArray(messages) ? messages : [])
     .filter((m) => m && typeof m === "object")
     .map((m) => {
       const clean = {
         role: m.role,
-        content: stripHeavyMediaForStorage(m.content)
+        content: stripHeavyMediaForStorage(m.content),
       };
       if (m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0) {
         clean.tool_calls = m.tool_calls;
@@ -600,10 +587,10 @@ function buildSessionPayload(safeId, modelId, messages, env = process.env, optio
     ...(usageSummary
       ? {
           usage: usageSummary,
-          estimatedCostUsd: usageSummary.estimatedCostUsd ?? null
+          estimatedCostUsd: usageSummary.estimatedCostUsd ?? null,
         }
       : {}),
-    messages: normalizedMessages
+    messages: normalizedMessages,
   };
   enforcePersistedHistoryBudget(payload, maxBytes, { maxMessageCount: maxMessages });
   return payload;
@@ -615,14 +602,10 @@ export async function saveSessionHistory(sessionId, modelId, messages, env = pro
   const fileName = `${safeId}.json`;
   const filePath = path.join(dir, fileName);
   const payload = buildSessionPayload(safeId, modelId, messages, env, options);
-  await updateJsonFileLocked(
-    filePath,
-    () => payload,
-    {
-      validate: isValidSessionData,
-      fallback: () => ({ sessionId: safeId, messages: [] })
-    }
-  );
+  await updateJsonFileLocked(filePath, () => payload, {
+    validate: isValidSessionData,
+    fallback: () => ({ sessionId: safeId, messages: [] }),
+  });
   await sessionIndex.upsert(dir, fileName, extractSessionSummary(payload, fileName));
 }
 
@@ -632,7 +615,7 @@ export async function appendSessionTurn(
   userContent,
   assistantContent,
   env = process.env,
-  options = {}
+  options = {},
 ) {
   const safeId = sanitizeSessionId(sessionId);
   const dir = getSessionsDir(env);
@@ -640,8 +623,7 @@ export async function appendSessionTurn(
   const filePath = path.join(dir, fileName);
   const opts = options && typeof options === "object" ? options : {};
   const turnResult =
-    opts.turnResult ??
-    ("usage" in opts || "failedAttemptUsage" in opts || "failedAttempts" in opts ? opts : null);
+    opts.turnResult ?? ("usage" in opts || "failedAttemptUsage" in opts || "failedAttempts" in opts ? opts : null);
   const updated = await updateJsonFileLocked(
     filePath,
     (current) => {
@@ -655,27 +637,23 @@ export async function appendSessionTurn(
       return buildSessionPayload(
         safeId,
         modelId,
-        [
-          ...existingMessages,
-          { role: "user", content: userContent },
-          { role: "assistant", content: assistantContent }
-        ],
+        [...existingMessages, { role: "user", content: userContent }, { role: "assistant", content: assistantContent }],
         env,
         {
           ...opts,
-          usageSummary: nextUsage
-        }
+          usageSummary: nextUsage,
+        },
       );
     },
     {
       validate: isValidSessionData,
-      fallback: () => ({ sessionId: safeId, messages: [] })
-    }
+      fallback: () => ({ sessionId: safeId, messages: [] }),
+    },
   );
   await sessionIndex.upsert(dir, fileName, extractSessionSummary(updated.data, fileName));
   Object.defineProperties(updated.data, {
     backupRefreshed: { value: updated.backupRefreshed, enumerable: false },
-    backupError: { value: updated.backupError, enumerable: false }
+    backupError: { value: updated.backupError, enumerable: false },
   });
   return updated.data;
 }
@@ -704,7 +682,7 @@ export async function clearStoredSession(sessionId, env = process.env) {
 
 function buildProtocolAttemptResult(
   res,
-  { modelId, provider, protocolUsed, modelMeta, effort, resolvedTier, baseNotes }
+  { modelId, provider, protocolUsed, modelMeta, effort, resolvedTier, baseNotes },
 ) {
   return {
     model: res.model || modelId,
@@ -719,13 +697,13 @@ function buildProtocolAttemptResult(
     estimatedCostUsd: estimateUsageCostUsd(res.usage, modelMeta?.pricing, {
       protocol: protocolUsed,
       serviceTier: resolvedTier,
-      modelMeta
+      modelMeta,
     }),
     ttftMs: res.ttftMs,
     latencyMs: res.latencyMs,
     appliedEffort: effort,
     appliedServiceTier: resolvedTier,
-    notes: [...baseNotes]
+    notes: [...baseNotes],
   };
 }
 
@@ -741,11 +719,11 @@ function buildFailedAttemptRecord(err, { modelId, provider, protocol, modelMeta,
       ? estimateUsageCostUsd(partialUsage, modelMeta?.pricing, {
           protocol,
           serviceTier: resolvedTier,
-          modelMeta
+          modelMeta,
         })
       : null,
     status: Number(err?.status || 0) || null,
-    error: String(err?.message || "").slice(0, 200)
+    error: String(err?.message || "").slice(0, 200),
   };
 }
 
@@ -781,7 +759,7 @@ async function executeProtocolAttempt({
   maxTokens,
   temperature,
   responseFormat,
-  signal
+  signal,
 }) {
   const startedAt = Date.now();
   const provider = modelMeta?.owned_by || String(modelId || "").split("/")[0] || "unknown";
@@ -791,7 +769,7 @@ async function executeProtocolAttempt({
     modelMeta,
     effort,
     resolvedTier,
-    baseNotes
+    baseNotes,
   };
 
   if (protocol === "responses") {
@@ -807,7 +785,7 @@ async function executeProtocolAttempt({
       temperature,
       responseFormat,
       signal,
-      startedAt
+      startedAt,
     });
     return buildProtocolAttemptResult(res, { ...resultContext, protocolUsed: "responses" });
   }
@@ -825,7 +803,7 @@ async function executeProtocolAttempt({
       temperature,
       responseFormat,
       signal,
-      startedAt
+      startedAt,
     });
     return buildProtocolAttemptResult(res, { ...resultContext, protocolUsed: "messages" });
   }
@@ -855,7 +833,7 @@ async function executeProtocolAttempt({
       startedAt,
       timeoutMs: cfg.timeoutMs,
       firstByteTimeoutMs,
-      signal
+      signal,
     });
 
     return buildProtocolAttemptResult(streamed, { ...resultContext, protocolUsed: "chat" });
@@ -866,17 +844,17 @@ async function executeProtocolAttempt({
     headers: authHeaders,
     body,
     timeoutMs: cfg.timeoutMs,
-    signal
+    signal,
   });
   if (!data || typeof data !== "object" || Array.isArray(data)) {
     throw new Error(
-      `Invalid JSON chat completion payload from ${cfg.baseUrl}/v1/chat/completions: expected an object.`
+      `Invalid JSON chat completion payload from ${cfg.baseUrl}/v1/chat/completions: expected an object.`,
     );
   }
   const latencyMs = Date.now() - startedAt;
   const parsed = parseChatCompletionResponse(data, modelId, {
     ttftMs: latencyMs,
-    latencyMs
+    latencyMs,
   });
 
   return buildProtocolAttemptResult(parsed, { ...resultContext, protocolUsed: "chat" });
@@ -896,14 +874,14 @@ async function executeSingleAttempt({
   temperature,
   responseFormat,
   endpoint,
-  signal
+  signal,
 }) {
   if (
     isTosBlockedModel(modelId, cfg.tosBlockedProviders) ||
     (modelMeta && isTosBlockedModel(modelMeta, cfg.tosBlockedProviders))
   ) {
     throw new Error(
-      `Refused model "${modelId}": routing Antigravity (AGY) account models through Magpie is blocked to protect Google Antigravity ToS compliance.`
+      `Refused model "${modelId}": routing Antigravity (AGY) account models through Magpie is blocked to protect Google Antigravity ToS compliance.`,
     );
   }
 
@@ -918,7 +896,7 @@ async function executeSingleAttempt({
   const { effort, notes: effortNotes } = adaptReasoningEffort(
     reasoningEffort,
     effectiveMeta,
-    cfg.defaultReasoningEffort
+    cfg.defaultReasoningEffort,
   );
   const { serviceTier: resolvedTier, notes: tierNotes } = adaptServiceTier(serviceTier, effectiveMeta);
   const baseNotes = [...effortNotes, ...tierNotes];
@@ -938,7 +916,7 @@ async function executeSingleAttempt({
     maxTokens,
     temperature,
     responseFormat,
-    signal
+    signal,
   };
 
   const provider = effectiveMeta?.owned_by || String(modelId || "").split("/")[0] || "unknown";
@@ -951,7 +929,7 @@ async function executeSingleAttempt({
       provider,
       protocol,
       modelMeta: effectiveMeta,
-      resolvedTier
+      resolvedTier,
     });
     if (signal?.aborted || err?.name === "AbortError") {
       throw attachFailedAttemptsToError(err, [failedRecord]);
@@ -966,11 +944,11 @@ async function executeSingleAttempt({
       try {
         const recoveredChat = await executeProtocolAttempt({
           ...attemptArgs,
-          protocol: "chat"
+          protocol: "chat",
         });
         recoveredChat.notes = [
           `Auto-protocol fallback from "${protocol}" -> "chat" after HTTP ${status} (${String(err.message || "").slice(0, 140)}).`,
-          ...(recoveredChat.notes || [])
+          ...(recoveredChat.notes || []),
         ];
         return attachFailedAttemptsToResult(recoveredChat, [failedRecord]);
       } catch (chatErr) {
@@ -979,7 +957,7 @@ async function executeSingleAttempt({
           provider,
           protocol: "chat",
           modelMeta: effectiveMeta,
-          resolvedTier
+          resolvedTier,
         });
         throw attachFailedAttemptsToError(chatErr, [failedRecord, chatFailedRecord]);
       }
@@ -1005,11 +983,11 @@ export async function invokeMagpieRaw(options) {
             ...options,
             cfg,
             modelId: alt.id,
-            modelMeta: alt
+            modelMeta: alt,
           });
           recovered.notes = [
             `Auto-failover from ${options.modelId} -> ${alt.id} (${err.message.slice(0, 120)}).`,
-            ...(recovered.notes || [])
+            ...(recovered.notes || []),
           ];
           return attachFailedAttemptsToResult(recovered, primaryFailedAttempts);
         } catch (altErr) {
@@ -1032,14 +1010,14 @@ export async function askMagpieModel(params = {}, env = process.env) {
     savedFilePath = resolveConfinedPath(params.saveToFile, canonicalRoot, {
       forWrite: true,
       checkAllSegments: true,
-      rejectEmpty: true
+      rejectEmpty: true,
     });
   }
 
   const [modelsData, preloadedFiles, priorHistory] = await Promise.all([
     fetchMagpieModels({ config: cfg }),
     preloadRawContextSpecs(Array.isArray(params.files) ? params.files : [], baseCwd),
-    params.sessionId ? loadSessionHistory(params.sessionId, env) : Promise.resolve(null)
+    params.sessionId ? loadSessionHistory(params.sessionId, env) : Promise.resolve(null),
   ]);
 
   const resolved = resolveModelSelection(params.model, modelsData.allowedModels, cfg);
@@ -1071,7 +1049,7 @@ export async function askMagpieModel(params = {}, env = process.env) {
     maxTokens: params.maxTokens,
     temperature: params.temperature,
     responseFormat: params.responseFormat,
-    endpoint: params.endpoint || "auto"
+    endpoint: params.endpoint || "auto",
   });
 
   const postWrites = [];
@@ -1081,10 +1059,10 @@ export async function askMagpieModel(params = {}, env = process.env) {
       appendSessionTurn(params.sessionId, resolved.modelId, userContent, result.content, env, {
         configOverrides: params.configOverrides,
         maxBytes: params.maxSessionHistoryBytes,
-        turnResult: result
+        turnResult: result,
       }).then((saved) => {
         sessionAppendResult = saved;
-      })
+      }),
     );
   }
 
@@ -1092,7 +1070,7 @@ export async function askMagpieModel(params = {}, env = process.env) {
     postWrites.push(
       fsp
         .mkdir(path.dirname(savedFilePath), { recursive: true })
-        .then(() => fsp.writeFile(savedFilePath, result.content, "utf8"))
+        .then(() => fsp.writeFile(savedFilePath, result.content, "utf8")),
     );
   }
 
@@ -1106,9 +1084,7 @@ export async function askMagpieModel(params = {}, env = process.env) {
       sessionAppendResult.backupError instanceof Error
         ? sessionAppendResult.backupError.message
         : String(sessionAppendResult.backupError || "unknown error");
-    finalNotes.push(
-      `Session "${params.sessionId}" saved, but backup refresh failed (${reason}).`
-    );
+    finalNotes.push(`Session "${params.sessionId}" saved, but backup refresh failed (${reason}).`);
   }
 
   return {
@@ -1121,7 +1097,7 @@ export async function askMagpieModel(params = {}, env = process.env) {
     attachedTextBytes: loadedContext.totalTextBytes,
     attachedMediaCount: loadedContext.multimodalParts.length,
     sessionId: params.sessionId || null,
-    savedFilePath
+    savedFilePath,
   };
 }
 
@@ -1135,7 +1111,7 @@ export async function runMagpieCouncil(params = {}, env = process.env) {
   const startedAt = Date.now();
   const [{ allowedModels }, preloadedFiles] = await Promise.all([
     fetchMagpieModels({ config: cfg }),
-    preloadRawContextSpecs(Array.isArray(params.files) ? params.files : [], params.cwd || process.cwd())
+    preloadRawContextSpecs(Array.isArray(params.files) ? params.files : [], params.cwd || process.cwd()),
   ]);
 
   const tasks = requestedModels.map(async (rawModel) => {
@@ -1160,12 +1136,12 @@ export async function runMagpieCouncil(params = {}, env = process.env) {
       serviceTier: params.serviceTier,
       maxTokens: params.maxTokens,
       temperature: params.temperature,
-      endpoint: params.endpoint || "auto"
+      endpoint: params.endpoint || "auto",
     });
     return {
       requestedModel: rawModel,
       resolvedModel: resolved.modelId,
-      ...res
+      ...res,
     };
   });
 
@@ -1177,7 +1153,7 @@ export async function runMagpieCouncil(params = {}, env = process.env) {
     return {
       ok: false,
       requestedModel: requestedModels[idx],
-      error: item.reason instanceof Error ? item.reason.message : String(item.reason)
+      error: item.reason instanceof Error ? item.reason.message : String(item.reason),
     };
   });
 
@@ -1185,7 +1161,7 @@ export async function runMagpieCouncil(params = {}, env = process.env) {
     wallTimeMs: Date.now() - startedAt,
     totalModels: requestedModels.length,
     succeeded: results.filter((r) => r.ok).length,
-    results
+    results,
   };
 }
 
@@ -1219,16 +1195,16 @@ export async function runMagpieBatch(params = {}, env = process.env) {
             serviceTier: item.serviceTier ?? params.serviceTier,
             saveToFile: item.saveToFile,
             maxTokens: item.maxTokens || params.maxTokens,
-            endpoint: item.endpoint || params.endpoint
+            endpoint: item.endpoint || params.endpoint,
           },
-          env
+          env,
         );
         results[idx] = { ok: true, name: label, ...res };
       } catch (err) {
         results[idx] = {
           ok: false,
           name: label,
-          error: err instanceof Error ? err.message : String(err)
+          error: err instanceof Error ? err.message : String(err),
         };
       }
     }
@@ -1240,6 +1216,6 @@ export async function runMagpieBatch(params = {}, env = process.env) {
     wallTimeMs: Date.now() - startedAt,
     totalTasks: items.length,
     succeeded: results.filter((r) => r?.ok).length,
-    results
+    results,
   };
 }

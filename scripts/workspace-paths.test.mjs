@@ -18,7 +18,7 @@ async function withTempDirs(fn) {
     await fn({
       base: canonicalizeExistingPath(base),
       workspaceDir: canonicalizeExistingPath(workspaceDir),
-      outsideDir: canonicalizeExistingPath(outsideDir)
+      outsideDir: canonicalizeExistingPath(outsideDir),
     });
   } finally {
     await fsp.rm(base, { recursive: true, force: true });
@@ -41,12 +41,12 @@ test("resolveConfinedPath allows normal files, new files, and in-workspace symli
     assert.equal(resolveConfinedPath("src/app.js", workspaceDir, { forWrite: true }), realFile);
     assert.equal(
       resolveConfinedPath("src/new-file.js", workspaceDir, { forWrite: true }),
-      path.join(subDir, "new-file.js")
+      path.join(subDir, "new-file.js"),
     );
     assert.equal(resolveConfinedPath("app-link.js", workspaceDir, { forWrite: true }), realFile);
     assert.equal(
       resolveConfinedPath("future-link.js", workspaceDir, { forWrite: true }),
-      path.join(subDir, "future.js")
+      path.join(subDir, "future.js"),
     );
   });
 });
@@ -65,19 +65,19 @@ test("resolveConfinedPath rejects dangling symlinks escaping workspaceRoot (abso
 
     assert.throws(
       () => resolveConfinedPath("abs-dangling.txt", workspaceDir, { forWrite: true }),
-      /escapes workspace boundary/
+      /escapes workspace boundary/,
     );
     assert.throws(
       () => resolveConfinedPath("abs-dangling.txt", workspaceDir, { forWrite: false }),
-      /escapes workspace boundary/
+      /escapes workspace boundary/,
     );
     assert.throws(
       () => resolveConfinedPath("nested/rel-dangling.txt", workspaceDir, { forWrite: true }),
-      /escapes workspace boundary/
+      /escapes workspace boundary/,
     );
     assert.throws(
       () => resolveConfinedPath("dir-link/deep/file.txt", workspaceDir, { forWrite: true }),
-      /escapes workspace boundary/
+      /escapes workspace boundary/,
     );
   });
 });
@@ -88,22 +88,19 @@ test("resolveConfinedPath rejects dangling symlinks to .env and .git/hooks/pre-c
 
     fs.symlinkSync(".env", path.join(workspaceDir, "env-link.txt"));
     fs.symlinkSync(".env.local", path.join(workspaceDir, "env-local-link.txt"));
-    fs.symlinkSync(
-      path.join(".git", "hooks", "pre-commit"),
-      path.join(workspaceDir, "hook-link.sh")
-    );
+    fs.symlinkSync(path.join(".git", "hooks", "pre-commit"), path.join(workspaceDir, "hook-link.sh"));
 
     assert.throws(
       () => resolveConfinedPath("env-link.txt", workspaceDir, { forWrite: true }),
-      /restricted in autonomous agent mode/
+      /restricted in autonomous agent mode/,
     );
     assert.throws(
       () => resolveConfinedPath("env-local-link.txt", workspaceDir, { forWrite: false }),
-      /restricted in autonomous agent mode/
+      /restricted in autonomous agent mode/,
     );
     assert.throws(
       () => resolveConfinedPath("hook-link.sh", workspaceDir, { forWrite: true }),
-      /Writing inside \.git directory is forbidden/
+      /Writing inside \.git directory is forbidden/,
     );
   });
 });
@@ -114,33 +111,21 @@ test("resolveConfinedPath handles multi-hop chains and rejects symlink loops", a
     fs.symlinkSync(path.join(outsideDir, "hop-target.txt"), path.join(workspaceDir, "hop2"));
     fs.symlinkSync("hop2", path.join(workspaceDir, "hop1"));
 
-    assert.throws(
-      () => resolveConfinedPath("hop1", workspaceDir, { forWrite: true }),
-      /escapes workspace boundary/
-    );
+    assert.throws(() => resolveConfinedPath("hop1", workspaceDir, { forWrite: true }), /escapes workspace boundary/);
 
     // Multi-hop in-workspace chain: ok1 -> ok2 -> final.txt
     fs.symlinkSync("final.txt", path.join(workspaceDir, "ok2"));
     fs.symlinkSync("ok2", path.join(workspaceDir, "ok1"));
-    assert.equal(
-      resolveConfinedPath("ok1", workspaceDir, { forWrite: true }),
-      path.join(workspaceDir, "final.txt")
-    );
+    assert.equal(resolveConfinedPath("ok1", workspaceDir, { forWrite: true }), path.join(workspaceDir, "final.txt"));
 
     // 2-node symlink loop: loopA -> loopB -> loopA
     fs.symlinkSync("loopB", path.join(workspaceDir, "loopA"));
     fs.symlinkSync("loopA", path.join(workspaceDir, "loopB"));
-    assert.throws(
-      () => resolveConfinedPath("loopA", workspaceDir, { forWrite: true }),
-      /Symlink loop detected/
-    );
+    assert.throws(() => resolveConfinedPath("loopA", workspaceDir, { forWrite: true }), /Symlink loop detected/);
 
     // Self-loop: selfLoop -> selfLoop
     fs.symlinkSync("selfLoop", path.join(workspaceDir, "selfLoop"));
-    assert.throws(
-      () => resolveConfinedPath("selfLoop", workspaceDir, { forWrite: false }),
-      /Symlink loop detected/
-    );
+    assert.throws(() => resolveConfinedPath("selfLoop", workspaceDir, { forWrite: false }), /Symlink loop detected/);
   });
 });
 
@@ -153,69 +138,55 @@ test("resolveConfinedPath handles symlinked workspaceRoot (e.g. macOS /var -> /p
     assert.equal(resolveConfinedPath("hello.txt", symlinkedRoot, { forWrite: true }), expected);
     assert.equal(
       resolveConfinedPath(path.join(symlinkedRoot, "hello.txt"), symlinkedRoot, { forWrite: true }),
-      expected
+      expected,
     );
   });
 });
 
-test(
-  "resolveConfinedPath distinguishes literal backslash filenames from nested paths on POSIX",
-  { skip: process.platform === "win32" },
-  async () => {
-    await withTempDirs(async ({ workspaceDir, outsideDir }) => {
-      const backslashFile = path.join(workspaceDir, "dir\\file.txt");
-      const nestedDir = path.join(workspaceDir, "dir");
-      const nestedFile = path.join(nestedDir, "file.txt");
+test("resolveConfinedPath distinguishes literal backslash filenames from nested paths on POSIX", {
+  skip: process.platform === "win32",
+}, async () => {
+  await withTempDirs(async ({ workspaceDir, outsideDir }) => {
+    const backslashFile = path.join(workspaceDir, "dir\\file.txt");
+    const nestedDir = path.join(workspaceDir, "dir");
+    const nestedFile = path.join(nestedDir, "file.txt");
 
-      await fsp.mkdir(nestedDir, { recursive: true });
-      await fsp.writeFile(backslashFile, "literal-backslash\n", "utf8");
-      await fsp.writeFile(nestedFile, "nested-path\n", "utf8");
+    await fsp.mkdir(nestedDir, { recursive: true });
+    await fsp.writeFile(backslashFile, "literal-backslash\n", "utf8");
+    await fsp.writeFile(nestedFile, "nested-path\n", "utf8");
 
-      const resolvedBackslash = resolveConfinedPath("dir\\file.txt", workspaceDir, { forWrite: true });
-      const resolvedNested = resolveConfinedPath("dir/file.txt", workspaceDir, { forWrite: true });
+    const resolvedBackslash = resolveConfinedPath("dir\\file.txt", workspaceDir, { forWrite: true });
+    const resolvedNested = resolveConfinedPath("dir/file.txt", workspaceDir, { forWrite: true });
 
-      assert.equal(resolvedBackslash, backslashFile);
-      assert.equal(resolvedNested, nestedFile);
-      assert.notEqual(resolvedBackslash, resolvedNested);
-      assert.equal(await fsp.readFile(resolvedBackslash, "utf8"), "literal-backslash\n");
-      assert.equal(await fsp.readFile(resolvedNested, "utf8"), "nested-path\n");
+    assert.equal(resolvedBackslash, backslashFile);
+    assert.equal(resolvedNested, nestedFile);
+    assert.notEqual(resolvedBackslash, resolvedNested);
+    assert.equal(await fsp.readFile(resolvedBackslash, "utf8"), "literal-backslash\n");
+    assert.equal(await fsp.readFile(resolvedNested, "utf8"), "nested-path\n");
 
-      // Relative and absolute symlinks targeting each distinct file
-      fs.symlinkSync("dir\\file.txt", path.join(workspaceDir, "rel-link-backslash"));
-      fs.symlinkSync("dir/file.txt", path.join(workspaceDir, "rel-link-nested"));
-      fs.symlinkSync(backslashFile, path.join(workspaceDir, "abs-link-backslash"));
+    // Relative and absolute symlinks targeting each distinct file
+    fs.symlinkSync("dir\\file.txt", path.join(workspaceDir, "rel-link-backslash"));
+    fs.symlinkSync("dir/file.txt", path.join(workspaceDir, "rel-link-nested"));
+    fs.symlinkSync(backslashFile, path.join(workspaceDir, "abs-link-backslash"));
 
-      assert.equal(
-        resolveConfinedPath("rel-link-backslash", workspaceDir, { forWrite: true }),
-        backslashFile
-      );
-      assert.equal(
-        resolveConfinedPath("rel-link-nested", workspaceDir, { forWrite: true }),
-        nestedFile
-      );
-      assert.equal(
-        resolveConfinedPath("abs-link-backslash", workspaceDir, { forWrite: true }),
-        backslashFile
-      );
+    assert.equal(resolveConfinedPath("rel-link-backslash", workspaceDir, { forWrite: true }), backslashFile);
+    assert.equal(resolveConfinedPath("rel-link-nested", workspaceDir, { forWrite: true }), nestedFile);
+    assert.equal(resolveConfinedPath("abs-link-backslash", workspaceDir, { forWrite: true }), backslashFile);
 
-      // Symlink whose own filename contains a backslash must not be confused with a safe nested file
-      const escapeDir = path.join(workspaceDir, "escape");
-      const safeNested = path.join(escapeDir, "link.txt");
-      await fsp.mkdir(escapeDir, { recursive: true });
-      await fsp.writeFile(safeNested, "safe\n", "utf8");
-      fs.symlinkSync(
-        path.join(outsideDir, "escaped.txt"),
-        path.join(workspaceDir, "escape\\link.txt")
-      );
+    // Symlink whose own filename contains a backslash must not be confused with a safe nested file
+    const escapeDir = path.join(workspaceDir, "escape");
+    const safeNested = path.join(escapeDir, "link.txt");
+    await fsp.mkdir(escapeDir, { recursive: true });
+    await fsp.writeFile(safeNested, "safe\n", "utf8");
+    fs.symlinkSync(path.join(outsideDir, "escaped.txt"), path.join(workspaceDir, "escape\\link.txt"));
 
-      assert.equal(resolveConfinedPath("escape/link.txt", workspaceDir, { forWrite: true }), safeNested);
-      assert.throws(
-        () => resolveConfinedPath("escape\\link.txt", workspaceDir, { forWrite: true }),
-        /escapes workspace boundary/
-      );
-    });
-  }
-);
+    assert.equal(resolveConfinedPath("escape/link.txt", workspaceDir, { forWrite: true }), safeNested);
+    assert.throws(
+      () => resolveConfinedPath("escape\\link.txt", workspaceDir, { forWrite: true }),
+      /escapes workspace boundary/,
+    );
+  });
+});
 
 test("writeFileNoFollow writes regular files and refuses symlinks without creating targets", async () => {
   await withTempDirs(async ({ workspaceDir, outsideDir }) => {
@@ -229,10 +200,7 @@ test("writeFileNoFollow writes regular files and refuses symlinks without creati
     const danglingLink = path.join(workspaceDir, "dangling-link.txt");
     fs.symlinkSync(danglingTarget, danglingLink);
 
-    await assert.rejects(
-      () => writeFileNoFollow(danglingLink, "pwned\n"),
-      /Refusing to write through symbolic link/
-    );
+    await assert.rejects(() => writeFileNoFollow(danglingLink, "pwned\n"), /Refusing to write through symbolic link/);
     assert.equal(fs.existsSync(danglingTarget), false);
 
     const existingTarget = path.join(outsideDir, "existing.txt");
@@ -240,10 +208,7 @@ test("writeFileNoFollow writes regular files and refuses symlinks without creati
     const liveLink = path.join(workspaceDir, "live-link.txt");
     fs.symlinkSync(existingTarget, liveLink);
 
-    await assert.rejects(
-      () => writeFileNoFollow(liveLink, "overwritten\n"),
-      /Refusing to write through symbolic link/
-    );
+    await assert.rejects(() => writeFileNoFollow(liveLink, "overwritten\n"), /Refusing to write through symbolic link/);
     assert.equal(await fsp.readFile(existingTarget, "utf8"), "original\n");
   });
 });
@@ -309,9 +274,9 @@ test("agent write_file rejects dangling outside, .env, .git, and loop symlinks w
                           name: "write_file",
                           arguments: JSON.stringify({
                             path: "canary-link.txt",
-                            content: "CANARY_OUTSIDE_WRITE_MARKER\n"
-                          })
-                        }
+                            content: "CANARY_OUTSIDE_WRITE_MARKER\n",
+                          }),
+                        },
                       },
                       {
                         id: "call_env",
@@ -320,9 +285,9 @@ test("agent write_file rejects dangling outside, .env, .git, and loop symlinks w
                           name: "write_file",
                           arguments: JSON.stringify({
                             path: "env-link.txt",
-                            content: "SECRET=1\n"
-                          })
-                        }
+                            content: "SECRET=1\n",
+                          }),
+                        },
                       },
                       {
                         id: "call_git",
@@ -331,9 +296,9 @@ test("agent write_file rejects dangling outside, .env, .git, and loop symlinks w
                           name: "write_file",
                           arguments: JSON.stringify({
                             path: "hook-link.sh",
-                            content: "#!/bin/sh\necho pwned\n"
-                          })
-                        }
+                            content: "#!/bin/sh\necho pwned\n",
+                          }),
+                        },
                       },
                       {
                         id: "call_loop",
@@ -342,9 +307,9 @@ test("agent write_file rejects dangling outside, .env, .git, and loop symlinks w
                           name: "write_file",
                           arguments: JSON.stringify({
                             path: "loop-a",
-                            content: "loop\n"
-                          })
-                        }
+                            content: "loop\n",
+                          }),
+                        },
                       },
                       {
                         id: "call_safe",
@@ -353,16 +318,16 @@ test("agent write_file rejects dangling outside, .env, .git, and loop symlinks w
                           name: "write_file",
                           arguments: JSON.stringify({
                             path: "safe-link.txt",
-                            content: "SAFE_IN_WORKSPACE\n"
-                          })
-                        }
-                      }
-                    ]
-                  }
-                }
+                            content: "SAFE_IN_WORKSPACE\n",
+                          }),
+                        },
+                      },
+                    ],
+                  },
+                },
               ],
-              usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 }
-            })
+              usage: { prompt_tokens: 10, completion_tokens: 10, total_tokens: 20 },
+            }),
           );
           return;
         }
@@ -374,11 +339,11 @@ test("agent write_file rejects dangling outside, .env, .git, and loop symlinks w
               {
                 index: 0,
                 finish_reason: "stop",
-                message: { role: "assistant", content: "Done testing writes." }
-              }
+                message: { role: "assistant", content: "Done testing writes." },
+              },
             ],
-            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
-          })
+            usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+          }),
         );
         return;
       }
@@ -405,10 +370,10 @@ test("agent write_file rejects dangling outside, .env, .git, and loop symlinks w
           maxSteps: 4,
           configOverrides: {
             baseUrl: `http://127.0.0.1:${port}`,
-            apiKey: "test-key"
-          }
+            apiKey: "test-key",
+          },
         },
-        { ...process.env, PLUGIN_DATA: dataDir }
+        { ...process.env, PLUGIN_DATA: dataDir },
       );
     } finally {
       server.closeAllConnections?.();
@@ -421,7 +386,7 @@ test("agent write_file rejects dangling outside, .env, .git, and loop symlinks w
     assert.equal(
       await fsp.readFile(path.join(workspaceDir, "safe-target.txt"), "utf8"),
       "SAFE_IN_WORKSPACE\n",
-      "Valid in-workspace symlink target should be written"
+      "Valid in-workspace symlink target should be written",
     );
 
     const byId = Object.fromEntries(toolResultsSeen.map((r) => [r.id, r.content]));

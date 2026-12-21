@@ -1,8 +1,8 @@
-import test from "node:test";
 import assert from "node:assert/strict";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import test from "node:test";
 import { runBoundedShellCommand } from "./agent-loop.mjs";
 
 function isPidAlive(pid) {
@@ -49,18 +49,14 @@ function quotePosixArg(value) {
   return `'${String(value).replace(/'/g, "'\\''")}'`;
 }
 
-async function buildGrandchildCommand(
-  tmpDir,
-  pidFile,
-  { ignoreSigterm = false, sleepMs = 30_000 } = {}
-) {
+async function buildGrandchildCommand(tmpDir, pidFile, { ignoreSigterm = false, sleepMs = 30_000 } = {}) {
   const escapedPidFile = JSON.stringify(pidFile);
   const childScript = [
     'const fs = require("node:fs");',
     ignoreSigterm ? 'process.on("SIGTERM", () => {});' : "",
     `fs.writeFileSync(${escapedPidFile}, String(process.pid), "utf8");`,
     'process.stdout.write("grandchild-ready\\n");',
-    `setTimeout(() => {}, ${sleepMs});`
+    `setTimeout(() => {}, ${sleepMs});`,
   ]
     .filter(Boolean)
     .join("\n");
@@ -95,10 +91,7 @@ test("runBoundedShellCommand terminates full process tree on abort without hangi
     assert.equal(res.aborted, true);
     assert.equal(res.timedOut, false);
     assert.equal(res.exitCode, 130);
-    assert.ok(
-      resolveAfterAbortMs < 5_000,
-      `expected prompt resolution after abort, took ${resolveAfterAbortMs}ms`
-    );
+    assert.ok(resolveAfterAbortMs < 5_000, `expected prompt resolution after abort, took ${resolveAfterAbortMs}ms`);
 
     const exited = await waitForPidExit(grandchildPid, 2_000);
     assert.equal(exited, true, `grandchild PID ${grandchildPid} should be terminated after abort`);
@@ -123,7 +116,7 @@ test("runBoundedShellCommand escalates to SIGKILL when grandchild ignores SIGTER
   try {
     const cmd = await buildGrandchildCommand(tmpDir, pidFile, {
       ignoreSigterm: true,
-      sleepMs: 30_000
+      sleepMs: 30_000,
     });
     const runPromise = runBoundedShellCommand(cmd, tmpDir, 30, controller.signal);
 
@@ -140,7 +133,7 @@ test("runBoundedShellCommand escalates to SIGKILL when grandchild ignores SIGTER
     assert.equal(res.exitCode, 130);
     assert.ok(
       resolveAfterAbortMs < 5_000,
-      `expected prompt escalation resolution after abort, took ${resolveAfterAbortMs}ms`
+      `expected prompt escalation resolution after abort, took ${resolveAfterAbortMs}ms`,
     );
 
     const exited = await waitForPidExit(grandchildPid, 2_000);
@@ -174,10 +167,7 @@ test("runBoundedShellCommand terminates full process tree on timeout without han
     assert.equal(res.timedOut, true);
     assert.equal(res.aborted, false);
     assert.equal(res.exitCode, 124);
-    assert.ok(
-      res.durationMs < 8_000,
-      `expected prompt resolution after 2s timeout, took ${res.durationMs}ms`
-    );
+    assert.ok(res.durationMs < 8_000, `expected prompt resolution after 2s timeout, took ${res.durationMs}ms`);
 
     const exited = await waitForPidExit(grandchildPid, 2_000);
     assert.equal(exited, true, `grandchild PID ${grandchildPid} should be terminated after timeout`);
@@ -200,21 +190,18 @@ test("runBoundedShellCommand captures full stdout and stderr for normal piped co
     const consumerFile = path.join(tmpDir, "consumer.cjs");
     await fsp.writeFile(
       producerFile,
-      [
-        'process.stdout.write("alpha\\nbeta\\n");',
-        'process.stderr.write("err-line-1\\n");'
-      ].join("\n") + "\n",
-      "utf8"
+      `${['process.stdout.write("alpha\\nbeta\\n");', 'process.stderr.write("err-line-1\\n");'].join("\n")}\n`,
+      "utf8",
     );
     await fsp.writeFile(
       consumerFile,
-      [
+      `${[
         'const fs = require("node:fs");',
         'const input = fs.readFileSync(0, "utf8");',
         "process.stdout.write(input.toUpperCase());",
-        'process.stderr.write("err-line-2\\n");'
-      ].join("\n") + "\n",
-      "utf8"
+        'process.stderr.write("err-line-2\\n");',
+      ].join("\n")}\n`,
+      "utf8",
     );
 
     const cmd =

@@ -9,7 +9,10 @@ import { DEFAULT_TOS_BLOCKED_PROVIDERS } from "./config.mjs";
 import { clearModelCache, fetchMagpieModels, invokeMagpieRaw } from "./magpie-client.mjs";
 
 function sha256Hex(value) {
-  return crypto.createHash("sha256").update(String(value ?? ""), "utf8").digest("hex");
+  return crypto
+    .createHash("sha256")
+    .update(String(value ?? ""), "utf8")
+    .digest("hex");
 }
 
 async function startMockGateway(handler) {
@@ -19,7 +22,7 @@ async function startMockGateway(handler) {
   const baseUrl = `http://127.0.0.1:${addr.port}`;
   return {
     baseUrl,
-    close: () => new Promise((resolve) => server.close(resolve))
+    close: () => new Promise((resolve) => server.close(resolve)),
   };
 }
 
@@ -47,7 +50,7 @@ function makeConfig(overrides = {}) {
     tosBlockedProviders: ["agy", "antigravity"],
     aliases: {},
     modelsCachePath: "",
-    ...overrides
+    ...overrides,
   };
 }
 
@@ -66,18 +69,16 @@ test("sequential fetchMagpieModels isolates in-memory cache by apiKey and preser
         JSON.stringify({
           data: [
             { id: "codex/alpha-model", owned_by: "codex", pricing: { prompt: 0.001, completion: 0.002 } },
-            { id: "agy/internal", owned_by: "agy" }
-          ]
-        })
+            { id: "agy/internal", owned_by: "agy" },
+          ],
+        }),
       );
       return;
     }
     res.end(
       JSON.stringify({
-        data: [
-          { id: "cpa/beta-model", owned_by: "cpa", pricing: { prompt: 0.005, completion: 0.01 } }
-        ]
-      })
+        data: [{ id: "cpa/beta-model", owned_by: "cpa", pricing: { prompt: 0.005, completion: 0.01 } }],
+      }),
     );
   });
   t.after(() => gw.close());
@@ -91,14 +92,23 @@ test("sequential fetchMagpieModels isolates in-memory cache by apiKey and preser
 
   const resA1 = await fetchMagpieModels({ config: cfgA });
   assert.equal(resA1.cached, false);
-  assert.deepEqual(resA1.allowedModels.map((m) => m.id), ["codex/alpha-model"]);
-  assert.deepEqual(resA1.blockedModels.map((m) => m.id), ["agy/internal"]);
+  assert.deepEqual(
+    resA1.allowedModels.map((m) => m.id),
+    ["codex/alpha-model"],
+  );
+  assert.deepEqual(
+    resA1.blockedModels.map((m) => m.id),
+    ["agy/internal"],
+  );
   assert.equal(resA1.allowedModels[0].pricing.prompt, 0.001);
 
   // Different apiKey on same baseUrl must NOT reuse cfgA's cache entry
   const resB1 = await fetchMagpieModels({ config: cfgB });
   assert.equal(resB1.cached, false);
-  assert.deepEqual(resB1.allowedModels.map((m) => m.id), ["cpa/beta-model"]);
+  assert.deepEqual(
+    resB1.allowedModels.map((m) => m.id),
+    ["cpa/beta-model"],
+  );
   assert.equal(resB1.allowedModels[0].pricing.prompt, 0.005);
   assert.equal(requestCount, 2);
 
@@ -107,10 +117,16 @@ test("sequential fetchMagpieModels isolates in-memory cache by apiKey and preser
   const resB2 = await fetchMagpieModels({ config: cfgB });
   assert.equal(resA2.cached, true);
   assert.equal(resA2.cacheMode, "memory-fresh");
-  assert.deepEqual(resA2.allowedModels.map((m) => m.id), ["codex/alpha-model"]);
+  assert.deepEqual(
+    resA2.allowedModels.map((m) => m.id),
+    ["codex/alpha-model"],
+  );
   assert.equal(resB2.cached, true);
   assert.equal(resB2.cacheMode, "memory-fresh");
-  assert.deepEqual(resB2.allowedModels.map((m) => m.id), ["cpa/beta-model"]);
+  assert.deepEqual(
+    resB2.allowedModels.map((m) => m.id),
+    ["cpa/beta-model"],
+  );
   assert.equal(requestCount, 2);
   assert.deepEqual(authHeadersSeen, ["Bearer secret-key-alpha", "Bearer secret-key-beta"]);
 });
@@ -127,9 +143,9 @@ test("sequential fetchMagpieModels isolates by tosBlockedProviders and canonical
         data: [
           { id: "codex/gpt-6.2-sol", owned_by: "codex" },
           { id: "cpa/claude-opus-5-5", owned_by: "cpa" },
-          { id: "agy/native-model", owned_by: "agy" }
-        ]
-      })
+          { id: "agy/native-model", owned_by: "agy" },
+        ],
+      }),
     );
   });
   t.after(() => gw.close());
@@ -137,35 +153,50 @@ test("sequential fetchMagpieModels isolates by tosBlockedProviders and canonical
   const cfgDefault = makeConfig({
     baseUrl: gw.baseUrl,
     apiKey: "shared-key",
-    tosBlockedProviders: ["agy"]
+    tosBlockedProviders: ["agy"],
   });
   const cfgStrict = makeConfig({
     baseUrl: gw.baseUrl,
     apiKey: "shared-key",
-    tosBlockedProviders: ["agy", "cpa"]
+    tosBlockedProviders: ["agy", "cpa"],
   });
   const cfgStrictEquivalent = makeConfig({
     baseUrl: `${gw.baseUrl}/v1/`,
     apiKey: "shared-key",
-    tosBlockedProviders: [" CPA ", "AGY", "cpa"]
+    tosBlockedProviders: [" CPA ", "AGY", "cpa"],
   });
 
   const res1 = await fetchMagpieModels({ config: cfgDefault });
   assert.equal(res1.cached, false);
-  assert.deepEqual(res1.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol", "cpa/claude-opus-5-5"]);
-  assert.deepEqual(res1.blockedModels.map((m) => m.id), ["agy/native-model"]);
+  assert.deepEqual(
+    res1.allowedModels.map((m) => m.id),
+    ["codex/gpt-6.2-sol", "cpa/claude-opus-5-5"],
+  );
+  assert.deepEqual(
+    res1.blockedModels.map((m) => m.id),
+    ["agy/native-model"],
+  );
 
   const res2 = await fetchMagpieModels({ config: cfgStrict });
   assert.equal(res2.cached, false);
-  assert.deepEqual(res2.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
-  assert.deepEqual(res2.blockedModels.map((m) => m.id), ["cpa/claude-opus-5-5", "agy/native-model"]);
+  assert.deepEqual(
+    res2.allowedModels.map((m) => m.id),
+    ["codex/gpt-6.2-sol"],
+  );
+  assert.deepEqual(
+    res2.blockedModels.map((m) => m.id),
+    ["cpa/claude-opus-5-5", "agy/native-model"],
+  );
   assert.equal(requestCount, 2);
 
   // Equivalent policy (different casing, order, duplicates, and trailing /v1/) hits memory-fresh
   const res3 = await fetchMagpieModels({ config: cfgStrictEquivalent });
   assert.equal(res3.cached, true);
   assert.equal(res3.cacheMode, "memory-fresh");
-  assert.deepEqual(res3.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
+  assert.deepEqual(
+    res3.allowedModels.map((m) => m.id),
+    ["codex/gpt-6.2-sol"],
+  );
   assert.equal(requestCount, 2);
 });
 
@@ -192,7 +223,7 @@ test("in-memory modelCache is bounded and evicts oldest entries", async (t) => {
 
   // Most recent key (key-64) should still be cached
   const latestRes = await fetchMagpieModels({
-    config: makeConfig({ baseUrl: gw.baseUrl, apiKey: "key-64" })
+    config: makeConfig({ baseUrl: gw.baseUrl, apiKey: "key-64" }),
   });
   assert.equal(latestRes.cached, true);
   assert.equal(latestRes.cacheMode, "memory-fresh");
@@ -200,7 +231,7 @@ test("in-memory modelCache is bounded and evicts oldest entries", async (t) => {
 
   // Oldest key (key-0) should have been evicted and require a network fetch
   const oldestRes = await fetchMagpieModels({
-    config: makeConfig({ baseUrl: gw.baseUrl, apiKey: "key-0" })
+    config: makeConfig({ baseUrl: gw.baseUrl, apiKey: "key-0" }),
   });
   assert.equal(oldestRes.cached, false);
   assert.equal(requestCount, 66);
@@ -220,15 +251,23 @@ test("concurrent fetchMagpieModels coalesces identical callers and isolates dist
         JSON.stringify({
           data: [
             { id: `codex/${prefix}-${auth.replace(/^Bearer\s+/, "")}`, owned_by: "codex" },
-            { id: `cpa/${prefix}-shared`, owned_by: "cpa" }
-          ]
-        })
+            { id: `cpa/${prefix}-shared`, owned_by: "cpa" },
+          ],
+        }),
       );
     }, 60);
   };
 
-  const gw1 = await startMockGateway(makeDelayedHandler(() => { gw1Requests++; }, "gw1"));
-  const gw2 = await startMockGateway(makeDelayedHandler(() => { gw2Requests++; }, "gw2"));
+  const gw1 = await startMockGateway(
+    makeDelayedHandler(() => {
+      gw1Requests++;
+    }, "gw1"),
+  );
+  const gw2 = await startMockGateway(
+    makeDelayedHandler(() => {
+      gw2Requests++;
+    }, "gw2"),
+  );
   t.after(() => Promise.all([gw1.close(), gw2.close()]));
 
   // 1. Identical concurrent calls share ONE fetch
@@ -236,7 +275,7 @@ test("concurrent fetchMagpieModels coalesces identical callers and isolates dist
   const [same1, same2, same3] = await Promise.all([
     fetchMagpieModels({ config: cfgSame }),
     fetchMagpieModels({ config: cfgSame }),
-    fetchMagpieModels({ config: { ...cfgSame, tosBlockedProviders: ["AGY"] } })
+    fetchMagpieModels({ config: { ...cfgSame, tosBlockedProviders: ["AGY"] } }),
   ]);
   assert.equal(gw1Requests, 1);
   assert.deepEqual(same1.allowedModels, same2.allowedModels);
@@ -256,16 +295,31 @@ test("concurrent fetchMagpieModels coalesces identical callers and isolates dist
     fetchMagpieModels({ config: cfgGw1KeyA }),
     fetchMagpieModels({ config: cfgGw1KeyB }),
     fetchMagpieModels({ config: cfgGw1KeyAStrict }),
-    fetchMagpieModels({ config: cfgGw2KeyA })
+    fetchMagpieModels({ config: cfgGw2KeyA }),
   ]);
 
   assert.equal(gw1Requests, 3);
   assert.equal(gw2Requests, 1);
-  assert.deepEqual(r1.allowedModels.map((m) => m.id), ["codex/gw1-key-a", "cpa/gw1-shared"]);
-  assert.deepEqual(r2.allowedModels.map((m) => m.id), ["codex/gw1-key-b", "cpa/gw1-shared"]);
-  assert.deepEqual(r3.allowedModels.map((m) => m.id), ["codex/gw1-key-a"]);
-  assert.deepEqual(r3.blockedModels.map((m) => m.id), ["cpa/gw1-shared"]);
-  assert.deepEqual(r4.allowedModels.map((m) => m.id), ["codex/gw2-key-a", "cpa/gw2-shared"]);
+  assert.deepEqual(
+    r1.allowedModels.map((m) => m.id),
+    ["codex/gw1-key-a", "cpa/gw1-shared"],
+  );
+  assert.deepEqual(
+    r2.allowedModels.map((m) => m.id),
+    ["codex/gw1-key-b", "cpa/gw1-shared"],
+  );
+  assert.deepEqual(
+    r3.allowedModels.map((m) => m.id),
+    ["codex/gw1-key-a"],
+  );
+  assert.deepEqual(
+    r3.blockedModels.map((m) => m.id),
+    ["cpa/gw1-shared"],
+  );
+  assert.deepEqual(
+    r4.allowedModels.map((m) => m.id),
+    ["codex/gw2-key-a", "cpa/gw2-shared"],
+  );
 });
 
 test("disk cache validates baseUrl and SHA-256 apiKeyFingerprint, re-partitions on reload, and never persists raw apiKey", async (t) => {
@@ -283,16 +337,16 @@ test("disk cache validates baseUrl and SHA-256 apiKeyFingerprint, re-partitions 
         JSON.stringify({
           data: [
             { id: "codex/from-key-a", owned_by: "codex" },
-            { id: "cpa/from-key-a", owned_by: "cpa" }
-          ]
-        })
+            { id: "cpa/from-key-a", owned_by: "cpa" },
+          ],
+        }),
       );
       return;
     }
     res.end(
       JSON.stringify({
-        data: [{ id: "codex/from-key-b", owned_by: "codex" }]
-      })
+        data: [{ id: "codex/from-key-b", owned_by: "codex" }],
+      }),
     );
   });
   t.after(() => gw.close());
@@ -305,7 +359,7 @@ test("disk cache validates baseUrl and SHA-256 apiKeyFingerprint, re-partitions 
     baseUrl: gw.baseUrl,
     apiKey: secretKeyA,
     tosBlockedProviders: ["agy"],
-    modelsCachePath: cachePath
+    modelsCachePath: cachePath,
   });
 
   // Populate disk cache with key A
@@ -327,13 +381,19 @@ test("disk cache validates baseUrl and SHA-256 apiKeyFingerprint, re-partitions 
       baseUrl: gw.baseUrl,
       apiKey: secretKeyA,
       tosBlockedProviders: ["agy", "cpa"],
-      modelsCachePath: cachePath
-    })
+      modelsCachePath: cachePath,
+    }),
   });
   assert.equal(coldSameKeyStricter.cached, true);
   assert.equal(requestCount, 1);
-  assert.deepEqual(coldSameKeyStricter.allowedModels.map((m) => m.id), ["codex/from-key-a"]);
-  assert.deepEqual(coldSameKeyStricter.blockedModels.map((m) => m.id), ["cpa/from-key-a"]);
+  assert.deepEqual(
+    coldSameKeyStricter.allowedModels.map((m) => m.id),
+    ["codex/from-key-a"],
+  );
+  assert.deepEqual(
+    coldSameKeyStricter.blockedModels.map((m) => m.id),
+    ["cpa/from-key-a"],
+  );
 
   // Simulate cold start with DIFFERENT key B against SAME baseUrl -> must reject disk cache and fetch
   clearModelCache();
@@ -342,12 +402,15 @@ test("disk cache validates baseUrl and SHA-256 apiKeyFingerprint, re-partitions 
       baseUrl: gw.baseUrl,
       apiKey: secretKeyB,
       tosBlockedProviders: ["agy"],
-      modelsCachePath: cachePath
-    })
+      modelsCachePath: cachePath,
+    }),
   });
   assert.equal(coldDiffKey.cached, false);
   assert.equal(requestCount, 2);
-  assert.deepEqual(coldDiffKey.allowedModels.map((m) => m.id), ["codex/from-key-b"]);
+  assert.deepEqual(
+    coldDiffKey.allowedModels.map((m) => m.id),
+    ["codex/from-key-b"],
+  );
 
   // Legacy disk cache (missing apiKeyFingerprint) must be rejected
   clearModelCache();
@@ -356,14 +419,17 @@ test("disk cache validates baseUrl and SHA-256 apiKeyFingerprint, re-partitions 
     JSON.stringify({
       baseUrl: gw.baseUrl,
       savedAt: Date.now(),
-      data: [{ id: "codex/legacy-stale", owned_by: "codex" }]
+      data: [{ id: "codex/legacy-stale", owned_by: "codex" }],
     }),
-    "utf8"
+    "utf8",
   );
   const afterLegacy = await fetchMagpieModels({ config: cfgA });
   assert.equal(afterLegacy.cached, false);
   assert.equal(requestCount, 3);
-  assert.deepEqual(afterLegacy.allowedModels.map((m) => m.id), ["codex/from-key-a", "cpa/from-key-a"]);
+  assert.deepEqual(
+    afterLegacy.allowedModels.map((m) => m.id),
+    ["codex/from-key-a", "cpa/from-key-a"],
+  );
 });
 
 test("invokeMagpieRaw fallback metadata lookup uses caller-isolated modelCache entry", async (t) => {
@@ -381,10 +447,10 @@ test("invokeMagpieRaw fallback metadata lookup uses caller-isolated modelCache e
               id: "codex/shared-model",
               owned_by: "codex",
               native_endpoints: ["/v1/chat/completions"],
-              pricing: { prompt: promptRate, completion: promptRate }
-            }
-          ]
-        })
+              pricing: { prompt: promptRate, completion: promptRate },
+            },
+          ],
+        }),
       );
       return;
     }
@@ -395,8 +461,8 @@ test("invokeMagpieRaw fallback metadata lookup uses caller-isolated modelCache e
       JSON.stringify({
         model: "codex/shared-model",
         choices: [{ finish_reason: "stop", message: { role: "assistant", content: "ok" } }],
-        usage: { prompt_tokens: 1000, completion_tokens: 0 }
-      })
+        usage: { prompt_tokens: 1000, completion_tokens: 0 },
+      }),
     );
   });
   t.after(() => gw.close());
@@ -411,13 +477,13 @@ test("invokeMagpieRaw fallback metadata lookup uses caller-isolated modelCache e
     config: cfgCheap,
     modelId: "codex/shared-model",
     messages: [{ role: "user", content: "hi" }],
-    endpoint: "chat"
+    endpoint: "chat",
   });
   const expensiveRes = await invokeMagpieRaw({
     config: cfgExpensive,
     modelId: "codex/shared-model",
     messages: [{ role: "user", content: "hi" }],
-    endpoint: "chat"
+    endpoint: "chat",
   });
 
   assert.equal(cheapRes.estimatedCostUsd, 0.1);
@@ -434,9 +500,9 @@ test("cold and warm cache return identical models in both call orders for whites
         data: [
           { id: "codex/gpt-6.2-sol", owned_by: "codex" },
           { id: "cpa/claude-opus-5-5", owned_by: "cpa" },
-          { id: "agy/native-model", owned_by: "agy" }
-        ]
-      })
+          { id: "agy/native-model", owned_by: "agy" },
+        ],
+      }),
     );
   });
   t.after(() => gw.close());
@@ -444,12 +510,12 @@ test("cold and warm cache return identical models in both call orders for whites
   const paddedUppercaseCfg = makeConfig({
     baseUrl: gw.baseUrl,
     apiKey: "norm-order-key",
-    tosBlockedProviders: [" CPA ", " AGY ", "cpa"]
+    tosBlockedProviders: [" CPA ", " AGY ", "cpa"],
   });
   const canonicalLowercaseCfg = makeConfig({
     baseUrl: gw.baseUrl,
     apiKey: "norm-order-key",
-    tosBlockedProviders: ["agy", "cpa"]
+    tosBlockedProviders: ["agy", "cpa"],
   });
 
   // Order 1: cold padded uppercase -> warm canonical lowercase -> cold canonical lowercase
@@ -457,15 +523,27 @@ test("cold and warm cache return identical models in both call orders for whites
   requestCount = 0;
   const order1Cold = await fetchMagpieModels({ config: paddedUppercaseCfg });
   assert.equal(order1Cold.cached, false);
-  assert.deepEqual(order1Cold.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
-  assert.deepEqual(order1Cold.blockedModels.map((m) => m.id), ["cpa/claude-opus-5-5", "agy/native-model"]);
+  assert.deepEqual(
+    order1Cold.allowedModels.map((m) => m.id),
+    ["codex/gpt-6.2-sol"],
+  );
+  assert.deepEqual(
+    order1Cold.blockedModels.map((m) => m.id),
+    ["cpa/claude-opus-5-5", "agy/native-model"],
+  );
   assert.equal(requestCount, 1);
 
   const order1Warm = await fetchMagpieModels({ config: canonicalLowercaseCfg });
   assert.equal(order1Warm.cached, true);
   assert.equal(order1Warm.cacheMode, "memory-fresh");
-  assert.deepEqual(order1Warm.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
-  assert.deepEqual(order1Warm.blockedModels.map((m) => m.id), ["cpa/claude-opus-5-5", "agy/native-model"]);
+  assert.deepEqual(
+    order1Warm.allowedModels.map((m) => m.id),
+    ["codex/gpt-6.2-sol"],
+  );
+  assert.deepEqual(
+    order1Warm.blockedModels.map((m) => m.id),
+    ["cpa/claude-opus-5-5", "agy/native-model"],
+  );
   assert.equal(requestCount, 1);
 
   clearModelCache();
@@ -473,11 +551,11 @@ test("cold and warm cache return identical models in both call orders for whites
   assert.equal(order1FreshCanonical.cached, false);
   assert.deepEqual(
     order1FreshCanonical.allowedModels.map((m) => m.id),
-    order1Warm.allowedModels.map((m) => m.id)
+    order1Warm.allowedModels.map((m) => m.id),
   );
   assert.deepEqual(
     order1FreshCanonical.blockedModels.map((m) => m.id),
-    order1Warm.blockedModels.map((m) => m.id)
+    order1Warm.blockedModels.map((m) => m.id),
   );
   assert.equal(requestCount, 2);
 
@@ -486,15 +564,27 @@ test("cold and warm cache return identical models in both call orders for whites
   requestCount = 0;
   const order2Cold = await fetchMagpieModels({ config: canonicalLowercaseCfg });
   assert.equal(order2Cold.cached, false);
-  assert.deepEqual(order2Cold.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
-  assert.deepEqual(order2Cold.blockedModels.map((m) => m.id), ["cpa/claude-opus-5-5", "agy/native-model"]);
+  assert.deepEqual(
+    order2Cold.allowedModels.map((m) => m.id),
+    ["codex/gpt-6.2-sol"],
+  );
+  assert.deepEqual(
+    order2Cold.blockedModels.map((m) => m.id),
+    ["cpa/claude-opus-5-5", "agy/native-model"],
+  );
   assert.equal(requestCount, 1);
 
   const order2Warm = await fetchMagpieModels({ config: paddedUppercaseCfg });
   assert.equal(order2Warm.cached, true);
   assert.equal(order2Warm.cacheMode, "memory-fresh");
-  assert.deepEqual(order2Warm.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
-  assert.deepEqual(order2Warm.blockedModels.map((m) => m.id), ["cpa/claude-opus-5-5", "agy/native-model"]);
+  assert.deepEqual(
+    order2Warm.allowedModels.map((m) => m.id),
+    ["codex/gpt-6.2-sol"],
+  );
+  assert.deepEqual(
+    order2Warm.blockedModels.map((m) => m.id),
+    ["cpa/claude-opus-5-5", "agy/native-model"],
+  );
   assert.equal(requestCount, 1);
 
   clearModelCache();
@@ -502,11 +592,11 @@ test("cold and warm cache return identical models in both call orders for whites
   assert.equal(order2FreshPadded.cached, false);
   assert.deepEqual(
     order2FreshPadded.allowedModels.map((m) => m.id),
-    order2Warm.allowedModels.map((m) => m.id)
+    order2Warm.allowedModels.map((m) => m.id),
   );
   assert.deepEqual(
     order2FreshPadded.blockedModels.map((m) => m.id),
-    order2Warm.blockedModels.map((m) => m.id)
+    order2Warm.blockedModels.map((m) => m.id),
   );
   assert.equal(requestCount, 2);
 });
@@ -520,9 +610,9 @@ test("omitted tosBlockedProviders uses DEFAULT_TOS_BLOCKED_PROVIDERS consistentl
       JSON.stringify({
         data: [
           { id: "codex/gpt-6.2-sol", owned_by: "codex" },
-          { id: "agy/native-model", owned_by: "agy" }
-        ]
-      })
+          { id: "agy/native-model", owned_by: "agy" },
+        ],
+      }),
     );
   });
   t.after(() => gw.close());
@@ -530,17 +620,17 @@ test("omitted tosBlockedProviders uses DEFAULT_TOS_BLOCKED_PROVIDERS consistentl
   const omittedCfg = makeConfig({
     baseUrl: gw.baseUrl,
     apiKey: "default-policy-key",
-    tosBlockedProviders: undefined
+    tosBlockedProviders: undefined,
   });
   const explicitDefaultCfg = makeConfig({
     baseUrl: gw.baseUrl,
     apiKey: "default-policy-key",
-    tosBlockedProviders: [...DEFAULT_TOS_BLOCKED_PROVIDERS]
+    tosBlockedProviders: [...DEFAULT_TOS_BLOCKED_PROVIDERS],
   });
   const emptyCfg = makeConfig({
     baseUrl: gw.baseUrl,
     apiKey: "default-policy-key",
-    tosBlockedProviders: []
+    tosBlockedProviders: [],
   });
 
   // Order 1: omitted -> explicit empty -> explicit default
@@ -548,21 +638,39 @@ test("omitted tosBlockedProviders uses DEFAULT_TOS_BLOCKED_PROVIDERS consistentl
   requestCount = 0;
   const omittedRes1 = await fetchMagpieModels({ config: omittedCfg });
   assert.equal(omittedRes1.cached, false);
-  assert.deepEqual(omittedRes1.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
-  assert.deepEqual(omittedRes1.blockedModels.map((m) => m.id), ["agy/native-model"]);
+  assert.deepEqual(
+    omittedRes1.allowedModels.map((m) => m.id),
+    ["codex/gpt-6.2-sol"],
+  );
+  assert.deepEqual(
+    omittedRes1.blockedModels.map((m) => m.id),
+    ["agy/native-model"],
+  );
   assert.equal(requestCount, 1);
 
   const emptyRes1 = await fetchMagpieModels({ config: emptyCfg });
   assert.equal(emptyRes1.cached, false);
-  assert.deepEqual(emptyRes1.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol", "agy/native-model"]);
-  assert.deepEqual(emptyRes1.blockedModels.map((m) => m.id), []);
+  assert.deepEqual(
+    emptyRes1.allowedModels.map((m) => m.id),
+    ["codex/gpt-6.2-sol", "agy/native-model"],
+  );
+  assert.deepEqual(
+    emptyRes1.blockedModels.map((m) => m.id),
+    [],
+  );
   assert.equal(requestCount, 2);
 
   const explicitDefaultRes1 = await fetchMagpieModels({ config: explicitDefaultCfg });
   assert.equal(explicitDefaultRes1.cached, true);
   assert.equal(explicitDefaultRes1.cacheMode, "memory-fresh");
-  assert.deepEqual(explicitDefaultRes1.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
-  assert.deepEqual(explicitDefaultRes1.blockedModels.map((m) => m.id), ["agy/native-model"]);
+  assert.deepEqual(
+    explicitDefaultRes1.allowedModels.map((m) => m.id),
+    ["codex/gpt-6.2-sol"],
+  );
+  assert.deepEqual(
+    explicitDefaultRes1.blockedModels.map((m) => m.id),
+    ["agy/native-model"],
+  );
   assert.equal(requestCount, 2);
 
   // Order 2: explicit empty -> omitted
@@ -570,13 +678,25 @@ test("omitted tosBlockedProviders uses DEFAULT_TOS_BLOCKED_PROVIDERS consistentl
   requestCount = 0;
   const emptyRes2 = await fetchMagpieModels({ config: emptyCfg });
   assert.equal(emptyRes2.cached, false);
-  assert.deepEqual(emptyRes2.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol", "agy/native-model"]);
-  assert.deepEqual(emptyRes2.blockedModels.map((m) => m.id), []);
+  assert.deepEqual(
+    emptyRes2.allowedModels.map((m) => m.id),
+    ["codex/gpt-6.2-sol", "agy/native-model"],
+  );
+  assert.deepEqual(
+    emptyRes2.blockedModels.map((m) => m.id),
+    [],
+  );
   assert.equal(requestCount, 1);
 
   const omittedRes2 = await fetchMagpieModels({ config: omittedCfg });
   assert.equal(omittedRes2.cached, false);
-  assert.deepEqual(omittedRes2.allowedModels.map((m) => m.id), ["codex/gpt-6.2-sol"]);
-  assert.deepEqual(omittedRes2.blockedModels.map((m) => m.id), ["agy/native-model"]);
+  assert.deepEqual(
+    omittedRes2.allowedModels.map((m) => m.id),
+    ["codex/gpt-6.2-sol"],
+  );
+  assert.deepEqual(
+    omittedRes2.blockedModels.map((m) => m.id),
+    ["agy/native-model"],
+  );
   assert.equal(requestCount, 2);
 });

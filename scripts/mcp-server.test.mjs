@@ -1,9 +1,9 @@
-import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -18,10 +18,10 @@ function buildInitializeFrame() {
       params: {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "test", version: "1.0.0" }
-      }
+        clientInfo: { name: "test", version: "1.0.0" },
+      },
     }),
-    "utf8"
+    "utf8",
   );
   return Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, "utf8"), body]);
 }
@@ -41,7 +41,7 @@ test("mcp-server.mjs starts CLI and stdio MCP server through symlinked directory
     for (const entryPath of [dirLinkedEntry, fileLink]) {
       const cliRes = spawnSync(process.execPath, [entryPath, "--cli", "help"], {
         encoding: "utf8",
-        timeout: 5000
+        timeout: 5000,
       });
       assert.equal(cliRes.status, 0);
       assert.match(cliRes.stdout, /magpie-bridge CLI v/);
@@ -49,7 +49,7 @@ test("mcp-server.mjs starts CLI and stdio MCP server through symlinked directory
       const mcpRes = spawnSync(process.execPath, [entryPath], {
         input: frame,
         encoding: "utf8",
-        timeout: 5000
+        timeout: 5000,
       });
       assert.equal(mcpRes.status, 0);
       assert.match(mcpRes.stdout, /"serverInfo":\{"name":"magpie-bridge"/);
@@ -66,12 +66,12 @@ test("mcp-server.mjs skips startup when imported programmatically without a scri
     [
       "--input-type=module",
       "-e",
-      `import { MagpieMcpServer } from ${JSON.stringify(entryUrl)}; console.log(typeof MagpieMcpServer);`
+      `import { MagpieMcpServer } from ${JSON.stringify(entryUrl)}; console.log(typeof MagpieMcpServer);`,
     ],
     {
       encoding: "utf8",
-      timeout: 5000
-    }
+      timeout: 5000,
+    },
   );
   assert.equal(res.status, 0);
   assert.equal(res.stdout.trim(), "function");

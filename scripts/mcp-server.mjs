@@ -1,14 +1,11 @@
 #!/usr/bin/env node
 import { readFileSync } from "node:fs";
 import fsp from "node:fs/promises";
-import { fileURLToPath } from "node:url";
 import path from "node:path";
-import {
-  maskSecret,
-  resolveDataDir,
-  resolveRuntimeConfig,
-  updateStoredConfig
-} from "./config.mjs";
+import { fileURLToPath } from "node:url";
+import { assertOptionalBoolean, clearSavedAgent, listSavedAgents, runMagpieAgentTask } from "./agent-loop.mjs";
+import { runCli } from "./cli.mjs";
+import { maskSecret, resolveDataDir, resolveRuntimeConfig, updateStoredConfig } from "./config.mjs";
 import {
   askMagpieModel,
   clearStoredSession,
@@ -16,27 +13,20 @@ import {
   listStoredSessions,
   runMagpieBatch,
   runMagpieCouncil,
-  warmupMagpieGateway
+  warmupMagpieGateway,
 } from "./magpie-client.mjs";
 import {
-  assertOptionalBoolean,
-  clearSavedAgent,
-  listSavedAgents,
-  runMagpieAgentTask
-} from "./agent-loop.mjs";
-import {
-  startMagpieSwarm,
-  getMagpieSwarmSnapshot,
-  getMagpieSwarmLiveMeta,
   getMagpieSwarmDeltaSnapshot,
+  getMagpieSwarmLiveMeta,
+  getMagpieSwarmSnapshot,
   listMagpieSwarms,
+  mergeMagpieSwarmWorktrees,
   postToMagpieSwarm,
   retryFailedWorkers,
-  stopMagpieSwarm,
+  startMagpieSwarm,
   stopAllActiveMagpieSwarms,
-  mergeMagpieSwarmWorktrees
+  stopMagpieSwarm,
 } from "./swarm-engine.mjs";
-import { runCli } from "./cli.mjs";
 import { canonicalizeExistingPath } from "./workspace-paths.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -107,7 +97,7 @@ function normalizeWorkerDefinitions(rawWorkers) {
     }
     const out = {
       name: String(w.name || "").trim(),
-      task: String(w.task || "").trim()
+      task: String(w.task || "").trim(),
     };
     const workerLabel = out.name || `worker-${idx + 1}`;
     if (w.role !== undefined) out.role = String(w.role).trim();
@@ -164,9 +154,12 @@ function trimVerifyResult(verifyResult, maxOutputChars) {
   if (!verifyResult || typeof verifyResult !== "object") return verifyResult;
   return {
     ...verifyResult,
-    stdout: typeof verifyResult.stdout === "string" ? truncateText(verifyResult.stdout, maxOutputChars) : verifyResult.stdout,
-    stderr: typeof verifyResult.stderr === "string" ? truncateText(verifyResult.stderr, maxOutputChars) : verifyResult.stderr,
-    output: typeof verifyResult.output === "string" ? truncateText(verifyResult.output, maxOutputChars) : verifyResult.output
+    stdout:
+      typeof verifyResult.stdout === "string" ? truncateText(verifyResult.stdout, maxOutputChars) : verifyResult.stdout,
+    stderr:
+      typeof verifyResult.stderr === "string" ? truncateText(verifyResult.stderr, maxOutputChars) : verifyResult.stderr,
+    output:
+      typeof verifyResult.output === "string" ? truncateText(verifyResult.output, maxOutputChars) : verifyResult.output,
   };
 }
 
@@ -174,7 +167,7 @@ const SNAPSHOT_TRIM_STAGES = [
   { msgChars: 4000, summaryChars: 4000, verifyChars: 1500, maxBoard: 80, maxFilesRead: 120 },
   { msgChars: 1600, summaryChars: 1600, verifyChars: 600, maxBoard: 50, maxFilesRead: 50 },
   { msgChars: 700, summaryChars: 700, verifyChars: 250, maxBoard: 25, maxFilesRead: 25 },
-  { msgChars: 300, summaryChars: 300, verifyChars: 120, maxBoard: 12, maxFilesRead: 10 }
+  { msgChars: 300, summaryChars: 300, verifyChars: 120, maxBoard: 12, maxFilesRead: 10 },
 ];
 
 function trimSnapshotForPayloadWithMeta(snapshot, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTES) {
@@ -198,7 +191,7 @@ function trimSnapshotForPayloadWithMeta(snapshot, maxBytes = MAX_STRUCTURED_SNAP
       ...snapshot,
       board: slicedBoard.map((m) => ({
         ...m,
-        text: truncateText(String(m?.text ?? ""), s.msgChars)
+        text: truncateText(String(m?.text ?? ""), s.msgChars),
       })),
       workers: rawWorkers.map((w) => ({
         ...w,
@@ -206,15 +199,15 @@ function trimSnapshotForPayloadWithMeta(snapshot, maxBytes = MAX_STRUCTURED_SNAP
         filesRead: Array.isArray(w?.filesRead) ? w.filesRead.slice(0, s.maxFilesRead) : [],
         verifyResult: trimVerifyResult(w?.verifyResult, s.verifyChars),
         lastSummary: typeof w?.lastSummary === "string" ? truncateText(w.lastSummary, s.summaryChars) : w?.lastSummary,
-        error: typeof w?.error === "string" ? truncateText(w.error, s.summaryChars) : w?.error
+        error: typeof w?.error === "string" ? truncateText(w.error, s.summaryChars) : w?.error,
       })),
       ...(Array.isArray(snapshot.worktreeCleanupErrors)
         ? {
             worktreeCleanupErrors: snapshot.worktreeCleanupErrors.map((e) =>
-              truncateText(String(e ?? ""), s.summaryChars)
-            )
+              truncateText(String(e ?? ""), s.summaryChars),
+            ),
           }
-        : {})
+        : {}),
     };
 
     if (Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes) {
@@ -225,7 +218,7 @@ function trimSnapshotForPayloadWithMeta(snapshot, maxBytes = MAX_STRUCTURED_SNAP
   return {
     trimmed,
     boardTrimmed,
-    fitsBudget: Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes
+    fitsBudget: Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes,
   };
 }
 
@@ -254,7 +247,7 @@ function trimDeltaForPayload(deltaSwarm, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTE
       ...deltaSwarm,
       boardDelta: slicedDelta.map((m) => ({
         ...m,
-        text: truncateText(String(m?.text ?? ""), s.msgChars)
+        text: truncateText(String(m?.text ?? ""), s.msgChars),
       })),
       workers: rawWorkers.map((w) => ({
         ...w,
@@ -262,15 +255,15 @@ function trimDeltaForPayload(deltaSwarm, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTE
         filesRead: Array.isArray(w?.filesRead) ? w.filesRead.slice(0, s.maxFilesRead) : [],
         verifyResult: trimVerifyResult(w?.verifyResult, s.verifyChars),
         lastSummary: typeof w?.lastSummary === "string" ? truncateText(w.lastSummary, s.summaryChars) : w?.lastSummary,
-        error: typeof w?.error === "string" ? truncateText(w.error, s.summaryChars) : w?.error
+        error: typeof w?.error === "string" ? truncateText(w.error, s.summaryChars) : w?.error,
       })),
       ...(Array.isArray(deltaSwarm.worktreeCleanupErrors)
         ? {
             worktreeCleanupErrors: deltaSwarm.worktreeCleanupErrors.map((e) =>
-              truncateText(String(e ?? ""), s.summaryChars)
-            )
+              truncateText(String(e ?? ""), s.summaryChars),
+            ),
           }
-        : {})
+        : {}),
     };
 
     if (Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes) {
@@ -281,7 +274,7 @@ function trimDeltaForPayload(deltaSwarm, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTE
   return {
     trimmed,
     boardTrimmed,
-    fitsBudget: Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes
+    fitsBudget: Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes,
   };
 }
 
@@ -294,7 +287,7 @@ async function buildGatewaySummary() {
       new Promise((_, reject) => {
         timer = setTimeout(() => reject(new Error("Gateway status check timed out")), 2500);
         timer.unref?.();
-      })
+      }),
     ]);
     clearTimeout(timer);
     const models = (data.allowedModels || []).map((m) => ({
@@ -302,7 +295,7 @@ async function buildGatewaySummary() {
       displayName: m.display_name || m.id,
       provider: m.owned_by || (m.id.includes("/") ? m.id.split("/")[0] : "external"),
       reasoning: Boolean(m.reasoning),
-      toolCall: Boolean(m.tool_call)
+      toolCall: Boolean(m.tool_call),
     }));
     return {
       baseUrl: cfg.baseUrl,
@@ -310,7 +303,7 @@ async function buildGatewaySummary() {
       defaultModel: cfg.defaultModel,
       modelCount: models.length,
       models,
-      aliases: cfg.aliases || {}
+      aliases: cfg.aliases || {},
     };
   } catch (err) {
     clearTimeout(timer);
@@ -321,7 +314,7 @@ async function buildGatewaySummary() {
       modelCount: 0,
       models: [],
       aliases: cfg.aliases || {},
-      error: err instanceof Error ? err.message : String(err)
+      error: err instanceof Error ? err.message : String(err),
     };
   }
 }
@@ -331,9 +324,7 @@ function filterMagpieModels(allowedModels, filters = {}) {
   if (filters.provider) {
     const p = String(filters.provider).trim().toLowerCase();
     filtered = filtered.filter(
-      (m) =>
-        String(m.owned_by || "").toLowerCase() === p ||
-        m.id.toLowerCase().startsWith(`${p}/`)
+      (m) => String(m.owned_by || "").toLowerCase() === p || m.id.toLowerCase().startsWith(`${p}/`),
     );
   }
   if (filters.search) {
@@ -341,9 +332,15 @@ function filterMagpieModels(allowedModels, filters = {}) {
     filtered = filtered.filter(
       (m) =>
         m.id.toLowerCase().includes(q) ||
-        String(m.display_name || "").toLowerCase().includes(q) ||
-        String(m.magpie_label || "").toLowerCase().includes(q) ||
-        String(m.owned_by || "").toLowerCase().includes(q)
+        String(m.display_name || "")
+          .toLowerCase()
+          .includes(q) ||
+        String(m.magpie_label || "")
+          .toLowerCase()
+          .includes(q) ||
+        String(m.owned_by || "")
+          .toLowerCase()
+          .includes(q),
     );
   }
   if (filters.onlyReasoning) {
@@ -352,7 +349,12 @@ function filterMagpieModels(allowedModels, filters = {}) {
   return filtered;
 }
 
-function formatModelsMarkdown({ allowedModels, blockedModels, baseUrl, cached, cacheMode }, filters = {}, cfg, prefiltered = null) {
+function formatModelsMarkdown(
+  { allowedModels, blockedModels, baseUrl, cached, cacheMode },
+  filters = {},
+  cfg,
+  prefiltered = null,
+) {
   const filtered = prefiltered ?? filterMagpieModels(allowedModels, filters);
 
   const groups = new Map();
@@ -368,14 +370,12 @@ function formatModelsMarkdown({ allowedModels, blockedModels, baseUrl, cached, c
   const lines = [
     `# Magpie Gateway Models (${filtered.length}/${allowedModels.length} external models)`,
     `- **Gateway**: \`${baseUrl}\` (${cacheBadge}) | **Default Model**: \`${cfg.defaultModel}\` (effort=\`${effortLabel}\`, tier=\`standard 1x\`)`,
-    `- **ToS Guardrail**: Active (excludes \`${cfg.tosBlockedProviders.join(", ")}\`; blocked ${blockedModels.length} model(s))`
+    `- **ToS Guardrail**: Active (excludes \`${cfg.tosBlockedProviders.join(", ")}\`; blocked ${blockedModels.length} model(s))`,
   ];
 
   const aliasEntries = Object.entries(cfg.aliases || {});
   if (aliasEntries.length > 0 && !filters.provider && !filters.search) {
-    lines.push(
-      `- **Short Aliases**: ${aliasEntries.map(([k, v]) => `\`${k}\`->\`${v}\``).join(", ")}`
-    );
+    lines.push(`- **Short Aliases**: ${aliasEntries.map(([k, v]) => `\`${k}\`->\`${v}\``).join(", ")}`);
   }
   lines.push("");
 
@@ -391,14 +391,16 @@ function formatModelsMarkdown({ allowedModels, blockedModels, baseUrl, cached, c
     for (const m of items) {
       const ctxK = m.context_window ? `${Math.round(m.context_window / 1024)}K` : "-";
       const outK = m.max_output_tokens ? `${Math.round(m.max_output_tokens / 1024)}K` : "-";
-      const levels = Array.isArray(m.reasoning_levels) && m.reasoning_levels.length > 0
-        ? m.reasoning_levels.join("/")
-        : m.reasoning
-          ? "yes"
-          : "no";
-      const tiers = Array.isArray(m.service_tiers) && m.service_tiers.length > 0
-        ? `tiers:${m.service_tiers.map((t) => t.id).join(",")}`
-        : "";
+      const levels =
+        Array.isArray(m.reasoning_levels) && m.reasoning_levels.length > 0
+          ? m.reasoning_levels.join("/")
+          : m.reasoning
+            ? "yes"
+            : "no";
+      const tiers =
+        Array.isArray(m.service_tiers) && m.service_tiers.length > 0
+          ? `tiers:${m.service_tiers.map((t) => t.id).join(",")}`
+          : "";
       const mods = Array.isArray(m.modalities?.input) ? m.modalities.input.join("+") : "text";
       const toolsBadge = m.tool_call ? "+tools" : "";
       const extra = [mods + toolsBadge, tiers].filter(Boolean).join("; ");
@@ -422,7 +424,7 @@ function formatAskResultMarkdown(res, includeReasoning = false) {
     res.protocolUsed ? `proto=\`${res.protocolUsed}\`` : null,
     `effort=\`${res.appliedEffort || "default"}\``,
     res.appliedServiceTier ? `tier=\`${res.appliedServiceTier}\`` : null,
-    timingStr
+    timingStr,
   ].filter(Boolean);
 
   if (res.usage) {
@@ -452,7 +454,7 @@ function formatAskResultMarkdown(res, includeReasoning = false) {
   out.push("");
 
   if (includeReasoning && res.reasoning) {
-    out.push("<details><summary>Reasoning Summary</summary>\n\n" + res.reasoning + "\n\n</details>\n");
+    out.push(`<details><summary>Reasoning Summary</summary>\n\n${res.reasoning}\n\n</details>\n`);
   }
 
   out.push(res.content || "_(Empty response content)_");
@@ -462,7 +464,7 @@ function formatAskResultMarkdown(res, includeReasoning = false) {
 function formatCouncilMarkdown(council) {
   const lines = [
     `# Magpie Multi-Model Council (${council.succeeded}/${council.totalModels} succeeded in ${(council.wallTimeMs / 1000).toFixed(2)}s)`,
-    ""
+    "",
   ];
   for (const item of council.results) {
     if (!item.ok) {
@@ -476,7 +478,7 @@ function formatCouncilMarkdown(council) {
     const costStr = item.estimatedCostUsd ? ` | est $${item.estimatedCostUsd}` : "";
     const tierStr = item.appliedServiceTier ? ` | tier: \`${item.appliedServiceTier}\`` : "";
     lines.push(
-      `## ✅ \`${item.model}\` (provider: \`${item.provider}\` | effort: \`${item.appliedEffort || "default"}\`${tierStr} | ttft ${(item.ttftMs / 1000).toFixed(2)}s / total ${(item.latencyMs / 1000).toFixed(2)}s | ${p}in/${c}out${costStr})`
+      `## ✅ \`${item.model}\` (provider: \`${item.provider}\` | effort: \`${item.appliedEffort || "default"}\`${tierStr} | ttft ${(item.ttftMs / 1000).toFixed(2)}s / total ${(item.latencyMs / 1000).toFixed(2)}s | ${p}in/${c}out${costStr})`,
     );
     if (item.notes?.length > 0) {
       lines.push(`_${item.notes.join(" ")}_`);
@@ -491,7 +493,7 @@ function formatCouncilMarkdown(council) {
 function formatBatchMarkdown(batch) {
   const lines = [
     `# Magpie Concurrent Batch (${batch.succeeded}/${batch.totalTasks} succeeded in ${(batch.wallTimeMs / 1000).toFixed(2)}s)`,
-    ""
+    "",
   ];
   for (const item of batch.results) {
     if (!item.ok) {
@@ -502,7 +504,7 @@ function formatBatchMarkdown(batch) {
     }
     const tierStr = item.appliedServiceTier ? `, tier=\`${item.appliedServiceTier}\`` : "";
     lines.push(
-      `## ✅ \`${item.name}\` — \`${item.model}\` (effort=\`${item.appliedEffort || "default"}\`${tierStr}, ${(item.latencyMs / 1000).toFixed(2)}s)`
+      `## ✅ \`${item.name}\` — \`${item.model}\` (effort=\`${item.appliedEffort || "default"}\`${tierStr}, ${(item.latencyMs / 1000).toFixed(2)}s)`,
     );
     lines.push("");
     lines.push(item.content || "_(Empty response)_");
@@ -519,9 +521,7 @@ function formatAgentTaskMarkdown(res) {
       ? ` | **Protocol**: \`${res.protocolsUsed.join(",")}\``
       : "";
   const resumeBadge = res.resumed ? " (resumed)" : "";
-  const compactStr = res.compactedToolOutputs
-    ? ` | **Compacted**: ${res.compactedToolOutputs} output(s)`
-    : "";
+  const compactStr = res.compactedToolOutputs ? ` | **Compacted**: ${res.compactedToolOutputs} output(s)` : "";
   const rulesParts = [];
   if (Array.isArray(res.staticRuleFiles) && res.staticRuleFiles.length > 0) {
     rulesParts.push(`static: ${res.staticRuleFiles.map((f) => `\`${f}\``).join(", ")}`);
@@ -547,12 +547,16 @@ function formatAgentTaskMarkdown(res) {
     `# Magpie Autonomous Agent Report (\`${res.resolvedModel}\` — \`${res.agentId}\`${resumeBadge})`,
     `- **Agent ID**: \`${res.agentId}\` | **Mode**: ${modeBits.join("+")}${protoStr} | **Tool Calls**: ${res.stepsExecuted} | **Latency**: ${(res.latencyMs / 1000).toFixed(2)}s | **Tokens**: ${res.totalPromptTokens}in / ${res.totalCompletionTokens}out${usageExtraStr}${compactStr}`,
     rulesParts.length > 0 ? `- **Workspace Rules**: ${rulesParts.join(" | ")}` : null,
-    res.filesRead.length > 0 ? `- **Files Read (${res.filesRead.length})**: ${res.filesRead.map((f) => `\`${f}\``).join(", ")}` : null,
-    res.filesModified.length > 0 ? `- **Files Modified (${res.filesModified.length})**: ${res.filesModified.map((f) => `\`${f}\``).join(", ")}` : null,
+    res.filesRead.length > 0
+      ? `- **Files Read (${res.filesRead.length})**: ${res.filesRead.map((f) => `\`${f}\``).join(", ")}`
+      : null,
+    res.filesModified.length > 0
+      ? `- **Files Modified (${res.filesModified.length})**: ${res.filesModified.map((f) => `\`${f}\``).join(", ")}`
+      : null,
     res.verifyResult
       ? `- **Verify (\`${res.verifyResult.command}\`)**: ${res.verifyResult.exitCode === 0 ? "✅ PASS" : `❌ EXIT ${res.verifyResult.exitCode}`} (${(res.verifyResult.durationMs / 1000).toFixed(2)}s)`
       : null,
-    ""
+    "",
   ].filter((x) => x !== null);
 
   if (res.stepLogs.length > 0) {
@@ -605,7 +609,7 @@ function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
   const lines = [
     `# Magpie Swarm: ${snapshot.title || "Untitled Swarm"} (\`${snapshot.swarmId}\`)`,
     `- **Status**: \`${snapshot.status}\` | **Workers**: ${doneCount}/${workers.length} done${failedCount ? `, ${failedCount} failed` : ""}${activeCount ? `, ${activeCount} active` : ""} | **Wall Time**: ${wallSec}s | **Board**: ${board.length} message(s)`,
-    snapshot.workspaceRoot ? `- **Workspace**: \`${snapshot.workspaceRoot}\`` : null
+    snapshot.workspaceRoot ? `- **Workspace**: \`${snapshot.workspaceRoot}\`` : null,
   ].filter(Boolean);
 
   if (opts.headerNote) {
@@ -613,38 +617,36 @@ function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
   }
   if (opts.timedOutWaiting) {
     lines.push(
-      `> ⏱️ Wait timeout reached while swarm is still running in the background. Use \`magpie_swarm_control\` (\`action: "status"\`, \`swarmId: "${snapshot.swarmId}"\`) or \`open_magpie_swarm\` to monitor.`
+      `> ⏱️ Wait timeout reached while swarm is still running in the background. Use \`magpie_swarm_control\` (\`action: "status"\`, \`swarmId: "${snapshot.swarmId}"\`) or \`open_magpie_swarm\` to monitor.`,
     );
   }
   if (snapshot.overlappingFiles?.length > 0) {
     lines.push(
       `> ⚠️ **Overlapping file edits detected**: ${snapshot.overlappingFiles
         .map((o) => `\`${o.file}\` (${(o.workers || []).join(", ")})`)
-        .join("; ")}`
+        .join("; ")}`,
     );
   }
   if (snapshot.worktreeMergeSummary) {
     const m = snapshot.worktreeMergeSummary;
     const conflicts = Array.isArray(m.conflicts) ? m.conflicts.length : 0;
     const skipped = Array.isArray(m.skippedWorkers) ? m.skippedWorkers.length : 0;
-    const statusLabel = m.ok
-      ? "✅ Clean Merge"
-      : conflicts > 0
-        ? "⚠️ Merge Conflicts"
-        : "⚠️ Merge Skipped";
+    const statusLabel = m.ok ? "✅ Clean Merge" : conflicts > 0 ? "⚠️ Merge Conflicts" : "⚠️ Merge Skipped";
     const applied = Array.isArray(m.filesApplied) ? m.filesApplied.length : 0;
     lines.push(
-      `- **Worktree Merge**: ${statusLabel} (${applied} file(s) applied${conflicts ? `, ${conflicts} conflict(s)` : ""}${skipped ? `, ${skipped} worker(s) skipped` : ""})`
+      `- **Worktree Merge**: ${statusLabel} (${applied} file(s) applied${conflicts ? `, ${conflicts} conflict(s)` : ""}${skipped ? `, ${skipped} worker(s) skipped` : ""})`,
     );
   }
-  if (Array.isArray(snapshot.worktreeCleanupErrors) && snapshot.worktreeCleanupErrors.length > 0 && !snapshot.worktreesCleanedUp) {
-    const remaining = workers
-      .filter((w) => w && w.worktreePath)
-      .map((w) => `\`@${w.name}\`: \`${w.worktreePath}\``);
+  if (
+    Array.isArray(snapshot.worktreeCleanupErrors) &&
+    snapshot.worktreeCleanupErrors.length > 0 &&
+    !snapshot.worktreesCleanedUp
+  ) {
+    const remaining = workers.filter((w) => w?.worktreePath).map((w) => `\`@${w.name}\`: \`${w.worktreePath}\``);
     lines.push(
       `> ⚠️ **Worktree cleanup incomplete**: ${snapshot.worktreeCleanupErrors.join("; ")}${
         remaining.length > 0 ? ` | Remaining: ${remaining.join(", ")}` : ""
-      }`
+      }`,
     );
   }
   lines.push("");
@@ -659,15 +661,14 @@ function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
       ? ` | verify: ${w.verifyResult.exitCode === 0 ? "✅ PASS" : `❌ EXIT ${w.verifyResult.exitCode}`}`
       : "";
     const wtBadge = w.isolatedWorktree ? " | worktree" : "";
-    const depsStr = Array.isArray(w.dependsOn) && w.dependsOn.length > 0
-      ? ` | deps: ${w.dependsOn.map((d) => `\`${d}\``).join(", ")}`
-      : "";
+    const depsStr =
+      Array.isArray(w.dependsOn) && w.dependsOn.length > 0
+        ? ` | deps: ${w.dependsOn.map((d) => `\`${d}\``).join(", ")}`
+        : "";
 
+    lines.push(`## ${icon} [${phaseLabel}] \`${w.name}\` (${roleLabel}) — \`${w.model || "default"}\` [${w.status}]`);
     lines.push(
-      `## ${icon} [${phaseLabel}] \`${w.name}\` (${roleLabel}) — \`${w.model || "default"}\` [${w.status}]`
-    );
-    lines.push(
-      `- ${w.stepsExecuted ?? 0} tool call(s) | ${w.wakeups ?? 0} wakeup(s) | ${tokens.prompt ?? 0}in/${tokens.completion ?? 0}out${verifyBadge}${wtBadge}${depsStr}`
+      `- ${w.stepsExecuted ?? 0} tool call(s) | ${w.wakeups ?? 0} wakeup(s) | ${tokens.prompt ?? 0}in/${tokens.completion ?? 0}out${verifyBadge}${wtBadge}${depsStr}`,
     );
     if (Array.isArray(w.filesModified) && w.filesModified.length > 0) {
       lines.push(`- **Modified**: ${w.filesModified.map((f) => `\`${f}\``).join(", ")}`);
@@ -686,13 +687,16 @@ function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
     const recent = board.slice(-12);
     const skipped = board.length - recent.length;
     lines.push(
-      `### Message Board Highlights (${recent.length}/${board.length} message(s)${skipped > 0 ? `, showing latest ${recent.length}` : ""})`
+      `### Message Board Highlights (${recent.length}/${board.length} message(s)${skipped > 0 ? `, showing latest ${recent.length}` : ""})`,
     );
     for (const m of recent) {
-      const snippet = truncateText(String(m.text || "").replace(/\s+/g, " ").trim(), 240);
-      lines.push(
-        `- \`#${m.seq}\` [${m.kind || "message"}] **${m.from}** → ${formatRecipientsList(m.to)}: ${snippet}`
+      const snippet = truncateText(
+        String(m.text || "")
+          .replace(/\s+/g, " ")
+          .trim(),
+        240,
       );
+      lines.push(`- \`#${m.seq}\` [${m.kind || "message"}] **${m.from}** → ${formatRecipientsList(m.to)}: ${snippet}`);
     }
     lines.push("");
   }
@@ -706,14 +710,16 @@ function formatSwarmBoardMarkdown(snapshot, sinceSeq = 0) {
   const lines = [
     `# Magpie Swarm Board: ${snapshot.title || snapshot.swarmId} (\`${snapshot.swarmId}\`)`,
     `- **Status**: \`${snapshot.status}\` | **Showing**: ${filtered.length} message(s) after \`#${sinceSeq}\` (total ${board.length})`,
-    ""
+    "",
   ];
   if (filtered.length === 0) {
     lines.push("_No new board messages._");
     return lines.join("\n");
   }
   for (const m of filtered) {
-    lines.push(`### \`#${m.seq}\` [${m.kind || "message"}] **${m.from}** → ${formatRecipientsList(m.to)} (${m.timestamp || ""})`);
+    lines.push(
+      `### \`#${m.seq}\` [${m.kind || "message"}] **${m.from}** → ${formatRecipientsList(m.to)} (${m.timestamp || ""})`,
+    );
     lines.push(truncateText(String(m.text || ""), 2000));
     lines.push("");
   }
@@ -723,14 +729,16 @@ function formatSwarmBoardMarkdown(snapshot, sinceSeq = 0) {
 function formatSwarmListMarkdown(swarms) {
   const lines = [`# Magpie Swarms (${swarms.length})`, ""];
   if (swarms.length === 0) {
-    lines.push("_No Magpie swarms recorded yet. Start one with `magpie_swarm` or open the Swarm Board with `open_magpie_swarm`._");
+    lines.push(
+      "_No Magpie swarms recorded yet. Start one with `magpie_swarm` or open the Swarm Board with `open_magpie_swarm`._",
+    );
     return lines.join("\n");
   }
   lines.push("| Swarm ID | Title | Status | Workers | Board | Updated |");
   lines.push("| :--- | :--- | :--- | :--- | :--- | :--- |");
   for (const s of swarms.slice(0, MAX_SWARM_LIST_ITEMS)) {
     lines.push(
-      `| \`${s.swarmId}\` | ${s.title || "Untitled"} | \`${s.status}\` | ${s.doneCount ?? 0}/${s.workerCount ?? 0} | ${s.boardCount ?? 0} | ${s.updatedAt || s.createdAt || ""} |`
+      `| \`${s.swarmId}\` | ${s.title || "Untitled"} | \`${s.status}\` | ${s.doneCount ?? 0}/${s.workerCount ?? 0} | ${s.boardCount ?? 0} | ${s.updatedAt || s.createdAt || ""} |`,
     );
   }
   return lines.join("\n");
@@ -742,10 +750,7 @@ function formatWorktreeMergeMarkdown(snapshot, mergeResult) {
   const filesApplied = Array.isArray(mergeResult?.filesApplied) ? mergeResult.filesApplied : [];
   const conflicts = Array.isArray(mergeResult?.conflicts) ? mergeResult.conflicts : [];
   const skippedWorkers = Array.isArray(mergeResult?.skippedWorkers) ? mergeResult.skippedWorkers : [];
-  const reason =
-    typeof mergeResult?.reason === "string" && mergeResult.reason.trim()
-      ? mergeResult.reason.trim()
-      : "";
+  const reason = typeof mergeResult?.reason === "string" && mergeResult.reason.trim() ? mergeResult.reason.trim() : "";
   const resultLabel = ok
     ? "✅ Clean merge succeeded"
     : conflicts.length > 0
@@ -765,7 +770,9 @@ function formatWorktreeMergeMarkdown(snapshot, mergeResult) {
     skippedWorkers.length > 0
       ? `- **Skipped Workers (${skippedWorkers.length})**: ${skippedWorkers.map(formatSkippedWorker).join(", ")}`
       : null,
-    filesApplied.length > 0 ? `- **Files Applied (${filesApplied.length})**: ${filesApplied.map((f) => `\`${f}\``).join(", ")}` : "- **Files Applied**: 0"
+    filesApplied.length > 0
+      ? `- **Files Applied (${filesApplied.length})**: ${filesApplied.map((f) => `\`${f}\``).join(", ")}`
+      : "- **Files Applied**: 0",
   ].filter(Boolean);
 
   if (conflicts.length > 0) {
@@ -774,19 +781,21 @@ function formatWorktreeMergeMarkdown(snapshot, mergeResult) {
       if (typeof c === "string") {
         lines.push(`- ${c}`);
       } else {
-        lines.push(`- \`${c.file || c.path || "unknown"}\`: ${c.reason || (Array.isArray(c.workers) ? `edited by ${c.workers.join(", ")}` : JSON.stringify(c))}`);
+        lines.push(
+          `- \`${c.file || c.path || "unknown"}\`: ${c.reason || (Array.isArray(c.workers) ? `edited by ${c.workers.join(", ")}` : JSON.stringify(c))}`,
+        );
       }
     }
   }
   return lines.join("\n");
 }
 
-async function runDoctorCheck(cfg, { cliMode = false } = {}) {
+async function runDoctorCheck(cfg, { cliMode: _cliMode = false } = {}) {
   const started = Date.now();
   try {
     const { allowedModels, blockedModels } = await fetchMagpieModels({
       config: cfg,
-      forceRefresh: true
+      forceRefresh: true,
     });
     const latency = Date.now() - started;
     const byOwner = {};
@@ -805,7 +814,7 @@ async function runDoctorCheck(cfg, { cliMode = false } = {}) {
       `- **Default Model**: \`${cfg.defaultModel}\` (reasoningEffort=\`${cfg.defaultReasoningEffort || "model-default"}\`, serviceTier=\`standard 1x\`)`,
       `- **External Models Ready**: **${allowedModels.length}** across ${providerSummary || "0 providers"}`,
       `- **ToS Protection**: ✅ Active — blocks \`${cfg.tosBlockedProviders.join(", ")}\` (${blockedModels.length} upstream model(s) filtered)`,
-      `- **Config Path**: \`${cfg.configPath}\``
+      `- **Config Path**: \`${cfg.configPath}\``,
     ].join("\n");
 
     return {
@@ -823,20 +832,19 @@ async function runDoctorCheck(cfg, { cliMode = false } = {}) {
         blockedModelCount: blockedModels.length,
         providers: byOwner,
         tosBlockedProviders: cfg.tosBlockedProviders,
-        configPath: cfg.configPath
-      }
+        configPath: cfg.configPath,
+      },
     };
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : String(err);
-    const recovery =
-      `Verify that your Magpie gateway is running at \`${cfg.baseUrl}\`, or update settings via \`node scripts/mcp-server.mjs --cli config --url <url> --key <key>\` or set \`MAGPIE_BASE_URL\` / \`MAGPIE_API_KEY\`.`;
+    const recovery = `Verify that your Magpie gateway is running at \`${cfg.baseUrl}\`, or update settings via \`node scripts/mcp-server.mjs --cli config --url <url> --key <key>\` or set \`MAGPIE_BASE_URL\` / \`MAGPIE_API_KEY\`.`;
     const text = [
       "# Magpie Gateway Bridge — Health Check Failed",
       `- **Gateway URL**: \`${cfg.baseUrl}\``,
       `- **API Key**: \`${maskSecret(cfg.apiKey)}\``,
       `- **Error**: ${errorMessage}`,
       "",
-      recovery
+      recovery,
     ].join("\n");
 
     return {
@@ -848,34 +856,34 @@ async function runDoctorCheck(cfg, { cliMode = false } = {}) {
         apiKeyMasked: maskSecret(cfg.apiKey),
         error: errorMessage,
         recovery,
-        configPath: cfg.configPath
-      }
+        configPath: cfg.configPath,
+      },
     };
   }
 }
 
 const SWARM_UI_META = {
   ui: {
-    resourceUri: UI_RESOURCE_URI
-  }
+    resourceUri: UI_RESOURCE_URI,
+  },
 };
 
 const OPEN_SWARM_META = {
   ui: {
-    resourceUri: UI_RESOURCE_URI
+    resourceUri: UI_RESOURCE_URI,
   },
   "com.google.antigravity/ui": {
     entrypoints: [
       { type: "aux_pane", title: "Magpie 蜂群看板" },
-      { type: "global", title: "Magpie 蜂群看板" }
-    ]
-  }
+      { type: "global", title: "Magpie 蜂群看板" },
+    ],
+  },
 };
 
 const APP_ONLY_META = {
   ui: {
-    visibility: ["app"]
-  }
+    visibility: ["app"],
+  },
 };
 
 const TOOL_DEFINITIONS = [
@@ -896,47 +904,90 @@ const TOOL_DEFINITIONS = [
             properties: {
               name: { type: "string", description: "Unique worker name, e.g. 'author', 'verifier', 'api-dev'." },
               task: { type: "string", description: "Clear task instructions, file ownership, and done criteria." },
-              role: { type: "string", enum: ["author", "verifier", "researcher"], description: "Worker role (default 'author')." },
+              role: {
+                type: "string",
+                enum: ["author", "verifier", "researcher"],
+                description: "Worker role (default 'author').",
+              },
               model: { type: "string", description: "Optional per-worker Magpie model ID or alias." },
-              dependsOn: { type: "array", items: { type: "string" }, description: "Upstream worker names that must finish before this worker starts." },
+              dependsOn: {
+                type: "array",
+                items: { type: "string" },
+                description: "Upstream worker names that must finish before this worker starts.",
+              },
               workspaceRoot: { type: "string", description: "Optional per-worker workspace directory override." },
-              seedFiles: { type: "array", items: { type: "string" }, description: "Known files/slices pre-loaded into Turn 0." },
+              seedFiles: {
+                type: "array",
+                items: { type: "string" },
+                description: "Known files/slices pre-loaded into Turn 0.",
+              },
               allowWrite: { type: "boolean" },
               allowShell: { type: "boolean" },
-              isolatedWorktree: { type: "boolean", description: "Run this worker in its own isolated git worktree branch." },
-              verifyCommand: { type: "string", description: "Command run automatically on finish_task / edits to verify & self-heal." },
+              isolatedWorktree: {
+                type: "boolean",
+                description: "Run this worker in its own isolated git worktree branch.",
+              },
+              verifyCommand: {
+                type: "string",
+                description: "Command run automatically on finish_task / edits to verify & self-heal.",
+              },
               maxSteps: { type: "integer", description: "Max tool rounds per turn/wakeup (1-50, default 16)." },
               maxWakeups: { type: "integer", description: "Max inter-worker @mention wakeups (default 6)." },
               endpoint: { type: "string", enum: ["auto", "chat", "responses", "messages"] },
-              inheritWorkspaceRules: { type: "boolean", description: "Inherit workspace AGENTS.md / GEMINI.md / .agents/rules (default true)." },
+              inheritWorkspaceRules: {
+                type: "boolean",
+                description: "Inherit workspace AGENTS.md / GEMINI.md / .agents/rules (default true).",
+              },
               reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
               serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
-              system: { type: "string" }
+              system: { type: "string" },
             },
-            required: ["name", "task"]
+            required: ["name", "task"],
           },
-          description: "1-8 named workers orchestrated in DAG phases directly on Magpie models."
+          description: "1-8 named workers orchestrated in DAG phases directly on Magpie models.",
         },
         model: { type: "string", description: "Default Magpie model ID/alias for all workers." },
-        endpoint: { type: "string", enum: ["auto", "chat", "responses", "messages"], description: "Wire protocol ('auto' uses native /v1/responses for Codex and /v1/messages for Claude)." },
+        endpoint: {
+          type: "string",
+          enum: ["auto", "chat", "responses", "messages"],
+          description: "Wire protocol ('auto' uses native /v1/responses for Codex and /v1/messages for Claude).",
+        },
         workspaceRoot: { type: "string", description: "Shared workspace directory root." },
-        allowWrite: { type: "boolean", description: "Enable apply_edits/edit_file/write_file for workers (default false)." },
-        allowShell: { type: "boolean", description: "Enable workspace-confined run_command for workers (default false)." },
-        isolatedWorktree: { type: "boolean", description: "Give writable workers isolated git worktrees (default false)." },
-        autoMergeWorktrees: { type: "boolean", description: "Automatically merge non-conflicting worker worktrees on completion (default false)." },
+        allowWrite: {
+          type: "boolean",
+          description: "Enable apply_edits/edit_file/write_file for workers (default false).",
+        },
+        allowShell: {
+          type: "boolean",
+          description: "Enable workspace-confined run_command for workers (default false).",
+        },
+        isolatedWorktree: {
+          type: "boolean",
+          description: "Give writable workers isolated git worktrees (default false).",
+        },
+        autoMergeWorktrees: {
+          type: "boolean",
+          description: "Automatically merge non-conflicting worker worktrees on completion (default false).",
+        },
         verifyCommand: { type: "string", description: "Optional shared verification command." },
         maxSteps: { type: "integer", description: "Per-worker max tool rounds (1-50, default 16)." },
         maxBoardMessages: { type: "integer", description: "Max board messages before throttling (default 80)." },
         concurrency: { type: "integer", description: "Max parallel workers (1-8, default workers.length)." },
-        background: { type: "boolean", description: "Launch asynchronously and return immediately with swarmId + initial snapshot (default false)." },
+        background: {
+          type: "boolean",
+          description: "Launch asynchronously and return immediately with swarmId + initial snapshot (default false).",
+        },
         waitTimeoutSec: { type: "integer", description: "Max seconds to wait when background=false (default 480)." },
-        inheritWorkspaceRules: { type: "boolean", description: "Inherit workspace AGENTS.md / GEMINI.md / .agents/rules (default true)." },
+        inheritWorkspaceRules: {
+          type: "boolean",
+          description: "Inherit workspace AGENTS.md / GEMINI.md / .agents/rules (default true).",
+        },
         reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
         serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
-        system: { type: "string" }
+        system: { type: "string" },
       },
-      required: ["workers"]
-    }
+      required: ["workers"],
+    },
   },
   {
     name: "magpie_swarm_control",
@@ -950,25 +1001,32 @@ const TOOL_DEFINITIONS = [
         action: {
           type: "string",
           enum: ["status", "board", "send", "retry", "list", "stop", "merge"],
-          description: "Control action to execute."
+          description: "Control action to execute.",
         },
         swarmId: { type: "string", description: "Target swarm ID (defaults to the most recent swarm if omitted)." },
-        to: { type: "string", description: "Target recipient(s) for action='send', e.g. '@all', '@author', or '@a,@b' (default '@all')." },
+        to: {
+          type: "string",
+          description: "Target recipient(s) for action='send', e.g. '@all', '@author', or '@a,@b' (default '@all').",
+        },
         kind: {
           type: "string",
           enum: ["message", "handoff", "review", "fix_request", "system"],
-          description: "Board message kind for action='send' (default 'message')."
+          description: "Board message kind for action='send' (default 'message').",
         },
-        text: { type: "string", description: "Message text for action='send', or optional board note for action='retry'." },
+        text: {
+          type: "string",
+          description: "Message text for action='send', or optional board note for action='retry'.",
+        },
         workers: {
           type: "array",
           items: { type: "string" },
-          description: "Optional list of failed worker names to retry for action='retry' (defaults to all failed workers)."
+          description:
+            "Optional list of failed worker names to retry for action='retry' (defaults to all failed workers).",
         },
-        sinceSeq: { type: "integer", description: "Return board messages with seq > sinceSeq for action='board'." }
+        sinceSeq: { type: "integer", description: "Return board messages with seq > sinceSeq for action='board'." },
       },
-      required: ["action"]
-    }
+      required: ["action"],
+    },
   },
   {
     name: "open_magpie_swarm",
@@ -979,9 +1037,9 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        swarmId: { type: "string", description: "Optional swarm ID to focus when opening the Swarm Board." }
-      }
-    }
+        swarmId: { type: "string", description: "Optional swarm ID to focus when opening the Swarm Board." },
+      },
+    },
   },
   {
     name: "magpie_agent_task",
@@ -990,24 +1048,45 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        task: { type: "string", description: "Clear task instructions and completion criteria (or follow-up prompt when resuming)." },
+        task: {
+          type: "string",
+          description: "Clear task instructions and completion criteria (or follow-up prompt when resuming).",
+        },
         agentId: { type: "string", description: "Optional custom ID for saving this persistent subagent session." },
-        resumeAgentId: { type: "string", description: "Resume a previously saved subagent session by agentId with warm message/tool/rule context." },
+        resumeAgentId: {
+          type: "string",
+          description: "Resume a previously saved subagent session by agentId with warm message/tool/rule context.",
+        },
         model: { type: "string", description: "Tool-capable Magpie model ID or alias." },
-        endpoint: { type: "string", enum: ["auto", "chat", "responses", "messages"], description: "Wire protocol ('auto' selects native /v1/responses for Codex, /v1/messages for Claude, or /v1/chat/completions)." },
+        endpoint: {
+          type: "string",
+          enum: ["auto", "chat", "responses", "messages"],
+          description:
+            "Wire protocol ('auto' selects native /v1/responses for Codex, /v1/messages for Claude, or /v1/chat/completions).",
+        },
         workspaceRoot: { type: "string", description: "Workspace root confining all file/shell operations." },
-        seedFiles: { type: "array", items: { type: "string" }, description: "Known files/slices pre-loaded into the prompt." },
+        seedFiles: {
+          type: "array",
+          items: { type: "string" },
+          description: "Known files/slices pre-loaded into the prompt.",
+        },
         allowWrite: { type: "boolean", description: "Allow apply_edits/edit_file/write_file inside workspaceRoot." },
         allowShell: { type: "boolean", description: "Allow workspace-confined run_command for tests/builds." },
-        verifyCommand: { type: "string", description: "Optional command run automatically after edits to verify & self-heal." },
+        verifyCommand: {
+          type: "string",
+          description: "Optional command run automatically after edits to verify & self-heal.",
+        },
         maxSteps: { type: "integer", description: "Max tool-calling rounds (1-50, default 16)." },
-        inheritWorkspaceRules: { type: "boolean", description: "Automatically inherit workspace AGENTS.md, GEMINI.md, and .agents/rules (default true)." },
+        inheritWorkspaceRules: {
+          type: "boolean",
+          description: "Automatically inherit workspace AGENTS.md, GEMINI.md, and .agents/rules (default true).",
+        },
         reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
         serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
-        system: { type: "string" }
+        system: { type: "string" },
       },
-      required: ["task"]
-    }
+      required: ["task"],
+    },
   },
   {
     name: "magpie_list_models",
@@ -1019,9 +1098,9 @@ const TOOL_DEFINITIONS = [
         provider: { type: "string" },
         search: { type: "string" },
         onlyReasoning: { type: "boolean" },
-        refresh: { type: "boolean" }
-      }
-    }
+        refresh: { type: "boolean" },
+      },
+    },
   },
   {
     name: "magpie_ask",
@@ -1035,7 +1114,10 @@ const TOOL_DEFINITIONS = [
         system: { type: "string" },
         files: { type: "array", items: { type: "string" } },
         cwd: { type: "string" },
-        reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"] },
+        reasoningEffort: {
+          type: "string",
+          enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"],
+        },
         serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
         endpoint: { type: "string", enum: ["auto", "chat", "responses", "messages"] },
         sessionId: { type: "string" },
@@ -1043,10 +1125,10 @@ const TOOL_DEFINITIONS = [
         includeReasoning: { type: "boolean" },
         maxTokens: { type: "integer" },
         temperature: { type: "number" },
-        responseFormat: { type: "string", enum: ["text", "json"] }
+        responseFormat: { type: "string", enum: ["text", "json"] },
       },
-      required: ["prompt"]
-    }
+      required: ["prompt"],
+    },
   },
   {
     name: "magpie_batch",
@@ -1064,28 +1146,33 @@ const TOOL_DEFINITIONS = [
               prompt: { type: "string" },
               model: { type: "string" },
               files: { type: "array", items: { type: "string" } },
-              reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"] },
+              reasoningEffort: {
+                type: "string",
+                enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"],
+              },
               serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
-              saveToFile: { type: "string" }
+              saveToFile: { type: "string" },
             },
-            required: ["prompt"]
-          }
+            required: ["prompt"],
+          },
         },
         defaultModel: { type: "string" },
         system: { type: "string" },
         cwd: { type: "string" },
-        reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"] },
+        reasoningEffort: {
+          type: "string",
+          enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"],
+        },
         serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
         concurrency: { type: "integer" },
-        maxTokens: { type: "integer" }
+        maxTokens: { type: "integer" },
       },
-      required: ["tasks"]
-    }
+      required: ["tasks"],
+    },
   },
   {
     name: "magpie_council",
-    description:
-      "Query 2 to 6 external Magpie models concurrently with shared zero-copy disk context preloading.",
+    description: "Query 2 to 6 external Magpie models concurrently with shared zero-copy disk context preloading.",
     inputSchema: {
       type: "object",
       properties: {
@@ -1094,12 +1181,15 @@ const TOOL_DEFINITIONS = [
         system: { type: "string" },
         files: { type: "array", items: { type: "string" } },
         cwd: { type: "string" },
-        reasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"] },
+        reasoningEffort: {
+          type: "string",
+          enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra", "none"],
+        },
         serviceTier: { type: "string", enum: ["default", "priority", "ultrafast"] },
-        maxTokens: { type: "integer" }
+        maxTokens: { type: "integer" },
       },
-      required: ["prompt"]
-    }
+      required: ["prompt"],
+    },
   },
   {
     name: "magpie_config",
@@ -1110,24 +1200,16 @@ const TOOL_DEFINITIONS = [
       properties: {
         action: {
           type: "string",
-          enum: [
-            "doctor",
-            "status",
-            "update",
-            "list_sessions",
-            "clear_session",
-            "list_agents",
-            "clear_agent"
-          ]
+          enum: ["doctor", "status", "update", "list_sessions", "clear_session", "list_agents", "clear_agent"],
         },
         defaultModel: { type: "string" },
         defaultReasoningEffort: { type: "string", enum: ["default", "low", "medium", "high", "xhigh", "max", "ultra"] },
         timeoutMs: { type: "integer" },
         aliases: { type: "object", additionalProperties: { type: "string" } },
         sessionId: { type: "string" },
-        agentId: { type: "string", description: "Saved subagent ID (or 'all') when action='clear_agent'." }
-      }
-    }
+        agentId: { type: "string", description: "Saved subagent ID (or 'all') when action='clear_agent'." },
+      },
+    },
   },
   // App-only UI tools (hidden from model, callable by the MCP App iframe)
   {
@@ -1136,8 +1218,8 @@ const TOOL_DEFINITIONS = [
     _meta: APP_ONLY_META,
     inputSchema: {
       type: "object",
-      properties: {}
-    }
+      properties: {},
+    },
   },
   {
     name: "magpie_ui_get_swarm",
@@ -1150,15 +1232,15 @@ const TOOL_DEFINITIONS = [
         swarmId: { type: "string" },
         sinceRevision: {
           type: "integer",
-          description: "Optional last-seen swarm revision for unchanged/delta polling."
+          description: "Optional last-seen swarm revision for unchanged/delta polling.",
         },
         sinceSeq: {
           type: "integer",
-          description: "Optional highest board message seq already held by the client."
-        }
+          description: "Optional highest board message seq already held by the client.",
+        },
       },
-      required: ["swarmId"]
-    }
+      required: ["swarmId"],
+    },
   },
   {
     name: "magpie_ui_post_message",
@@ -1170,10 +1252,10 @@ const TOOL_DEFINITIONS = [
         swarmId: { type: "string" },
         to: { description: "Target recipient(s): '@all', '@worker', or array of recipients." },
         text: { type: "string" },
-        kind: { type: "string", enum: ["message", "handoff", "review", "fix_request", "system"] }
+        kind: { type: "string", enum: ["message", "handoff", "review", "fix_request", "system"] },
       },
-      required: ["swarmId", "text"]
-    }
+      required: ["swarmId", "text"],
+    },
   },
   {
     name: "magpie_ui_stop_swarm",
@@ -1185,11 +1267,12 @@ const TOOL_DEFINITIONS = [
         swarmId: { type: "string" },
         cleanupWorktrees: {
           type: "boolean",
-          description: "Whether to delete temporary isolated git worktrees when stopping (defaults to true when omitted; pass false to preserve unmerged worktrees)."
-        }
+          description:
+            "Whether to delete temporary isolated git worktrees when stopping (defaults to true when omitted; pass false to preserve unmerged worktrees).",
+        },
       },
-      required: ["swarmId"]
-    }
+      required: ["swarmId"],
+    },
   },
   {
     name: "magpie_ui_merge_worktrees",
@@ -1198,10 +1281,10 @@ const TOOL_DEFINITIONS = [
     inputSchema: {
       type: "object",
       properties: {
-        swarmId: { type: "string" }
+        swarmId: { type: "string" },
       },
-      required: ["swarmId"]
-    }
+      required: ["swarmId"],
+    },
   },
   {
     name: "magpie_ui_start_swarm",
@@ -1221,18 +1304,21 @@ const TOOL_DEFINITIONS = [
         maxSteps: { type: "integer" },
         maxBoardMessages: { type: "integer" },
         concurrency: { type: "integer" },
-        workers: { type: "array", items: { type: "object" } }
+        workers: { type: "array", items: { type: "object" } },
       },
-      required: ["workers"]
-    }
-  }
+      required: ["workers"],
+    },
+  },
 ];
 
 function extractToolText(res) {
   if (typeof res === "string") return res;
   if (res && typeof res.text === "string") return res.text;
   if (Array.isArray(res?.content)) {
-    return res.content.map((c) => c?.text || "").filter(Boolean).join("\n");
+    return res.content
+      .map((c) => c?.text || "")
+      .filter(Boolean)
+      .join("\n");
   }
   return JSON.stringify(res?.structuredContent ?? res ?? "", null, 2);
 }
@@ -1252,7 +1338,7 @@ class MagpieMcpServer {
       unchangedPolls: 0,
       deltaPolls: 0,
       fullFallbackPolls: 0,
-      trimCalls: 0
+      trimCalls: 0,
     };
   }
 
@@ -1285,7 +1371,7 @@ class MagpieMcpServer {
         revision: Number.isInteger(snapshot.revision) ? snapshot.revision : liveMeta.revision,
         snapshot,
         trimmed,
-        boardTrimmed
+        boardTrimmed,
       };
       this.setCachedSnapshot(cacheKey, entry);
       return entry;
@@ -1299,7 +1385,7 @@ class MagpieMcpServer {
       revision: Number.isInteger(snapshot.revision) ? snapshot.revision : null,
       snapshot,
       trimmed,
-      boardTrimmed
+      boardTrimmed,
     };
   }
 
@@ -1417,23 +1503,25 @@ class MagpieMcpServer {
         waitTimeoutSec: args.waitTimeoutSec,
         reasoningEffort: args.reasoningEffort,
         serviceTier: args.serviceTier,
-        system: args.system
+        system: args.system,
       };
       const { snapshot, timedOutWaiting } = await startMagpieSwarm(swarmParams, process.env);
       const trimmed = trimSnapshotForPayload(snapshot);
       return {
         text: formatSwarmSnapshotMarkdown(snapshot, { timedOutWaiting }),
-        structuredContent: { swarm: trimmed }
+        structuredContent: { swarm: trimmed },
       };
     }
 
     if (name === "magpie_swarm_control") {
-      const action = String(args.action || "status").trim().toLowerCase();
+      const action = String(args.action || "status")
+        .trim()
+        .toLowerCase();
       if (action === "list") {
         const swarms = await listMagpieSwarms(process.env, { limit: MAX_SWARM_LIST_ITEMS });
         return {
           text: formatSwarmListMarkdown(swarms),
-          structuredContent: { swarms: swarms.slice(0, MAX_SWARM_LIST_ITEMS) }
+          structuredContent: { swarms: swarms.slice(0, MAX_SWARM_LIST_ITEMS) },
         };
       }
       if (action === "status") {
@@ -1442,7 +1530,7 @@ class MagpieMcpServer {
         if (!snapshot) throw new Error(`Swarm not found: ${swarmId}`);
         return {
           text: formatSwarmSnapshotMarkdown(snapshot),
-          structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
+          structuredContent: { swarm: trimSnapshotForPayload(snapshot) },
         };
       }
       if (action === "board") {
@@ -1452,7 +1540,7 @@ class MagpieMcpServer {
         const sinceSeq = Number.isFinite(Number(args.sinceSeq)) ? Number(args.sinceSeq) : 0;
         return {
           text: formatSwarmBoardMarkdown(snapshot, sinceSeq),
-          structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
+          structuredContent: { swarm: trimSnapshotForPayload(snapshot) },
         };
       }
       if (action === "send") {
@@ -1461,14 +1549,9 @@ class MagpieMcpServer {
         if (!text) throw new Error("'text' is required when action='send'.");
         const to = normalizeRecipients(args.to);
         const kind = String(args.kind || "message").trim() || "message";
-        const snapshot = await postToMagpieSwarm(
-          swarmId,
-          { from: "coordinator", to, kind, text },
-          process.env
-        );
+        const snapshot = await postToMagpieSwarm(swarmId, { from: "coordinator", to, kind, text }, process.env);
         const isFailedAllBroadcast =
-          snapshot.status === "failed" &&
-          to.some((recipient) => recipient.toLowerCase() === "@all");
+          snapshot.status === "failed" && to.some((recipient) => recipient.toLowerCase() === "@all");
         const headerNote = isFailedAllBroadcast
           ? `Posted \`${kind}\` to ${to.join(", ")}. Broadcast \`@all\` does not wake completed workers on a failed swarm; use \`magpie_swarm_control\` with \`action: "retry"\` to recover failed workers (or mention \`@workerName\` explicitly).`
           : snapshot.status !== "running"
@@ -1476,38 +1559,30 @@ class MagpieMcpServer {
             : `Posted \`${kind}\` to ${to.join(", ")}.`;
         return {
           text: formatSwarmSnapshotMarkdown(snapshot, { headerNote }),
-          structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
+          structuredContent: { swarm: trimSnapshotForPayload(snapshot) },
         };
       }
       if (action === "retry") {
         const swarmId = await this.resolveSwarmId(args.swarmId);
         const workers =
-          args.workers !== undefined && args.workers !== null
-            ? normalizeStringArrayArg(args.workers)
-            : undefined;
+          args.workers !== undefined && args.workers !== null ? normalizeStringArrayArg(args.workers) : undefined;
         const text = typeof args.text === "string" && args.text.trim() ? args.text.trim() : undefined;
-        const snapshot = await retryFailedWorkers(
-          swarmId,
-          { workers, text },
-          process.env
-        );
+        const snapshot = await retryFailedWorkers(swarmId, { workers, text }, process.env);
         const headerNote =
           workers && workers.length > 0
             ? `Retried failed worker(s): ${workers.map((w) => `@${w.replace(/^@/, "")}`).join(", ")}.`
             : "Retried failed worker(s).";
         return {
           text: formatSwarmSnapshotMarkdown(snapshot, { headerNote }),
-          structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
+          structuredContent: { swarm: trimSnapshotForPayload(snapshot) },
         };
       }
       if (action === "stop") {
         const swarmId = await this.resolveSwarmId(args.swarmId);
         const cleanupWorktrees = args.cleanupWorktrees !== undefined ? Boolean(args.cleanupWorktrees) : true;
         const snapshot = await stopMagpieSwarm(swarmId, process.env, { cleanupWorktrees });
-        const cleanupErrors = Array.isArray(snapshot.worktreeCleanupErrors)
-          ? snapshot.worktreeCleanupErrors
-          : [];
-        const remainingCount = (snapshot.workers || []).filter((w) => w && w.worktreePath).length;
+        const cleanupErrors = Array.isArray(snapshot.worktreeCleanupErrors) ? snapshot.worktreeCleanupErrors : [];
+        const remainingCount = (snapshot.workers || []).filter((w) => w?.worktreePath).length;
         const headerNote = !cleanupWorktrees
           ? "Swarm stop requested (isolated worktrees preserved)."
           : cleanupErrors.length > 0 || (remainingCount > 0 && !snapshot.worktreesCleanedUp)
@@ -1515,7 +1590,7 @@ class MagpieMcpServer {
             : "Swarm stop requested.";
         return {
           text: formatSwarmSnapshotMarkdown(snapshot, { headerNote }),
-          structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
+          structuredContent: { swarm: trimSnapshotForPayload(snapshot) },
         };
       }
       if (action === "merge") {
@@ -1525,8 +1600,8 @@ class MagpieMcpServer {
           text: formatWorktreeMergeMarkdown(snapshot, mergeResult),
           structuredContent: {
             swarm: trimSnapshotForPayload(snapshot),
-            mergeResult
-          }
+            mergeResult,
+          },
         };
       }
       throw new Error(`Unknown magpie_swarm_control action "${action}".`);
@@ -1535,11 +1610,9 @@ class MagpieMcpServer {
     if (name === "open_magpie_swarm") {
       const [swarms, gateway] = await Promise.all([
         listMagpieSwarms(process.env, { limit: MAX_SWARM_LIST_ITEMS }),
-        buildGatewaySummary()
+        buildGatewaySummary(),
       ]);
-      const requestedId = typeof args.swarmId === "string" && args.swarmId.trim()
-        ? args.swarmId.trim()
-        : null;
+      const requestedId = typeof args.swarmId === "string" && args.swarmId.trim() ? args.swarmId.trim() : null;
       const targetId = requestedId || swarms[0]?.swarmId || null;
       const swarm = targetId ? await getMagpieSwarmSnapshot(targetId, process.env) : null;
       const trimmedSwarm = trimSnapshotForPayload(swarm);
@@ -1549,14 +1622,14 @@ class MagpieMcpServer {
         ? [
             formatSwarmSnapshotMarkdown(swarm),
             "",
-            `_Gateway: \`${gateway.baseUrl}\` (${gateway.online ? `online, ${gateway.modelCount} external models` : "offline"}) | ${trimmedSwarms.length} recorded swarm(s)._`
+            `_Gateway: \`${gateway.baseUrl}\` (${gateway.online ? `online, ${gateway.modelCount} external models` : "offline"}) | ${trimmedSwarms.length} recorded swarm(s)._`,
           ].join("\n")
         : [
             "# Magpie Swarm Board",
             `- **Gateway**: \`${gateway.baseUrl}\` (${gateway.online ? `✅ online, ${gateway.modelCount} external models` : "❌ offline"})`,
             `- **Swarms**: ${trimmedSwarms.length} recorded`,
             "",
-            "Start a multi-worker DAG swarm via `magpie_swarm` or use the Quick Launch panel inside the Swarm Board UI."
+            "Start a multi-worker DAG swarm via `magpie_swarm` or use the Quick Launch panel inside the Swarm Board UI.",
           ].join("\n");
 
       return {
@@ -1564,8 +1637,8 @@ class MagpieMcpServer {
         structuredContent: {
           swarm: trimmedSwarm,
           swarms: trimmedSwarms,
-          gateway
-        }
+          gateway,
+        },
       };
     }
 
@@ -1573,15 +1646,15 @@ class MagpieMcpServer {
     if (name === "magpie_ui_list_swarms") {
       const [swarms, gateway] = await Promise.all([
         listMagpieSwarms(process.env, { limit: MAX_SWARM_LIST_ITEMS }),
-        buildGatewaySummary()
+        buildGatewaySummary(),
       ]);
       const trimmedSwarms = swarms.slice(0, MAX_SWARM_LIST_ITEMS);
       return {
         text: `Listed ${trimmedSwarms.length} swarm(s).`,
         structuredContent: {
           swarms: trimmedSwarms,
-          gateway
-        }
+          gateway,
+        },
       };
     }
 
@@ -1606,18 +1679,18 @@ class MagpieMcpServer {
                 swarmId: liveMeta.swarmId,
                 revision: liveMeta.revision,
                 updatedAt: liveMeta.updatedAt,
-                status: liveMeta.status
-              }
+                status: liveMeta.status,
+              },
             };
           }
 
           if (hasSinceSeq) {
             const deltaRes = getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, process.env);
-            if (deltaRes && deltaRes.delta) {
+            if (deltaRes?.delta) {
               this.stats.trimCalls++;
               const { trimmed, boardTrimmed, fitsBudget } = trimDeltaForPayload(
                 deltaRes.delta,
-                MAX_STRUCTURED_SNAPSHOT_BYTES
+                MAX_STRUCTURED_SNAPSHOT_BYTES,
               );
               if (!boardTrimmed && fitsBudget) {
                 this.stats.deltaPolls++;
@@ -1627,8 +1700,8 @@ class MagpieMcpServer {
                     delta: true,
                     sinceRevision,
                     sinceSeq,
-                    swarm: trimmed
-                  }
+                    swarm: trimmed,
+                  },
                 };
               }
             }
@@ -1648,8 +1721,8 @@ class MagpieMcpServer {
                 swarmId: diskSnap.swarmId,
                 revision: diskSnap.revision,
                 updatedAt: diskSnap.updatedAt,
-                status: diskSnap.status
-              }
+                status: diskSnap.status,
+              },
             };
           }
           this.stats.fullFallbackPolls++;
@@ -1657,7 +1730,7 @@ class MagpieMcpServer {
           const trimmed = trimSnapshotForPayload(diskSnap);
           return {
             text: `Swarm ${trimmed.swarmId}: ${trimmed.status}`,
-            structuredContent: { swarm: trimmed }
+            structuredContent: { swarm: trimmed },
           };
         }
       }
@@ -1666,7 +1739,7 @@ class MagpieMcpServer {
       if (!cached) throw new Error(`Swarm not found: ${swarmId}`);
       return {
         text: `Swarm ${cached.trimmed.swarmId}: ${cached.trimmed.status}`,
-        structuredContent: { swarm: cached.trimmed }
+        structuredContent: { swarm: cached.trimmed },
       };
     }
 
@@ -1677,14 +1750,9 @@ class MagpieMcpServer {
       if (!text) throw new Error("'text' is required.");
       const to = normalizeRecipients(args.to);
       const kind = String(args.kind || "message").trim() || "message";
-      const swarm = await postToMagpieSwarm(
-        swarmId,
-        { from: "user", to, kind, text },
-        process.env
-      );
+      const swarm = await postToMagpieSwarm(swarmId, { from: "user", to, kind, text }, process.env);
       const isFailedAllBroadcast =
-        swarm.status === "failed" &&
-        to.some((recipient) => recipient.toLowerCase() === "@all");
+        swarm.status === "failed" && to.some((recipient) => recipient.toLowerCase() === "@all");
       const replyText = isFailedAllBroadcast
         ? `Posted ${kind} to ${to.join(", ")} in ${swarmId}. Broadcast @all does not wake completed workers on a failed swarm; use action="retry" to recover failed workers.`
         : swarm.status !== "running"
@@ -1692,7 +1760,7 @@ class MagpieMcpServer {
           : `Posted ${kind} to ${to.join(", ")} in ${swarmId}.`;
       return {
         text: replyText,
-        structuredContent: { swarm: trimSnapshotForPayload(swarm) }
+        structuredContent: { swarm: trimSnapshotForPayload(swarm) },
       };
     }
 
@@ -1702,7 +1770,7 @@ class MagpieMcpServer {
       const cleanupWorktrees = args.cleanupWorktrees !== undefined ? Boolean(args.cleanupWorktrees) : true;
       const swarm = await stopMagpieSwarm(swarmId, process.env, { cleanupWorktrees });
       const cleanupErrors = Array.isArray(swarm.worktreeCleanupErrors) ? swarm.worktreeCleanupErrors : [];
-      const remainingCount = (swarm.workers || []).filter((w) => w && w.worktreePath).length;
+      const remainingCount = (swarm.workers || []).filter((w) => w?.worktreePath).length;
       let text;
       if (!cleanupWorktrees) {
         text = `Stopped swarm ${swarm.swarmId} (isolated worktrees preserved).`;
@@ -1713,7 +1781,7 @@ class MagpieMcpServer {
       }
       return {
         text,
-        structuredContent: { swarm: trimSnapshotForPayload(swarm) }
+        structuredContent: { swarm: trimSnapshotForPayload(swarm) },
       };
     }
 
@@ -1725,8 +1793,8 @@ class MagpieMcpServer {
         text: formatWorktreeMergeMarkdown(snapshot, mergeResult),
         structuredContent: {
           swarm: trimSnapshotForPayload(snapshot),
-          mergeResult
-        }
+          mergeResult,
+        },
       };
     }
 
@@ -1754,13 +1822,13 @@ class MagpieMcpServer {
           background: true,
           reasoningEffort: args.reasoningEffort,
           serviceTier: args.serviceTier,
-          system: args.system
+          system: args.system,
         },
-        process.env
+        process.env,
       );
       return {
         text: `Started background swarm ${swarmId}.`,
-        structuredContent: { swarm: trimSnapshotForPayload(snapshot) }
+        structuredContent: { swarm: trimSnapshotForPayload(snapshot) },
       };
     }
 
@@ -1768,7 +1836,7 @@ class MagpieMcpServer {
       const cfg = resolveRuntimeConfig();
       const data = await fetchMagpieModels({
         config: cfg,
-        forceRefresh: Boolean(args.refresh)
+        forceRefresh: Boolean(args.refresh),
       });
       const filtered = filterMagpieModels(data.allowedModels, args);
       return {
@@ -1783,8 +1851,8 @@ class MagpieMcpServer {
           totalBlocked: data.blockedModels.length,
           tosBlockedProviders: cfg.tosBlockedProviders,
           models: filtered,
-          aliases: cfg.aliases || {}
-        }
+          aliases: cfg.aliases || {},
+        },
       };
     }
 
@@ -1805,7 +1873,7 @@ class MagpieMcpServer {
         saveToFile: args.saveToFile,
         maxTokens: args.maxTokens,
         temperature: args.temperature,
-        responseFormat: args.responseFormat
+        responseFormat: args.responseFormat,
       });
       return {
         text: formatAskResultMarkdown(res, Boolean(args.includeReasoning)),
@@ -1824,8 +1892,8 @@ class MagpieMcpServer {
           notes: res.notes || [],
           contextWarnings: res.contextWarnings || [],
           content: res.content ?? "",
-          ...(args.includeReasoning ? { reasoning: res.reasoning ?? null } : {})
-        }
+          ...(args.includeReasoning ? { reasoning: res.reasoning ?? null } : {}),
+        },
       };
     }
 
@@ -1839,11 +1907,11 @@ class MagpieMcpServer {
         reasoningEffort: args.reasoningEffort,
         serviceTier: args.serviceTier,
         concurrency: args.concurrency,
-        maxTokens: args.maxTokens
+        maxTokens: args.maxTokens,
       });
       return {
         text: formatBatchMarkdown(batch),
-        structuredContent: batch
+        structuredContent: batch,
       };
     }
 
@@ -1860,11 +1928,11 @@ class MagpieMcpServer {
         cwd: this.resolveEffectiveCwd(args.cwd),
         reasoningEffort: args.reasoningEffort,
         serviceTier: args.serviceTier,
-        maxTokens: args.maxTokens
+        maxTokens: args.maxTokens,
       });
       return {
         text: formatCouncilMarkdown(council),
-        structuredContent: council
+        structuredContent: council,
       };
     }
 
@@ -1875,10 +1943,8 @@ class MagpieMcpServer {
       const isResume = Boolean(args.resumeAgentId && String(args.resumeAgentId).trim());
       const explicitAllowWrite = assertOptionalBoolean(args.allowWrite, "allowWrite");
       const explicitAllowShell = assertOptionalBoolean(args.allowShell, "allowShell");
-      const resolvedAllowWrite =
-        explicitAllowWrite !== undefined ? explicitAllowWrite : isResume ? undefined : false;
-      const resolvedAllowShell =
-        explicitAllowShell !== undefined ? explicitAllowShell : isResume ? undefined : false;
+      const resolvedAllowWrite = explicitAllowWrite !== undefined ? explicitAllowWrite : isResume ? undefined : false;
+      const resolvedAllowShell = explicitAllowShell !== undefined ? explicitAllowShell : isResume ? undefined : false;
       const trimmedVerifyCommand = typeof args.verifyCommand === "string" ? args.verifyCommand.trim() : "";
       if (trimmedVerifyCommand && resolvedAllowShell === false) {
         throw new Error("'verifyCommand' requires 'allowShell: true'.");
@@ -1891,10 +1957,7 @@ class MagpieMcpServer {
           model: args.model,
           endpoint: args.endpoint,
           inheritWorkspaceRules: args.inheritWorkspaceRules,
-          workspaceRoot:
-            isResume && !args.workspaceRoot
-              ? undefined
-              : this.resolveEffectiveCwd(args.workspaceRoot),
+          workspaceRoot: isResume && !args.workspaceRoot ? undefined : this.resolveEffectiveCwd(args.workspaceRoot),
           seedFiles: normalizeStringArrayArg(args.seedFiles),
           allowWrite: resolvedAllowWrite,
           allowShell: resolvedAllowShell,
@@ -1902,9 +1965,9 @@ class MagpieMcpServer {
           maxSteps: args.maxSteps,
           reasoningEffort: args.reasoningEffort,
           serviceTier: args.serviceTier,
-          system: args.system
+          system: args.system,
         },
-        process.env
+        process.env,
       );
       return {
         text: formatAgentTaskMarkdown(res),
@@ -1924,13 +1987,15 @@ class MagpieMcpServer {
           totalPromptTokens: res.totalPromptTokens ?? 0,
           totalCompletionTokens: res.totalCompletionTokens ?? 0,
           usage: res.usage ?? null,
-          estimatedCostUsd: res.estimatedCostUsd ?? null
-        }
+          estimatedCostUsd: res.estimatedCostUsd ?? null,
+        },
       };
     }
 
     if (name === "magpie_config") {
-      const action = String(args.action || "doctor").trim().toLowerCase();
+      const action = String(args.action || "doctor")
+        .trim()
+        .toLowerCase();
       if (action === "doctor") {
         return runDoctorCheck(resolveRuntimeConfig({}, process.env), { cliMode });
       }
@@ -1948,7 +2013,9 @@ class MagpieMcpServer {
             `- **timeoutMs**: \`${cfg.timeoutMs}\``,
             `- **tosBlockedProviders**: \`${cfg.tosBlockedProviders.join(", ")}\``,
             `- **configPath**: \`${cfg.configPath}\``,
-            `- **aliases**: ${Object.entries(cfg.aliases).map(([k, v]) => `\`${k}\`->\`${v}\``).join(", ")}`
+            `- **aliases**: ${Object.entries(cfg.aliases)
+              .map(([k, v]) => `\`${k}\`->\`${v}\``)
+              .join(", ")}`,
           ].join("\n"),
           structuredContent: {
             baseUrl: cfg.baseUrl,
@@ -1961,8 +2028,8 @@ class MagpieMcpServer {
             timeoutMs: cfg.timeoutMs,
             tosBlockedProviders: cfg.tosBlockedProviders,
             configPath: cfg.configPath,
-            aliases: cfg.aliases
-          }
+            aliases: cfg.aliases,
+          },
         };
       }
       if (action === "update") {
@@ -1970,7 +2037,7 @@ class MagpieMcpServer {
           throw new Error(
             "Updating gateway connection settings ('baseUrl' / 'apiKey') is disabled over MCP. " +
               "Update them via CLI (`node scripts/mcp-server.mjs --cli config --url <url> --key <key>`) " +
-              "or set `MAGPIE_BASE_URL` / `MAGPIE_API_KEY` environment variables instead."
+              "or set `MAGPIE_BASE_URL` / `MAGPIE_API_KEY` environment variables instead.",
           );
         }
         let parsedAliases = args.aliases;
@@ -1984,9 +2051,9 @@ class MagpieMcpServer {
             defaultModel: args.defaultModel,
             defaultReasoningEffort: args.defaultReasoningEffort,
             timeoutMs: args.timeoutMs,
-            aliases: parsedAliases
+            aliases: parsedAliases,
           },
-          process.env
+          process.env,
         );
         const doctor = await runDoctorCheck(updated, { cliMode });
         return {
@@ -2001,10 +2068,10 @@ class MagpieMcpServer {
               defaultReasoningEffort: updated.defaultReasoningEffort || null,
               timeoutMs: updated.timeoutMs,
               tosBlockedProviders: updated.tosBlockedProviders,
-              aliases: updated.aliases
+              aliases: updated.aliases,
             },
-            doctor: doctor.structuredContent
-          }
+            doctor: doctor.structuredContent,
+          },
         };
       }
       if (action === "list_sessions") {
@@ -2012,17 +2079,17 @@ class MagpieMcpServer {
         if (sessions.length === 0) {
           return {
             text: "No stored multi-turn Magpie sessions.",
-            structuredContent: { sessions: [] }
+            structuredContent: { sessions: [] },
           };
         }
         return {
           text: [
             "# Stored Magpie Sessions",
             ...sessions.map(
-              (s) => `- \`${s.sessionId}\` — model: \`${s.lastModel}\`, turns: ${s.turns}, updated: ${s.updatedAt}`
-            )
+              (s) => `- \`${s.sessionId}\` — model: \`${s.lastModel}\`, turns: ${s.turns}, updated: ${s.updatedAt}`,
+            ),
           ].join("\n"),
-          structuredContent: { sessions }
+          structuredContent: { sessions },
         };
       }
       if (action === "clear_session") {
@@ -2030,7 +2097,7 @@ class MagpieMcpServer {
         const res = await clearStoredSession(args.sessionId, process.env);
         return {
           text: `Cleared Magpie session: \`${res.cleared}\`.`,
-          structuredContent: res
+          structuredContent: res,
         };
       }
       if (action === "list_agents") {
@@ -2038,7 +2105,7 @@ class MagpieMcpServer {
         if (agents.length === 0) {
           return {
             text: "No saved Magpie subagent sessions.",
-            structuredContent: { agents: [] }
+            structuredContent: { agents: [] },
           };
         }
         return {
@@ -2046,10 +2113,10 @@ class MagpieMcpServer {
             `# Saved Magpie Subagent Sessions (${agents.length})`,
             ...agents.map(
               (a) =>
-                `- \`${a.agentId}\` — model: \`${a.model}\`, turns: ${a.turnsExecuted}, msgs: ${a.messageCount}, modified: ${a.filesModifiedCount}, updated: ${a.updatedAt}`
-            )
+                `- \`${a.agentId}\` — model: \`${a.model}\`, turns: ${a.turnsExecuted}, msgs: ${a.messageCount}, modified: ${a.filesModifiedCount}, updated: ${a.updatedAt}`,
+            ),
           ].join("\n"),
-          structuredContent: { agents }
+          structuredContent: { agents },
         };
       }
       if (action === "clear_agent") {
@@ -2058,7 +2125,7 @@ class MagpieMcpServer {
         const res = await clearSavedAgent(targetId, process.env);
         return {
           text: `Cleared saved Magpie agent: \`${res.cleared}\`.`,
-          structuredContent: res
+          structuredContent: res,
         };
       }
       throw new Error(`Unknown magpie_config action "${action}".`);
@@ -2105,7 +2172,7 @@ class MagpieMcpServer {
           capabilities: { tools: {}, resources: {} },
           serverInfo: { name: SERVER_NAME, version: SERVER_VERSION },
           instructions:
-            "Use magpie_swarm (DAG phases, inter-worker @mention board, optional isolatedWorktree, MCP App UI), magpie_swarm_control (status/board/send/retry/list/stop/merge), open_magpie_swarm (interactive Swarm Board UI), or magpie_agent_task directly on Turn 1 without reading SKILL.md or schema files. Omit reasoningEffort and serviceTier unless explicitly requested."
+            "Use magpie_swarm (DAG phases, inter-worker @mention board, optional isolatedWorktree, MCP App UI), magpie_swarm_control (status/board/send/retry/list/stop/merge), open_magpie_swarm (interactive Swarm Board UI), or magpie_agent_task directly on Turn 1 without reading SKILL.md or schema files. Omit reasoningEffort and serviceTier unless explicitly requested.",
         });
         return;
       }
@@ -2131,11 +2198,11 @@ class MagpieMcpServer {
               mimeType: UI_RESOURCE_MIME,
               _meta: {
                 ui: {
-                  prefersBorder: false
-                }
-              }
-            }
-          ]
+                  prefersBorder: false,
+                },
+              },
+            },
+          ],
         });
         return;
       }
@@ -2155,11 +2222,11 @@ class MagpieMcpServer {
               text: html,
               _meta: {
                 ui: {
-                  prefersBorder: false
-                }
-              }
-            }
-          ]
+                  prefersBorder: false,
+                },
+              },
+            },
+          ],
         });
         return;
       }
@@ -2176,13 +2243,13 @@ class MagpieMcpServer {
           const result = await this.handleToolCall(toolName, toolArgs);
           if (typeof result === "string") {
             this.sendResult(id, {
-              content: [{ type: "text", text: result }]
+              content: [{ type: "text", text: result }],
             });
           } else {
             const payload = {
               content: Array.isArray(result.content)
                 ? result.content
-                : [{ type: "text", text: String(result.text ?? "") }]
+                : [{ type: "text", text: String(result.text ?? "") }],
             };
             if (result.structuredContent !== undefined) {
               payload.structuredContent = result.structuredContent;
@@ -2200,9 +2267,9 @@ class MagpieMcpServer {
                 type: "text",
                 text: `Magpie Bridge Error (${toolName}): ${
                   toolErr instanceof Error ? toolErr.message : String(toolErr)
-                }`
-              }
-            ]
+                }`,
+              },
+            ],
           });
         }
         return;
@@ -2219,10 +2286,7 @@ class MagpieMcpServer {
 
     while (this.buffer.length > 0) {
       let leading = 0;
-      while (
-        leading < this.buffer.length &&
-        (this.buffer[leading] === 0x0d || this.buffer[leading] === 0x0a)
-      ) {
+      while (leading < this.buffer.length && (this.buffer[leading] === 0x0d || this.buffer[leading] === 0x0a)) {
         leading++;
       }
       if (leading > 0) {
@@ -2269,8 +2333,7 @@ class MagpieMcpServer {
   async shutdown(reason = "shutdown", options = {}) {
     if (this._shutdownPromise) return this._shutdownPromise;
     const rawTimeout = Number(options?.timeoutMs);
-    const timeoutMs =
-      Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_SHUTDOWN_TIMEOUT_MS;
+    const timeoutMs = Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_SHUTDOWN_TIMEOUT_MS;
     const drainTimeoutMs = Math.max(0, Math.min(timeoutMs - 500, Math.floor(timeoutMs * 0.6)));
 
     this._shutdownPromise = (async () => {
@@ -2286,7 +2349,7 @@ class MagpieMcpServer {
       try {
         const result = await Promise.race([
           stopAllActiveMagpieSwarms({ cleanupWorktrees: false, reason, drainTimeoutMs }),
-          timeoutPromise
+          timeoutPromise,
         ]);
         return { reason, timedOut, ...result };
       } catch {
@@ -2319,24 +2382,23 @@ class MagpieMcpServer {
 }
 
 export {
-  MagpieMcpServer,
   MAX_STRUCTURED_SNAPSHOT_BYTES,
+  MagpieMcpServer,
+  trimDeltaForPayload,
   trimSnapshotForPayload,
   trimSnapshotForPayloadWithMeta,
-  trimDeltaForPayload
 };
 
 const isMainModule =
   Boolean(process.argv[1]) &&
-  canonicalizeExistingPath(process.argv[1]) ===
-    canonicalizeExistingPath(fileURLToPath(import.meta.url));
+  canonicalizeExistingPath(process.argv[1]) === canonicalizeExistingPath(fileURLToPath(import.meta.url));
 
 if (isMainModule) {
   if (process.argv[2] === "--cli") {
     runCli(process.argv.slice(3), {
       server: new MagpieMcpServer(),
       version: SERVER_VERSION,
-      extractToolText
+      extractToolText,
     })
       .then((code) => {
         process.exitCode = code;
@@ -2349,7 +2411,7 @@ if (isMainModule) {
     void runCli(["help"], {
       server: new MagpieMcpServer(),
       version: SERVER_VERSION,
-      extractToolText
+      extractToolText,
     });
   } else {
     const server = new MagpieMcpServer();

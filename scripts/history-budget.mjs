@@ -223,7 +223,7 @@ const DEFAULT_OPTIONAL_METADATA_FIELDS = [
   "activatedGlobRules",
   "protocolsUsed",
   "injectedSeedFiles",
-  "usage"
+  "usage",
 ];
 
 function shrinkStringFieldToFit(payload, fieldName, maxBytes, suffix = "...") {
@@ -353,20 +353,18 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
 
   const rawMessages = Array.isArray(payload?.messages) ? payload.messages : [];
   const { systemMessages, groups: rawGroups } = partitionAndGroupMessages(rawMessages, {
-    dropOrphanToolGroups: true
+    dropOrphanToolGroups: true,
   });
 
-  const groups = Number.isFinite(maxMessageCount) && maxMessageCount > 0
-    ? trimGroupsByMessageCount(rawGroups, maxMessageCount)
-    : rawGroups;
+  const groups =
+    Number.isFinite(maxMessageCount) && maxMessageCount > 0
+      ? trimGroupsByMessageCount(rawGroups, maxMessageCount)
+      : rawGroups;
 
   const clonedSystem = systemMessages.map(cloneMessageShallow);
   const clonedGroups = groups.map((g) => g.map(cloneMessageShallow));
 
-  const rebuildMessages = () => [
-    ...clonedSystem,
-    ...clonedGroups.flat()
-  ];
+  const rebuildMessages = () => [...clonedSystem, ...clonedGroups.flat()];
 
   let droppedGroups = rawGroups.length - clonedGroups.length;
   let truncated = false;
@@ -378,13 +376,13 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
       totalBytes: serializedPrettyJsonBytes(payload),
       droppedGroups,
       truncated,
-      trimmedFields: []
+      trimmedFields: [],
     };
   }
 
   // Step 1: Prioritize trimming optional summary fields (e.g. lastSummary) by UTF-8 bytes.
   const activeSummaryFields = optionalSummaryFields.filter(
-    (field) => typeof payload[field] === "string" && payload[field].length > 0
+    (field) => typeof payload[field] === "string" && payload[field].length > 0,
   );
   if (activeSummaryFields.length > 0) {
     const savedSummaries = new Map(activeSummaryFields.map((f) => [f, payload[f]]));
@@ -411,7 +409,7 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
           totalBytes: serializedPrettyJsonBytes(payload),
           droppedGroups,
           truncated,
-          trimmedFields: Array.from(trimmedFieldsSet)
+          trimmedFields: Array.from(trimmedFieldsSet),
         };
       }
     } else {
@@ -449,7 +447,7 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
       totalBytes: serializedPrettyJsonBytes(payload),
       droppedGroups,
       truncated,
-      trimmedFields: Array.from(trimmedFieldsSet)
+      trimmedFields: Array.from(trimmedFieldsSet),
     };
   }
 
@@ -471,7 +469,7 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
       totalBytes: serializedPrettyJsonBytes(payload),
       droppedGroups,
       truncated,
-      trimmedFields: Array.from(trimmedFieldsSet)
+      trimmedFields: Array.from(trimmedFieldsSet),
     };
   }
 
@@ -533,7 +531,7 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
   const finalBytes = serializedPrettyJsonBytes(payload);
   if (finalBytes > budget) {
     const err = new RangeError(
-      `Persisted history required fields (${finalBytes} bytes) exceed budget (${budget} bytes) even after trimming optional fields and messages.`
+      `Persisted history required fields (${finalBytes} bytes) exceed budget (${budget} bytes) even after trimming optional fields and messages.`,
     );
     err.code = "ERR_HISTORY_BUDGET_EXCEEDED";
     err.totalBytes = finalBytes;
@@ -545,6 +543,6 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
     totalBytes: finalBytes,
     droppedGroups,
     truncated,
-    trimmedFields: Array.from(trimmedFieldsSet)
+    trimmedFields: Array.from(trimmedFieldsSet),
   };
 }

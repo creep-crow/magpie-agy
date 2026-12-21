@@ -1,25 +1,22 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import test from "node:test";
 import { fileURLToPath } from "node:url";
-import {
-  startMagpieSwarm,
-  stopMagpieSwarm,
-  mergeMagpieSwarmWorktrees,
-  getMagpieSwarmSnapshot,
-  getMagpieSwarmDeltaSnapshot
-} from "./swarm-engine.mjs";
-import { createWorkerWorktree, mergeSwarmWorktrees } from "./worktree-manager.mjs";
 import { MagpieMcpServer } from "./mcp-server.mjs";
 import {
-  runSwarmUiClonePermissionsRegressionTest,
-  runSwarmUiMergeStateRegressionTest
-} from "./ui-a11y-test.mjs";
+  getMagpieSwarmDeltaSnapshot,
+  getMagpieSwarmSnapshot,
+  mergeMagpieSwarmWorktrees,
+  startMagpieSwarm,
+  stopMagpieSwarm,
+} from "./swarm-engine.mjs";
+import { runSwarmUiClonePermissionsRegressionTest, runSwarmUiMergeStateRegressionTest } from "./ui-a11y-test.mjs";
+import { createWorkerWorktree, mergeSwarmWorktrees } from "./worktree-manager.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SWARM_ENGINE_PATH = path.join(__dirname, "swarm-engine.mjs");
@@ -29,7 +26,7 @@ function runGit(args, cwd) {
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"]
+    stdio: ["ignore", "pipe", "pipe"],
   });
 }
 
@@ -87,7 +84,7 @@ async function initTempGitRepo(prefix) {
 
 async function createMockGateway({ onCompletionRequest, shouldCompleteWorker } = {}) {
   const server = http.createServer((req, res) => {
-    if (req.url && req.url.includes("/v1/models")) {
+    if (req.url?.includes("/v1/models")) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -96,10 +93,10 @@ async function createMockGateway({ onCompletionRequest, shouldCompleteWorker } =
               id: "codex/gpt-6.2-astra",
               owned_by: "codex",
               display_name: "GPT-6.2 Astra",
-              tool_call: true
-            }
-          ]
-        })
+              tool_call: true,
+            },
+          ],
+        }),
       );
       return;
     }
@@ -127,8 +124,8 @@ async function createMockGateway({ onCompletionRequest, shouldCompleteWorker } =
           res.end(
             JSON.stringify({
               choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "stop" }],
-              usage: { prompt_tokens: 10, completion_tokens: 5 }
-            })
+              usage: { prompt_tokens: 10, completion_tokens: 5 },
+            }),
           );
           return;
         }
@@ -137,8 +134,8 @@ async function createMockGateway({ onCompletionRequest, shouldCompleteWorker } =
             res.end(
               JSON.stringify({
                 choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "stop" }],
-                usage: { prompt_tokens: 10, completion_tokens: 5 }
-              })
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              }),
             );
           }
         }, 30_000);
@@ -154,8 +151,8 @@ async function createMockGateway({ onCompletionRequest, shouldCompleteWorker } =
         res.end(
           JSON.stringify({
             choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "stop" }],
-            usage: { prompt_tokens: 10, completion_tokens: 5 }
-          })
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }),
         );
       }
     }, 30_000);
@@ -171,7 +168,7 @@ async function createMockGateway({ onCompletionRequest, shouldCompleteWorker } =
       new Promise((resolve) => {
         server.close(resolve);
         server.closeAllConnections?.();
-      })
+      }),
   };
 }
 
@@ -211,7 +208,7 @@ test("live-runtime stop handles partial cleanup failure, persists remaining path
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const { swarmId } = await startMagpieSwarm(
@@ -224,10 +221,10 @@ test("live-runtime stop handles partial cleanup failure, persists remaining path
         background: true,
         workers: [
           { name: "worker_ok", task: "Edit file A", isolatedWorktree: true },
-          { name: "worker_busy", task: "Edit file B", isolatedWorktree: true }
-        ]
+          { name: "worker_busy", task: "Edit file B", isolatedWorktree: true },
+        ],
       },
-      env
+      env,
     );
 
     const runningSnap = await waitForWorktrees(swarmId, env, 2);
@@ -260,16 +257,16 @@ test("live-runtime stop handles partial cleanup failure, persists remaining path
               await fsp.rm(wtOkPath, { recursive: true, force: true });
               return {
                 removed: [path.resolve(wtOkPath)],
-                errors: [`Failed to remove worktree ${wtBusyPath}: EBUSY: locked`]
+                errors: [`Failed to remove worktree ${wtBusyPath}: EBUSY: locked`],
               };
-            }
-          }
+            },
+          },
     );
 
     assert.equal(stoppedLive.status, "stopped");
     assert.ok(
       Number.isInteger(stoppedLive.revision) && stoppedLive.revision > runningRevision,
-      `Expected revision to increment on stop (got ${stoppedLive.revision} vs ${runningRevision})`
+      `Expected revision to increment on stop (got ${stoppedLive.revision} vs ${runningRevision})`,
     );
     assert.equal(stoppedLive.worktreesCleanedUp, false);
     assert.ok(stoppedLive.worktreeCleanupErrors.length > 0);
@@ -280,7 +277,7 @@ test("live-runtime stop handles partial cleanup failure, persists remaining path
 
     // Live delta snapshot must expose the updated revision, cleanup failure state, and remaining worktree path
     const liveDelta = getMagpieSwarmDeltaSnapshot(swarmId, runningLastSeq, env);
-    assert.ok(liveDelta && liveDelta.delta, "Expected live delta snapshot after stop");
+    assert.ok(liveDelta?.delta, "Expected live delta snapshot after stop");
     assert.equal(liveDelta.revision, stoppedLive.revision);
     assert.equal(liveDelta.delta.revision, stoppedLive.revision);
     assert.equal(liveDelta.delta.status, "stopped");
@@ -318,7 +315,7 @@ test("live-runtime stop handles partial cleanup failure, persists remaining path
     `;
     const childOut = execFileSync(process.execPath, ["--input-type=module", "-e", childScript], {
       env,
-      encoding: "utf8"
+      encoding: "utf8",
     });
     const { before, after, pollBeforeRetry, pollAfterRetry } = JSON.parse(childOut);
 
@@ -334,7 +331,7 @@ test("live-runtime stop handles partial cleanup failure, persists remaining path
     // After retry in the fresh process, revision increments, remaining worktree is removed, and incremental poll sees recovery
     assert.ok(
       Number.isInteger(after.revision) && after.revision > before.revision,
-      `Expected post-restart retry revision to increment (got ${after.revision} vs ${before.revision})`
+      `Expected post-restart retry revision to increment (got ${after.revision} vs ${before.revision})`,
     );
     assert.equal(after.worktreesCleanedUp, true);
     assert.deepEqual(after.worktreeCleanupErrors, []);
@@ -347,7 +344,7 @@ test("live-runtime stop handles partial cleanup failure, persists remaining path
     assert.deepEqual(pollAfterRetry.structuredContent?.swarm?.worktreeCleanupErrors, []);
     assert.equal(
       pollAfterRetry.structuredContent?.swarm?.workers?.find((w) => w.name === "worker_busy")?.worktreePath,
-      null
+      null,
     );
   } finally {
     if (lockedSubDir) {
@@ -380,7 +377,7 @@ test("live-runtime stop does not swallow cleanupSwarmWorktrees thrown exceptions
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const { swarmId } = await startMagpieSwarm(
@@ -391,9 +388,9 @@ test("live-runtime stop does not swallow cleanupSwarmWorktrees thrown exceptions
         allowWrite: true,
         isolatedWorktree: true,
         background: true,
-        workers: [{ name: "worker_a", task: "Edit file A", isolatedWorktree: true }]
+        workers: [{ name: "worker_a", task: "Edit file A", isolatedWorktree: true }],
       },
-      env
+      env,
     );
 
     const runningSnap = await waitForWorktrees(swarmId, env, 1);
@@ -406,7 +403,7 @@ test("live-runtime stop does not swallow cleanupSwarmWorktrees thrown exceptions
       cleanupWorktrees: true,
       _cleanupWorktrees: async () => {
         throw new Error("EPERM: simulated worktree lock");
-      }
+      },
     });
 
     assert.equal(stopped.status, "stopped");
@@ -424,15 +421,15 @@ test("live-runtime stop does not swallow cleanupSwarmWorktrees thrown exceptions
       const pollFailure = await server.handleToolCall("magpie_ui_get_swarm", {
         swarmId,
         sinceRevision: runningRevision,
-        sinceSeq: runningLastSeq
+        sinceSeq: runningLastSeq,
       });
       assert.equal(pollFailure.structuredContent?.delta, true);
       assert.equal(pollFailure.structuredContent?.swarm?.revision, stopped.revision);
       assert.equal(pollFailure.structuredContent?.swarm?.worktreesCleanedUp, false);
       assert.ok(
         pollFailure.structuredContent?.swarm?.worktreeCleanupErrors?.some((e) =>
-          e.includes("EPERM: simulated worktree lock")
-        )
+          e.includes("EPERM: simulated worktree lock"),
+        ),
       );
       assert.equal(pollFailure.structuredContent?.swarm?.workers?.[0]?.worktreePath, wtPath);
 
@@ -449,7 +446,7 @@ test("live-runtime stop does not swallow cleanupSwarmWorktrees thrown exceptions
       const pollRecovered = await server.handleToolCall("magpie_ui_get_swarm", {
         swarmId,
         sinceRevision: stopped.revision,
-        sinceSeq: stoppedLastSeq
+        sinceSeq: stoppedLastSeq,
       });
       assert.equal(pollRecovered.structuredContent?.delta, true);
       assert.equal(pollRecovered.structuredContent?.swarm?.revision, recovered.revision);
@@ -481,7 +478,7 @@ test("swarm snapshots and delta snapshots persist explicit per-worker allowWrite
       ...process.env,
       MAGPIE_BASE_URL: gateway.baseUrl,
       MAGPIE_DEFAULT_MODEL: "codex/gpt-6.2-astra",
-      PLUGIN_DATA: dataDir
+      PLUGIN_DATA: dataDir,
     };
 
     const { swarmId, snapshot } = await startMagpieSwarm(
@@ -494,10 +491,10 @@ test("swarm snapshots and delta snapshots persist explicit per-worker allowWrite
         workers: [
           { name: "researcher", role: "researcher", task: "Read-only analysis", allowWrite: false, allowShell: false },
           { name: "author", role: "author", task: "Write code", allowWrite: true, allowShell: false },
-          { name: "verifier", role: "verifier", task: "Run tests", allowWrite: false, allowShell: true }
-        ]
+          { name: "verifier", role: "verifier", task: "Run tests", allowWrite: false, allowShell: true },
+        ],
       },
-      env
+      env,
     );
 
     const byName = (workers) =>
@@ -506,13 +503,13 @@ test("swarm snapshots and delta snapshots persist explicit per-worker allowWrite
     const expectedPerms = {
       researcher: { allowWrite: false, allowShell: false },
       author: { allowWrite: true, allowShell: false },
-      verifier: { allowWrite: false, allowShell: true }
+      verifier: { allowWrite: false, allowShell: true },
     };
 
     assert.deepEqual(byName(snapshot.workers), expectedPerms);
 
     const deltaPayload = getMagpieSwarmDeltaSnapshot(swarmId, 0, env);
-    assert.ok(deltaPayload && deltaPayload.delta);
+    assert.ok(deltaPayload?.delta);
     assert.deepEqual(byName(deltaPayload.delta.workers), expectedPerms);
 
     const stopped = await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: false });
@@ -540,7 +537,7 @@ test("immediate stop during worktree creation drains worker and leaves zero work
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const { swarmId } = await startMagpieSwarm(
@@ -551,9 +548,9 @@ test("immediate stop during worktree creation drains worker and leaves zero work
         allowWrite: true,
         isolatedWorktree: true,
         background: true,
-        workers: [{ name: "worker-a", task: "Edit file A", isolatedWorktree: true }]
+        workers: [{ name: "worker-a", task: "Edit file A", isolatedWorktree: true }],
       },
-      env
+      env,
     );
 
     const stopped = await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: true });
@@ -569,9 +566,7 @@ test("immediate stop during worktree creation drains worker and leaves zero work
     assert.deepEqual(listSwarmBranches(repoDir), []);
     assert.equal(listWorktreePaths(repoDir).length, 1);
 
-    const diskSnap = JSON.parse(
-      await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8")
-    );
+    const diskSnap = JSON.parse(await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8"));
     assert.equal(diskSnap.status, "stopped");
     assert.equal(diskSnap.worktreesCleanedUp, true);
     assert.deepEqual(diskSnap.worktreeCleanupErrors, []);
@@ -591,7 +586,7 @@ test("immediate stop with cleanupWorktrees=false preserves worktree and branch, 
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const { swarmId } = await startMagpieSwarm(
@@ -602,9 +597,9 @@ test("immediate stop with cleanupWorktrees=false preserves worktree and branch, 
         allowWrite: true,
         isolatedWorktree: true,
         background: true,
-        workers: [{ name: "worker-preserve", task: "Edit file A", isolatedWorktree: true }]
+        workers: [{ name: "worker-preserve", task: "Edit file A", isolatedWorktree: true }],
       },
-      env
+      env,
     );
 
     const stopped = await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: false });
@@ -616,9 +611,7 @@ test("immediate stop with cleanupWorktrees=false preserves worktree and branch, 
     assert.ok(wtPath && fs.existsSync(wtPath), `Expected preserved worktree at ${wtPath}`);
     assert.equal(listSwarmBranches(repoDir).length, 1);
 
-    const diskSnap = JSON.parse(
-      await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8")
-    );
+    const diskSnap = JSON.parse(await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8"));
     assert.equal(diskSnap.worktreesCleanedUp, false);
     assert.equal(diskSnap.workers[0].worktreePath, wtPath);
 
@@ -640,7 +633,7 @@ test("mid-turn stop aborts in-flight worker turn, drains cleanly, and removes wo
   const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-stop-midturn-");
   const completionStarted = createDeferred();
   const gateway = await createMockGateway({
-    onCompletionRequest: () => completionStarted.resolve()
+    onCompletionRequest: () => completionStarted.resolve(),
   });
 
   try {
@@ -648,7 +641,7 @@ test("mid-turn stop aborts in-flight worker turn, drains cleanly, and removes wo
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const { swarmId } = await startMagpieSwarm(
@@ -659,9 +652,9 @@ test("mid-turn stop aborts in-flight worker turn, drains cleanly, and removes wo
         allowWrite: true,
         isolatedWorktree: true,
         background: true,
-        workers: [{ name: "worker-mid", task: "Edit file A", isolatedWorktree: true }]
+        workers: [{ name: "worker-mid", task: "Edit file A", isolatedWorktree: true }],
       },
-      env
+      env,
     );
 
     await completionStarted.promise;
@@ -693,7 +686,7 @@ test("drain timeout returns worktreesCleanedUp=false with descriptive error and 
   let fastWorktreePath = null;
 
   const gateway = await createMockGateway({
-    onCompletionRequest: () => fastCompletionStarted.resolve()
+    onCompletionRequest: () => fastCompletionStarted.resolve(),
   });
 
   try {
@@ -701,7 +694,7 @@ test("drain timeout returns worktreesCleanedUp=false with descriptive error and 
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const { swarmId } = await startMagpieSwarm(
@@ -714,7 +707,7 @@ test("drain timeout returns worktreesCleanedUp=false with descriptive error and 
         background: true,
         workers: [
           { name: "worker_fast", task: "Edit file A", isolatedWorktree: true },
-          { name: "worker_slow", task: "Edit file B", isolatedWorktree: true }
+          { name: "worker_slow", task: "Edit file B", isolatedWorktree: true },
         ],
         _createWorkerWorktree: async (args) => {
           const wt = await createWorkerWorktree(args);
@@ -726,9 +719,9 @@ test("drain timeout returns worktreesCleanedUp=false with descriptive error and 
           slowWorktreeCreated.resolve();
           await releaseSlowWorktree.promise;
           return wt;
-        }
+        },
       },
-      env
+      env,
     );
 
     await Promise.all([fastCompletionStarted.promise, slowWorktreeCreated.promise]);
@@ -737,16 +730,14 @@ test("drain timeout returns worktreesCleanedUp=false with descriptive error and 
 
     const stopped = await stopMagpieSwarm(swarmId, env, {
       cleanupWorktrees: true,
-      drainTimeoutMs: 250
+      drainTimeoutMs: 250,
     });
 
     assert.equal(stopped.status, "stopped");
     assert.equal(stopped.worktreesCleanedUp, false);
     assert.ok(
-      stopped.worktreeCleanupErrors.some(
-        (e) => e.includes("@worker_slow") && e.includes("drain timeout")
-      ),
-      `Expected descriptive drain timeout error, got: ${JSON.stringify(stopped.worktreeCleanupErrors)}`
+      stopped.worktreeCleanupErrors.some((e) => e.includes("@worker_slow") && e.includes("drain timeout")),
+      `Expected descriptive drain timeout error, got: ${JSON.stringify(stopped.worktreeCleanupErrors)}`,
     );
     // Idle worker_fast worktree was cleaned up, while active worker_slow was not raced
     assert.equal(stopped.workers.find((w) => w.name === "worker_fast")?.worktreePath, null);
@@ -756,10 +747,14 @@ test("drain timeout returns worktreesCleanedUp=false with descriptive error and 
     // Unblock worker_slow and verify it cleans up its own worktree and branch upon exit
     releaseSlowWorktree.resolve();
 
-    const recovered = await waitForCondition(async () => {
-      const snap = await getMagpieSwarmSnapshot(swarmId, env);
-      return snap && snap.worktreesCleanedUp === true ? snap : null;
-    }, 10_000, "late worker self-cleanup");
+    const recovered = await waitForCondition(
+      async () => {
+        const snap = await getMagpieSwarmSnapshot(swarmId, env);
+        return snap && snap.worktreesCleanedUp === true ? snap : null;
+      },
+      10_000,
+      "late worker self-cleanup",
+    );
 
     assert.equal(recovered.worktreesCleanedUp, true);
     assert.deepEqual(recovered.worktreeCleanupErrors, []);
@@ -770,11 +765,15 @@ test("drain timeout returns worktreesCleanedUp=false with descriptive error and 
     assert.equal(listWorktreePaths(repoDir).length, 1);
 
     // Verify persisted disk snapshot reflects full recovery
-    const diskSnap = await waitForCondition(async () => {
-      const raw = await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8");
-      const parsed = JSON.parse(raw);
-      return parsed.worktreesCleanedUp === true ? parsed : null;
-    }, 10_000, "persisted recovery snapshot");
+    const diskSnap = await waitForCondition(
+      async () => {
+        const raw = await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8");
+        const parsed = JSON.parse(raw);
+        return parsed.worktreesCleanedUp === true ? parsed : null;
+      },
+      10_000,
+      "persisted recovery snapshot",
+    );
     assert.deepEqual(diskSnap.worktreeCleanupErrors, []);
     assert.equal(diskSnap.workers.find((w) => w.name === "worker_slow")?.worktreePath, null);
   } finally {
@@ -787,7 +786,7 @@ test("drain timeout returns worktreesCleanedUp=false with descriptive error and 
 test("persisted checkpoints include branch and baseCommit and post-restart mergeMagpieSwarmWorktrees applies committed edits", async () => {
   const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-checkpoint-basecommit-");
   const gateway = await createMockGateway({
-    shouldCompleteWorker: (workerName) => workerName !== "interrupted"
+    shouldCompleteWorker: (workerName) => workerName !== "interrupted",
   });
 
   try {
@@ -797,7 +796,7 @@ test("persisted checkpoints include branch and baseCommit and post-restart merge
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const { swarmId } = await startMagpieSwarm(
@@ -811,28 +810,32 @@ test("persisted checkpoints include branch and baseCommit and post-restart merge
         workers: [
           { name: "author", role: "author", task: "Commit feature", isolatedWorktree: true, allowWrite: true },
           { name: "interrupted", role: "author", task: "In-progress work", isolatedWorktree: true, allowWrite: true },
-          { name: "reader", role: "researcher", task: "Read only", isolatedWorktree: false, allowWrite: false }
-        ]
+          { name: "reader", role: "researcher", task: "Read only", isolatedWorktree: false, allowWrite: false },
+        ],
       },
-      env
+      env,
     );
 
-    const runningSnap = await waitForCondition(async () => {
-      const snap = await getMagpieSwarmSnapshot(swarmId, env);
-      const author = snap?.workers?.find((w) => w.name === "author");
-      const interrupted = snap?.workers?.find((w) => w.name === "interrupted");
-      const reader = snap?.workers?.find((w) => w.name === "reader");
-      if (
-        author?.status === "done" &&
-        reader?.status === "done" &&
-        author?.worktreePath &&
-        interrupted?.worktreePath &&
-        interrupted?.status === "working"
-      ) {
-        return snap;
-      }
-      return null;
-    }, 10_000, "author/reader completion and interrupted worktree creation");
+    const runningSnap = await waitForCondition(
+      async () => {
+        const snap = await getMagpieSwarmSnapshot(swarmId, env);
+        const author = snap?.workers?.find((w) => w.name === "author");
+        const interrupted = snap?.workers?.find((w) => w.name === "interrupted");
+        const reader = snap?.workers?.find((w) => w.name === "reader");
+        if (
+          author?.status === "done" &&
+          reader?.status === "done" &&
+          author?.worktreePath &&
+          interrupted?.worktreePath &&
+          interrupted?.status === "working"
+        ) {
+          return snap;
+        }
+        return null;
+      },
+      10_000,
+      "author/reader completion and interrupted worktree creation",
+    );
 
     const runningAuthor = runningSnap.workers.find((w) => w.name === "author");
     const runningInterrupted = runningSnap.workers.find((w) => w.name === "interrupted");
@@ -895,7 +898,7 @@ test("persisted checkpoints include branch and baseCommit and post-restart merge
     `;
     const childOut = execFileSync(process.execPath, ["--input-type=module", "-e", childScript], {
       env,
-      encoding: "utf8"
+      encoding: "utf8",
     });
     const { mergeResult } = JSON.parse(childOut);
 
@@ -906,10 +909,7 @@ test("persisted checkpoints include branch and baseCommit and post-restart merge
     assert.equal(mergeResult.skippedWorkers.length, 1);
     assert.equal(mergeResult.skippedWorkers[0].name, "interrupted");
     assert.equal(mergeResult.skippedWorkers[0].status, "stopped");
-    assert.equal(
-      await fsp.readFile(path.join(repoDir, "feature.txt"), "utf8"),
-      "committed from isolated worktree\n"
-    );
+    assert.equal(await fsp.readFile(path.join(repoDir, "feature.txt"), "utf8"), "committed from isolated worktree\n");
     assert.equal(fs.existsSync(path.join(repoDir, "stopped-partial.txt")), false);
     assert.equal(fs.existsSync(wtPath), false);
     assert.equal(fs.existsSync(stoppedWtPath), true);
@@ -922,7 +922,7 @@ test("persisted checkpoints include branch and baseCommit and post-restart merge
 test("legacy disk checkpoints without baseCommit still merge committed edits via git merge-base fallback", async () => {
   const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-legacy-checkpoint-merge-");
   const gateway = await createMockGateway({
-    shouldCompleteWorker: () => true
+    shouldCompleteWorker: () => true,
   });
 
   try {
@@ -930,7 +930,7 @@ test("legacy disk checkpoints without baseCommit still merge committed edits via
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const { swarmId, snapshot: finalSnap } = await startMagpieSwarm(
@@ -941,9 +941,9 @@ test("legacy disk checkpoints without baseCommit still merge committed edits via
         allowWrite: true,
         isolatedWorktree: true,
         background: false,
-        workers: [{ name: "author", role: "author", task: "Commit legacy feature", isolatedWorktree: true }]
+        workers: [{ name: "author", role: "author", task: "Commit legacy feature", isolatedWorktree: true }],
       },
-      env
+      env,
     );
 
     const author = finalSnap.workers.find((w) => w.name === "author");
@@ -978,7 +978,7 @@ test("legacy disk checkpoints without baseCommit still merge committed edits via
     `;
     const childOut = execFileSync(process.execPath, ["--input-type=module", "-e", childScript], {
       env,
-      encoding: "utf8"
+      encoding: "utf8",
     });
     const { mergeResult } = JSON.parse(childOut);
 
@@ -987,14 +987,8 @@ test("legacy disk checkpoints without baseCommit still merge committed edits via
     assert.deepEqual(mergeResult.conflicts, []);
     assert.deepEqual(mergeResult.filesApplied, ["legacy-feature.txt"]);
     assert.deepEqual(mergeResult.skippedWorkers, []);
-    assert.equal(
-      await fsp.readFile(path.join(repoDir, "legacy-feature.txt"), "utf8"),
-      "legacy committed content\n"
-    );
-    assert.equal(
-      await fsp.readFile(path.join(repoDir, "main-advance.txt"), "utf8"),
-      "main branch commit\n"
-    );
+    assert.equal(await fsp.readFile(path.join(repoDir, "legacy-feature.txt"), "utf8"), "legacy committed content\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "main-advance.txt"), "utf8"), "main branch commit\n");
     assert.equal(fs.existsSync(wtPath), false);
   } finally {
     await gateway.close().catch(() => {});
@@ -1010,7 +1004,7 @@ test("mergeSwarmWorktrees fails closed with unresolved-base-commit when git merg
       swarmId: "swarm-orphan-test",
       workerName: "orphan_worker",
       workspaceRoot: repoDir,
-      dataDir
+      dataDir,
     });
 
     // Create an orphan history in the worktree so git merge-base fails
@@ -1030,18 +1024,16 @@ test("mergeSwarmWorktrees fails closed with unresolved-base-commit when git merg
           name: "orphan_worker",
           worktreePath: wt.worktreePath,
           branch: "orphan-history",
-          baseCommit: null
-        }
-      ]
+          baseCommit: null,
+        },
+      ],
     });
 
     assert.equal(mergeResult.ok, false);
     assert.deepEqual(mergeResult.mergedWorkers, []);
     assert.deepEqual(mergeResult.filesApplied, []);
     assert.ok(
-      mergeResult.conflicts.some(
-        (c) => c.reason === "unresolved-base-commit" && c.workers.includes("orphan_worker")
-      )
+      mergeResult.conflicts.some((c) => c.reason === "unresolved-base-commit" && c.workers.includes("orphan_worker")),
     );
     assert.equal(fs.existsSync(path.join(repoDir, "uncommitted.txt")), false);
     assert.equal(fs.existsSync(path.join(repoDir, "orphan-committed.txt")), false);
@@ -1056,17 +1048,17 @@ test("mergeSwarmWorktrees fails closed with unresolved-base-commit when git merg
           name: "orphan_worker",
           worktreePath: wt.worktreePath,
           branch: "orphan-history",
-          baseCommit: "   "
-        }
-      ]
+          baseCommit: "   ",
+        },
+      ],
     });
     assert.equal(whitespaceMergeResult.ok, false);
     assert.deepEqual(whitespaceMergeResult.mergedWorkers, []);
     assert.deepEqual(whitespaceMergeResult.filesApplied, []);
     assert.ok(
       whitespaceMergeResult.conflicts.some(
-        (c) => c.reason === "unresolved-base-commit" && c.workers.includes("orphan_worker")
-      )
+        (c) => c.reason === "unresolved-base-commit" && c.workers.includes("orphan_worker"),
+      ),
     );
     assert.equal(fs.existsSync(wt.worktreePath), true);
     assert.equal(fs.existsSync(path.join(wt.worktreePath, "orphan-committed.txt")), true);
@@ -1086,13 +1078,13 @@ test("mergeMagpieSwarmWorktrees clears worktreePath on cleanly merged workers an
       swarmId: failedSwarmId,
       workerName: "good",
       workspaceRoot: repoDir,
-      dataDir
+      dataDir,
     });
     const failedWt = await createWorkerWorktree({
       swarmId: failedSwarmId,
       workerName: "crasher",
       workspaceRoot: repoDir,
-      dataDir
+      dataDir,
     });
     await fsp.writeFile(path.join(doneWt.worktreePath, "good.txt"), "clean-merge\n", "utf8");
     await fsp.writeFile(path.join(failedWt.worktreePath, "crasher.txt"), "partial-work\n", "utf8");
@@ -1119,7 +1111,7 @@ test("mergeMagpieSwarmWorktrees clears worktreePath on cleanly merged workers an
               worktreePath: doneWt.worktreePath,
               branch: doneWt.branch,
               baseCommit: doneWt.baseCommit,
-              phase: 0
+              phase: 0,
             },
             {
               name: "crasher",
@@ -1129,15 +1121,15 @@ test("mergeMagpieSwarmWorktrees clears worktreePath on cleanly merged workers an
               worktreePath: failedWt.worktreePath,
               branch: failedWt.branch,
               baseCommit: failedWt.baseCommit,
-              phase: 1
-            }
+              phase: 1,
+            },
           ],
-          board: []
+          board: [],
         },
         null,
-        2
+        2,
       ),
-      "utf8"
+      "utf8",
     );
 
     const { snapshot: mergedSnap, mergeResult } = await mergeMagpieSwarmWorktrees(failedSwarmId, env);
@@ -1152,7 +1144,11 @@ test("mergeMagpieSwarmWorktrees clears worktreePath on cleanly merged workers an
 
     // Discard leftover skipped worktree on failed swarm: must preserve status === "failed"
     const discardedFailed = await stopMagpieSwarm(failedSwarmId, env, { cleanupWorktrees: true });
-    assert.equal(discardedFailed.status, "failed", "Discarding worktrees on a failed swarm must preserve status='failed'");
+    assert.equal(
+      discardedFailed.status,
+      "failed",
+      "Discarding worktrees on a failed swarm must preserve status='failed'",
+    );
     assert.equal(discardedFailed.worktreesCleanedUp, true);
     assert.equal(discardedFailed.workers.find((w) => w.name === "crasher")?.worktreePath, null);
     assert.equal(fs.existsSync(failedWt.worktreePath), false);
@@ -1163,7 +1159,7 @@ test("mergeMagpieSwarmWorktrees clears worktreePath on cleanly merged workers an
       swarmId: completedSwarmId,
       workerName: "author",
       workspaceRoot: repoDir,
-      dataDir
+      dataDir,
     });
     const completedSnapPath = path.join(dataDir, "swarms", `${completedSwarmId}.json`);
     await fsp.writeFile(
@@ -1186,22 +1182,22 @@ test("mergeMagpieSwarmWorktrees clears worktreePath on cleanly merged workers an
               worktreePath: completedWt.worktreePath,
               branch: completedWt.branch,
               baseCommit: completedWt.baseCommit,
-              phase: 0
-            }
+              phase: 0,
+            },
           ],
-          board: []
+          board: [],
         },
         null,
-        2
+        2,
       ),
-      "utf8"
+      "utf8",
     );
 
     const discardedCompleted = await stopMagpieSwarm(completedSwarmId, env, { cleanupWorktrees: true });
     assert.equal(
       discardedCompleted.status,
       "completed",
-      "Discarding worktrees on a completed swarm must preserve status='completed'"
+      "Discarding worktrees on a completed swarm must preserve status='completed'",
     );
     assert.equal(discardedCompleted.worktreesCleanedUp, true);
     assert.equal(discardedCompleted.workers.find((w) => w.name === "author")?.worktreePath, null);

@@ -8,11 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { parseFileSpec, preloadRawContextSpecs } from "./context-loader.mjs";
-import {
-  askMagpieModel,
-  runMagpieBatch,
-  runMagpieCouncil
-} from "./magpie-client.mjs";
+import { askMagpieModel, runMagpieBatch, runMagpieCouncil } from "./magpie-client.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MCP_SERVER_PATH = path.join(__dirname, "mcp-server.mjs");
@@ -31,26 +27,10 @@ async function createConfinementFixture(prefix = "magpie-confine-test-") {
 
   const insideFile = path.join(workspaceDir, "src", "hello.js");
   await fsp.writeFile(insideFile, "line1\nline2\nline3\nline4\n", "utf8");
-  await fsp.writeFile(
-    path.join(workspaceDir, ".env"),
-    "TEST_KEY=CANARY_DOTENV_MARKER_42\n",
-    "utf8"
-  );
-  await fsp.writeFile(
-    path.join(workspaceDir, ".env.local"),
-    "LOCAL_KEY=CANARY_DOTENV_LOCAL_42\n",
-    "utf8"
-  );
-  await fsp.writeFile(
-    path.join(workspaceDir, "sub", ".env"),
-    "NESTED_KEY=CANARY_NESTED_DOTENV_42\n",
-    "utf8"
-  );
-  await fsp.writeFile(
-    path.join(workspaceDir, ".git", "config"),
-    "[core]\n\trepositoryformatversion = 0\n",
-    "utf8"
-  );
+  await fsp.writeFile(path.join(workspaceDir, ".env"), "TEST_KEY=CANARY_DOTENV_MARKER_42\n", "utf8");
+  await fsp.writeFile(path.join(workspaceDir, ".env.local"), "LOCAL_KEY=CANARY_DOTENV_LOCAL_42\n", "utf8");
+  await fsp.writeFile(path.join(workspaceDir, "sub", ".env"), "NESTED_KEY=CANARY_NESTED_DOTENV_42\n", "utf8");
+  await fsp.writeFile(path.join(workspaceDir, ".git", "config"), "[core]\n\trepositoryformatversion = 0\n", "utf8");
 
   const outsideCanaryFile = path.join(rootDir, "outside-canary.txt");
   await fsp.writeFile(outsideCanaryFile, "CANARY_OUTSIDE_READ_42\n", "utf8");
@@ -71,7 +51,7 @@ async function createConfinementFixture(prefix = "magpie-confine-test-") {
     symlinkDir,
     async cleanup() {
       await fsp.rm(rootDir, { recursive: true, force: true });
-    }
+    },
   };
 }
 
@@ -84,9 +64,9 @@ async function startMockGateway() {
         JSON.stringify({
           data: [
             { id: "openai/gpt-test", owned_by: "openai" },
-            { id: "anthropic/claude-test", owned_by: "anthropic" }
-          ]
-        })
+            { id: "anthropic/claude-test", owned_by: "anthropic" },
+          ],
+        }),
       );
       return;
     }
@@ -110,13 +90,13 @@ async function startMockGateway() {
                 index: 0,
                 message: {
                   role: "assistant",
-                  content: "MOCK_MODEL_OUTPUT"
+                  content: "MOCK_MODEL_OUTPUT",
                 },
-                finish_reason: "stop"
-              }
+                finish_reason: "stop",
+              },
             ],
-            usage: { prompt_tokens: 12, completion_tokens: 4 }
-          })
+            usage: { prompt_tokens: 12, completion_tokens: 4 },
+          }),
         );
       });
       return;
@@ -136,7 +116,7 @@ async function startMockGateway() {
     async close() {
       server.close();
       server.closeAllConnections?.();
-    }
+    },
   };
 }
 
@@ -145,7 +125,7 @@ function startMcpClient(cwd, envOverrides = {}) {
     cwd,
     env: { ...process.env, ...envOverrides },
     stdio: ["pipe", "pipe", "pipe"],
-    windowsHide: true
+    windowsHide: true,
   });
 
   let buf = "";
@@ -161,21 +141,20 @@ function startMcpClient(cwd, envOverrides = {}) {
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
     buf += chunk;
-    let idx;
-    while ((idx = buf.indexOf("\n")) !== -1) {
+    for (let idx = buf.indexOf("\n"); idx !== -1; idx = buf.indexOf("\n")) {
       const line = buf.slice(0, idx).trim();
       buf = buf.slice(idx + 1);
       if (!line) continue;
       const msg = JSON.parse(line);
       if (msg.method === "roots/list" && msg.id !== undefined) {
         child.stdin.write(
-          JSON.stringify({
+          `${JSON.stringify({
             jsonrpc: "2.0",
             id: msg.id,
             result: {
-              roots: [{ uri: `file://${cwd.replace(/\\/g, "/")}`, name: "workspace" }]
-            }
-          }) + "\n"
+              roots: [{ uri: `file://${cwd.replace(/\\/g, "/")}`, name: "workspace" }],
+            },
+          })}\n`,
         );
         continue;
       }
@@ -200,11 +179,11 @@ function startMcpClient(cwd, envOverrides = {}) {
       const id = nextId++;
       return new Promise((resolve, reject) => {
         pending.set(id, { resolve, reject });
-        child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+        child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
       });
     },
     notify(method, params = {}) {
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
     },
     async close() {
       child.stdin.end();
@@ -212,7 +191,7 @@ function startMcpClient(cwd, envOverrides = {}) {
         if (child.exitCode !== null) resolve();
         else child.once("exit", resolve);
       });
-    }
+    },
   };
 }
 
@@ -232,7 +211,7 @@ test("parseFileSpec and preloadRawContextSpecs allow confined paths with line ra
 
     const loaded = await preloadRawContextSpecs(
       ["src/hello.js:2-3", `${fixture.insideFile}#L1-L2`],
-      fixture.workspaceDir
+      fixture.workspaceDir,
     );
     assert.equal(loaded.length, 2);
     assert.equal(loaded[0].kind, "text");
@@ -243,36 +222,24 @@ test("parseFileSpec and preloadRawContextSpecs allow confined paths with line ra
     // Traversal, outside absolute, escaping symlink, and sensitive .env files must all be rejected
     await assert.rejects(
       () => preloadRawContextSpecs(["../outside-canary.txt"], fixture.workspaceDir),
-      /escapes workspace boundary/
+      /escapes workspace boundary/,
     );
     await assert.rejects(
       () => preloadRawContextSpecs([fixture.outsideCanaryFile], fixture.workspaceDir),
-      /escapes workspace boundary/
+      /escapes workspace boundary/,
     );
     await assert.rejects(
       () => preloadRawContextSpecs(["escape-file.txt"], fixture.workspaceDir),
-      /escapes workspace boundary/
+      /escapes workspace boundary/,
     );
     await assert.rejects(
       () => preloadRawContextSpecs(["escape-dir/anything.txt"], fixture.workspaceDir),
-      /escapes workspace boundary/
+      /escapes workspace boundary/,
     );
-    await assert.rejects(
-      () => preloadRawContextSpecs([".env"], fixture.workspaceDir),
-      /restricted/
-    );
-    await assert.rejects(
-      () => preloadRawContextSpecs([".env.local"], fixture.workspaceDir),
-      /restricted/
-    );
-    await assert.rejects(
-      () => preloadRawContextSpecs(["sub/.env"], fixture.workspaceDir),
-      /restricted/
-    );
-    assert.throws(
-      () => parseFileSpec("#L10-L20", fixture.workspaceDir),
-      /Empty file path/
-    );
+    await assert.rejects(() => preloadRawContextSpecs([".env"], fixture.workspaceDir), /restricted/);
+    await assert.rejects(() => preloadRawContextSpecs([".env.local"], fixture.workspaceDir), /restricted/);
+    await assert.rejects(() => preloadRawContextSpecs(["sub/.env"], fixture.workspaceDir), /restricted/);
+    assert.throws(() => parseFileSpec("#L10-L20", fixture.workspaceDir), /Empty file path/);
   } finally {
     await fixture.cleanup();
   }
@@ -286,7 +253,7 @@ test("askMagpieModel confines files and saveToFile and fails fast before issuing
     baseUrl: gateway.baseUrl,
     apiKey: "test-key",
     timeoutMs: 5000,
-    stream: false
+    stream: false,
   };
 
   try {
@@ -299,9 +266,9 @@ test("askMagpieModel confines files and saveToFile and fails fast before issuing
         cwd: fixture.workspaceDir,
         files: ["src/hello.js:1-2"],
         saveToFile: "out/result.txt",
-        configOverrides
+        configOverrides,
       },
-      env
+      env,
     );
     assert.equal(okRes.content, "MOCK_MODEL_OUTPUT");
     assert.equal(gateway.chatRequests.length, 1);
@@ -318,7 +285,7 @@ test("askMagpieModel confines files and saveToFile and fails fast before issuing
       { saveToFile: outsideWriteTarget, pattern: /escapes workspace boundary/ },
       { saveToFile: "escape-dir/written.txt", pattern: /escapes workspace boundary/ },
       { saveToFile: ".env.generated", pattern: /restricted/ },
-      { saveToFile: ".git/hooks/pre-commit", pattern: /\.git directory is forbidden/ }
+      { saveToFile: ".git/hooks/pre-commit", pattern: /\.git directory is forbidden/ },
     ];
 
     for (const { saveToFile, pattern } of badSaveTargets) {
@@ -331,11 +298,11 @@ test("askMagpieModel confines files and saveToFile and fails fast before issuing
               endpoint: "chat",
               cwd: fixture.workspaceDir,
               saveToFile,
-              configOverrides
+              configOverrides,
             },
-            env
+            env,
           ),
-        pattern
+        pattern,
       );
     }
 
@@ -344,7 +311,7 @@ test("askMagpieModel confines files and saveToFile and fails fast before issuing
       { files: ["../outside-canary.txt"], pattern: /escapes workspace boundary/ },
       { files: [fixture.outsideCanaryFile], pattern: /escapes workspace boundary/ },
       { files: ["escape-file.txt"], pattern: /escapes workspace boundary/ },
-      { files: [".env"], pattern: /restricted/ }
+      { files: [".env"], pattern: /restricted/ },
     ];
 
     for (const { files, pattern } of badFileSpecs) {
@@ -357,11 +324,11 @@ test("askMagpieModel confines files and saveToFile and fails fast before issuing
               endpoint: "chat",
               cwd: fixture.workspaceDir,
               files,
-              configOverrides
+              configOverrides,
             },
-            env
+            env,
           ),
-        pattern
+        pattern,
       );
     }
 
@@ -382,7 +349,7 @@ test("runMagpieBatch and runMagpieCouncil enforce workspace confinement for file
     PLUGIN_DATA: fixture.dataDir,
     MAGPIE_BASE_URL: gateway.baseUrl,
     MAGPIE_API_KEY: "test-key",
-    MAGPIE_STREAM: "false"
+    MAGPIE_STREAM: "false",
   };
 
   try {
@@ -397,36 +364,36 @@ test("runMagpieBatch and runMagpieCouncil enforce workspace confinement for file
             name: "valid-task",
             prompt: "OK",
             files: ["src/hello.js:1-1"],
-            saveToFile: "out/batch-ok.txt"
+            saveToFile: "out/batch-ok.txt",
           },
           {
             name: "traversal-read",
             prompt: "Bad read",
-            files: ["../outside-canary.txt"]
+            files: ["../outside-canary.txt"],
           },
           {
             name: "symlink-read",
             prompt: "Bad symlink",
-            files: ["escape-file.txt"]
+            files: ["escape-file.txt"],
           },
           {
             name: "dotenv-read",
             prompt: "Bad env",
-            files: [".env"]
+            files: [".env"],
           },
           {
             name: "outside-write",
             prompt: "Bad write",
-            saveToFile: outsideWrite
+            saveToFile: outsideWrite,
           },
           {
             name: "git-write",
             prompt: "Bad git write",
-            saveToFile: ".git/pwned"
-          }
-        ]
+            saveToFile: ".git/pwned",
+          },
+        ],
       },
-      env
+      env,
     );
 
     assert.equal(batch.totalTasks, 6);
@@ -448,7 +415,7 @@ test("runMagpieBatch and runMagpieCouncil enforce workspace confinement for file
     assert.equal(fs.existsSync(path.join(fixture.workspaceDir, ".git", "pwned")), false);
     assert.equal(
       await fsp.readFile(path.join(fixture.workspaceDir, "out", "batch-ok.txt"), "utf8"),
-      "MOCK_MODEL_OUTPUT"
+      "MOCK_MODEL_OUTPUT",
     );
 
     // runMagpieCouncil rejects unconfined/sensitive files before calling /v1/chat/completions
@@ -457,7 +424,7 @@ test("runMagpieBatch and runMagpieCouncil enforce workspace confinement for file
       ["../outside-canary.txt", /escapes workspace boundary/],
       [fixture.outsideCanaryFile, /escapes workspace boundary/],
       ["escape-file.txt", /escapes workspace boundary/],
-      [".env", /restricted/]
+      [".env", /restricted/],
     ]) {
       await assert.rejects(
         () =>
@@ -472,12 +439,12 @@ test("runMagpieBatch and runMagpieCouncil enforce workspace confinement for file
                 baseUrl: gateway.baseUrl,
                 apiKey: "test-key",
                 timeoutMs: 5000,
-                stream: false
-              }
+                stream: false,
+              },
             },
-            env
+            env,
           ),
-        pattern
+        pattern,
       );
     }
     assert.equal(gateway.chatRequests.length, countBeforeCouncil);
@@ -494,14 +461,14 @@ test("MCP server magpie_ask rejects outside/sensitive files and saveToFile witho
     PLUGIN_DATA: fixture.dataDir,
     MAGPIE_BASE_URL: gateway.baseUrl,
     MAGPIE_API_KEY: "test-key",
-    MAGPIE_STREAM: "false"
+    MAGPIE_STREAM: "false",
   });
 
   try {
     await mcp.request("initialize", {
       protocolVersion: "2024-11-05",
       capabilities: { roots: { listChanged: false } },
-      clientInfo: { name: "confinement-test", version: "1.0.0" }
+      clientInfo: { name: "confinement-test", version: "1.0.0" },
     });
     mcp.notify("notifications/initialized", {});
 
@@ -516,8 +483,8 @@ test("MCP server magpie_ask rejects outside/sensitive files and saveToFile witho
         endpoint: "chat",
         cwd: fixture.workspaceDir,
         files: ["../outside-canary.txt", ".env"],
-        saveToFile: "../outside-write-canary.txt"
-      }
+        saveToFile: "../outside-write-canary.txt",
+      },
     });
     assert.equal(combinedRes.isError, true);
     assert.equal(fs.existsSync(outsideWritePath), false);
@@ -530,8 +497,8 @@ test("MCP server magpie_ask rejects outside/sensitive files and saveToFile witho
         model: "openai/gpt-test",
         endpoint: "chat",
         cwd: fixture.workspaceDir,
-        files: ["../outside-canary.txt", ".env"]
-      }
+        files: ["../outside-canary.txt", ".env"],
+      },
     });
     assert.equal(badFilesOnly.isError, true);
 
@@ -542,8 +509,8 @@ test("MCP server magpie_ask rejects outside/sensitive files and saveToFile witho
         model: "openai/gpt-test",
         endpoint: "chat",
         cwd: fixture.workspaceDir,
-        files: [".env"]
-      }
+        files: [".env"],
+      },
     });
     assert.equal(dotenvOnly.isError, true);
 
@@ -554,8 +521,8 @@ test("MCP server magpie_ask rejects outside/sensitive files and saveToFile witho
         model: "openai/gpt-test",
         endpoint: "chat",
         cwd: fixture.workspaceDir,
-        saveToFile: "../outside-write-canary.txt"
-      }
+        saveToFile: "../outside-write-canary.txt",
+      },
     });
     assert.equal(badSaveOnly.isError, true);
     assert.equal(fs.existsSync(outsideWritePath), false);
@@ -575,15 +542,12 @@ test("MCP server magpie_ask rejects outside/sensitive files and saveToFile witho
         endpoint: "chat",
         cwd: fixture.workspaceDir,
         files: ["src/hello.js:1-2"],
-        saveToFile: "out/mcp-ok.txt"
-      }
+        saveToFile: "out/mcp-ok.txt",
+      },
     });
     assert.notEqual(validRes.isError, true);
     assert.equal(gateway.chatRequests.length, 1);
-    assert.equal(
-      await fsp.readFile(path.join(fixture.workspaceDir, "out", "mcp-ok.txt"), "utf8"),
-      "MOCK_MODEL_OUTPUT"
-    );
+    assert.equal(await fsp.readFile(path.join(fixture.workspaceDir, "out", "mcp-ok.txt"), "utf8"), "MOCK_MODEL_OUTPUT");
   } finally {
     await mcp.close();
     await gateway.close();

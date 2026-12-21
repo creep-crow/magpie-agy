@@ -1,18 +1,18 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync } from "node:child_process";
+import test from "node:test";
 import { startMagpieSwarm, stopMagpieSwarm } from "./swarm-engine.mjs";
 
 function runGit(args, cwd) {
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"]
+    stdio: ["ignore", "pipe", "pipe"],
   });
 }
 
@@ -36,7 +36,7 @@ async function createTempGitRepo(prefix) {
 
 async function createMockGateway(onChatCompletion) {
   const server = http.createServer((req, res) => {
-    if (req.url && req.url.includes("/v1/models")) {
+    if (req.url?.includes("/v1/models")) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -45,10 +45,10 @@ async function createMockGateway(onChatCompletion) {
               id: "codex/gpt-6.2-astra",
               owned_by: "codex",
               display_name: "GPT-6.2 Astra",
-              tool_call: true
-            }
-          ]
-        })
+              tool_call: true,
+            },
+          ],
+        }),
       );
       return;
     }
@@ -63,8 +63,8 @@ async function createMockGateway(onChatCompletion) {
         res.end(
           JSON.stringify({
             choices: [{ message: reply, finish_reason: reply.tool_calls ? "tool_calls" : "stop" }],
-            usage: { prompt_tokens: 10, completion_tokens: 5 }
-          })
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }),
         );
       } catch (err) {
         res.writeHead(500, { "Content-Type": "application/json" });
@@ -81,7 +81,7 @@ async function createMockGateway(onChatCompletion) {
       new Promise((resolve) => {
         server.close(resolve);
         server.closeAllConnections?.();
-      })
+      }),
   };
 }
 
@@ -122,22 +122,22 @@ test("non-zero verifyCommand fails worker, cascades downstream DAG, skips autoMe
                 name: "write_file",
                 arguments: JSON.stringify({
                   path: "broken.txt",
-                  content: "unverified broken change\n"
-                })
-              }
-            }
-          ]
+                  content: "unverified broken change\n",
+                }),
+              },
+            },
+          ],
         };
       }
       return {
         role: "assistant",
-        content: "Attempted change, returning plain text despite failing verification."
+        content: "Attempted change, returning plain text despite failing verification.",
       };
     }
 
     return {
       role: "assistant",
-      content: "Downstream should never run."
+      content: "Downstream should never run.",
     };
   });
 
@@ -146,7 +146,7 @@ test("non-zero verifyCommand fails worker, cascades downstream DAG, skips autoMe
     ...process.env,
     PLUGIN_DATA: dataDir,
     MAGPIE_BASE_URL: gateway.baseUrl,
-    MAGPIE_API_KEY: "test-key"
+    MAGPIE_API_KEY: "test-key",
   };
 
   try {
@@ -170,7 +170,7 @@ test("non-zero verifyCommand fails worker, cascades downstream DAG, skips autoMe
             allowWrite: true,
             allowShell: true,
             verifyCommand: buildNodeVerifyCommand("process.exit(1)"),
-            maxSteps: 6
+            maxSteps: 6,
           },
           {
             name: "downstream",
@@ -179,11 +179,11 @@ test("non-zero verifyCommand fails worker, cascades downstream DAG, skips autoMe
             task: "Inspect builder output",
             allowWrite: false,
             allowShell: false,
-            isolatedWorktree: false
-          }
-        ]
+            isolatedWorktree: false,
+          },
+        ],
       },
-      env
+      env,
     );
 
     swarmId = res.swarmId;
@@ -196,10 +196,7 @@ test("non-zero verifyCommand fails worker, cascades downstream DAG, skips autoMe
     assert.equal(builder.verifyResult?.exitCode, 1);
     assert.match(String(builder.error || ""), /exit code 1/i);
     assert.ok(String(builder.error || "").includes(builder.verifyCommand));
-    assert.equal(
-      builder.lastSummary,
-      "Attempted change, returning plain text despite failing verification."
-    );
+    assert.equal(builder.lastSummary, "Attempted change, returning plain text despite failing verification.");
 
     // Downstream DAG dependent must cascade to failed and never invoke the model
     assert.equal(downstream.status, "failed");
@@ -207,15 +204,13 @@ test("non-zero verifyCommand fails worker, cascades downstream DAG, skips autoMe
 
     // System failure message posted, no [done] message from builder
     assert.ok(
-      snap.board.some(
-        (m) => m.from === "system" && m.kind === "system" && m.text.includes("Worker @builder failed:")
-      ),
-      "Expected system board message recording builder failure"
+      snap.board.some((m) => m.from === "system" && m.kind === "system" && m.text.includes("Worker @builder failed:")),
+      "Expected system board message recording builder failure",
     );
     assert.equal(
       snap.board.some((m) => m.from === "builder" && m.kind === "done"),
       false,
-      "Failed builder must not post a done board message"
+      "Failed builder must not post a done board message",
     );
 
     // autoMergeWorktrees must be skipped and broken.txt must NOT exist in main repo
@@ -252,22 +247,22 @@ test("passing verifyCommand (exit 0) marks worker done, unlocks downstream, and 
                 name: "write_file",
                 arguments: JSON.stringify({
                   path: "good.txt",
-                  content: "verified change\n"
-                })
-              }
-            }
-          ]
+                  content: "verified change\n",
+                }),
+              },
+            },
+          ],
         };
       }
       return {
         role: "assistant",
-        content: "Wrote good.txt and verified."
+        content: "Wrote good.txt and verified.",
       };
     }
 
     return {
       role: "assistant",
-      content: "Downstream verified builder completion."
+      content: "Downstream verified builder completion.",
     };
   });
 
@@ -276,7 +271,7 @@ test("passing verifyCommand (exit 0) marks worker done, unlocks downstream, and 
     ...process.env,
     PLUGIN_DATA: dataDir,
     MAGPIE_BASE_URL: gateway.baseUrl,
-    MAGPIE_API_KEY: "test-key"
+    MAGPIE_API_KEY: "test-key",
   };
 
   try {
@@ -300,9 +295,9 @@ test("passing verifyCommand (exit 0) marks worker done, unlocks downstream, and 
             allowWrite: true,
             allowShell: true,
             verifyCommand: buildNodeVerifyCommand(
-              "const fs=require('node:fs'); process.exit(fs.existsSync('good.txt') ? 0 : 1)"
+              "const fs=require('node:fs'); process.exit(fs.existsSync('good.txt') ? 0 : 1)",
             ),
-            maxSteps: 6
+            maxSteps: 6,
           },
           {
             name: "downstream",
@@ -311,11 +306,11 @@ test("passing verifyCommand (exit 0) marks worker done, unlocks downstream, and 
             task: "Review builder",
             allowWrite: false,
             allowShell: false,
-            isolatedWorktree: false
-          }
-        ]
+            isolatedWorktree: false,
+          },
+        ],
       },
-      env
+      env,
     );
 
     swarmId = res.swarmId;
@@ -361,17 +356,17 @@ test("final-step edit gets one post-turn verification pass so valid late edits s
                 name: "write_file",
                 arguments: JSON.stringify({
                   path: "late-fix.txt",
-                  content: "fixed on final step\n"
-                })
-              }
-            }
-          ]
+                  content: "fixed on final step\n",
+                }),
+              },
+            },
+          ],
         };
       }
       // Step-budget wrap-up summary call
       return {
         role: "assistant",
-        content: "Applied late fix on final step."
+        content: "Applied late fix on final step.",
       };
     }
 
@@ -383,7 +378,7 @@ test("final-step edit gets one post-turn verification pass so valid late edits s
     ...process.env,
     PLUGIN_DATA: dataDir,
     MAGPIE_BASE_URL: gateway.baseUrl,
-    MAGPIE_API_KEY: "test-key"
+    MAGPIE_API_KEY: "test-key",
   };
 
   try {
@@ -407,13 +402,13 @@ test("final-step edit gets one post-turn verification pass so valid late edits s
             allowWrite: true,
             allowShell: true,
             verifyCommand: buildNodeVerifyCommand(
-              "const fs=require('node:fs'); process.exit(fs.existsSync('late-fix.txt') ? 0 : 1)"
+              "const fs=require('node:fs'); process.exit(fs.existsSync('late-fix.txt') ? 0 : 1)",
             ),
-            maxSteps: 1
-          }
-        ]
+            maxSteps: 1,
+          },
+        ],
       },
-      env
+      env,
     );
 
     swarmId = res.swarmId;
@@ -447,7 +442,7 @@ test("peer handoff (fix_request) keeps worker in waiting state instead of failin
       if (count === 1) {
         return {
           role: "assistant",
-          content: "Initial draft complete without fix.txt."
+          content: "Initial draft complete without fix.txt.",
         };
       }
       if (count === 2) {
@@ -463,11 +458,11 @@ test("peer handoff (fix_request) keeps worker in waiting state instead of failin
                 name: "write_file",
                 arguments: JSON.stringify({
                   path: "fix.txt",
-                  content: "fixed by author\n"
-                })
-              }
-            }
-          ]
+                  content: "fixed by author\n",
+                }),
+              },
+            },
+          ],
         };
       }
       return {
@@ -481,11 +476,11 @@ test("peer handoff (fix_request) keeps worker in waiting state instead of failin
               name: "finish_task",
               arguments: JSON.stringify({
                 summary: "Created fix.txt",
-                nextMention: "@verifier"
-              })
-            }
-          }
-        ]
+                nextMention: "@verifier",
+              }),
+            },
+          },
+        ],
       };
     }
 
@@ -504,24 +499,24 @@ test("peer handoff (fix_request) keeps worker in waiting state instead of failin
                 arguments: JSON.stringify({
                   to: ["@author"],
                   kind: "fix_request",
-                  text: "Please create fix.txt so verification passes."
-                })
-              }
-            }
-          ]
+                  text: "Please create fix.txt so verification passes.",
+                }),
+              },
+            },
+          ],
         };
       }
       if (count === 2) {
         // Pause turn after posting fix_request
         return {
           role: "assistant",
-          content: "Waiting for @author to create fix.txt."
+          content: "Waiting for @author to create fix.txt.",
         };
       }
       // Woken up after author fixed fix.txt -> now verification passes
       return {
         role: "assistant",
-        content: "Verification passed after author fix."
+        content: "Verification passed after author fix.",
       };
     }
 
@@ -533,7 +528,7 @@ test("peer handoff (fix_request) keeps worker in waiting state instead of failin
     ...process.env,
     PLUGIN_DATA: dataDir,
     MAGPIE_BASE_URL: gateway.baseUrl,
-    MAGPIE_API_KEY: "test-key"
+    MAGPIE_API_KEY: "test-key",
   };
 
   try {
@@ -554,7 +549,7 @@ test("peer handoff (fix_request) keeps worker in waiting state instead of failin
             task: "Author changes",
             allowWrite: true,
             allowShell: false,
-            isolatedWorktree: false
+            isolatedWorktree: false,
           },
           {
             name: "verifier",
@@ -565,12 +560,12 @@ test("peer handoff (fix_request) keeps worker in waiting state instead of failin
             allowShell: true,
             isolatedWorktree: false,
             verifyCommand: buildNodeVerifyCommand(
-              "const fs=require('node:fs'); process.exit(fs.existsSync('fix.txt') ? 0 : 1)"
-            )
-          }
-        ]
+              "const fs=require('node:fs'); process.exit(fs.existsSync('fix.txt') ? 0 : 1)",
+            ),
+          },
+        ],
       },
-      env
+      env,
     );
 
     swarmId = res.swarmId;
@@ -588,7 +583,7 @@ test("peer handoff (fix_request) keeps worker in waiting state instead of failin
     assert.equal(
       snap.board.some((m) => m.from === "system" && m.text.includes("Worker @verifier failed")),
       false,
-      "Verifier must stay waiting on fix_request instead of failing verification early"
+      "Verifier must stay waiting on fix_request instead of failing verification early",
     );
   } finally {
     if (swarmId) {
@@ -613,7 +608,7 @@ test("rework worker failing verification skips reworkRequester wakeup and marks 
         // Initial turn passes because good.flag exists initially
         return {
           role: "assistant",
-          content: "Initial author work complete."
+          content: "Initial author work complete.",
         };
       }
       if (count === 2) {
@@ -629,16 +624,16 @@ test("rework worker failing verification skips reworkRequester wakeup and marks 
                 name: "write_file",
                 arguments: JSON.stringify({
                   path: "good.flag",
-                  content: "broken\n"
-                })
-              }
-            }
-          ]
+                  content: "broken\n",
+                }),
+              },
+            },
+          ],
         };
       }
       return {
         role: "assistant",
-        content: "Rework attempted but verification still fails."
+        content: "Rework attempted but verification still fails.",
       };
     }
 
@@ -656,16 +651,16 @@ test("rework worker failing verification skips reworkRequester wakeup and marks 
                 arguments: JSON.stringify({
                   to: ["@author"],
                   kind: "fix_request",
-                  text: "Please rework good.flag."
-                })
-              }
-            }
-          ]
+                  text: "Please rework good.flag.",
+                }),
+              },
+            },
+          ],
         };
       }
       return {
         role: "assistant",
-        content: "Waiting for author rework."
+        content: "Waiting for author rework.",
       };
     }
 
@@ -677,7 +672,7 @@ test("rework worker failing verification skips reworkRequester wakeup and marks 
     ...process.env,
     PLUGIN_DATA: dataDir,
     MAGPIE_BASE_URL: gateway.baseUrl,
-    MAGPIE_API_KEY: "test-key"
+    MAGPIE_API_KEY: "test-key",
   };
 
   try {
@@ -704,9 +699,9 @@ test("rework worker failing verification skips reworkRequester wakeup and marks 
             allowShell: true,
             isolatedWorktree: false,
             verifyCommand: buildNodeVerifyCommand(
-              "const fs=require('node:fs'); process.exit(fs.readFileSync('good.flag','utf8').trim() === 'ok' ? 0 : 1)"
+              "const fs=require('node:fs'); process.exit(fs.readFileSync('good.flag','utf8').trim() === 'ok' ? 0 : 1)",
             ),
-            maxSteps: 6
+            maxSteps: 6,
           },
           {
             name: "verifier",
@@ -715,11 +710,11 @@ test("rework worker failing verification skips reworkRequester wakeup and marks 
             task: "Request rework from @author",
             allowWrite: false,
             allowShell: false,
-            isolatedWorktree: false
-          }
-        ]
+            isolatedWorktree: false,
+          },
+        ],
       },
-      env
+      env,
     );
 
     swarmId = res.swarmId;
@@ -733,9 +728,7 @@ test("rework worker failing verification skips reworkRequester wakeup and marks 
     assert.equal(author.lastSummary, "Rework attempted but verification still fails.");
     assert.equal(verifier.wakeups, 0, "Failed rework worker must not wake reworkRequester");
     assert.ok(
-      snap.board.some(
-        (m) => m.from === "system" && m.kind === "system" && m.text.includes("Worker @author failed:")
-      )
+      snap.board.some((m) => m.from === "system" && m.kind === "system" && m.text.includes("Worker @author failed:")),
     );
   } finally {
     if (swarmId) {

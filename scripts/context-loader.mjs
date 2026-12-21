@@ -8,12 +8,12 @@ const IMAGE_MIME_BY_EXT = {
   ".jpg": "image/jpeg",
   ".jpeg": "image/jpeg",
   ".webp": "image/webp",
-  ".gif": "image/gif"
+  ".gif": "image/gif",
 };
 
 const AUDIO_FORMAT_BY_EXT = {
   ".wav": "wav",
-  ".mp3": "mp3"
+  ".mp3": "mp3",
 };
 
 const MAX_TEXT_FILE_BYTES = 256 * 1024; // 256 KiB per text slice/file
@@ -80,7 +80,7 @@ export function parseFileSpec(rawSpec, baseCwd = process.cwd()) {
   const resolvedPath = resolveConfinedPath(filePart, canonicalRoot, {
     forWrite: false,
     checkAllSegments: true,
-    rejectEmpty: true
+    rejectEmpty: true,
   });
 
   return {
@@ -88,7 +88,7 @@ export function parseFileSpec(rawSpec, baseCwd = process.cwd()) {
     filePath: resolvedPath,
     displayPath: filePart,
     startLine,
-    endLine
+    endLine,
   };
 }
 
@@ -101,13 +101,14 @@ function isProbablyBinaryBuffer(buf) {
 }
 
 function computeSeedKey(spec) {
-  return spec.startLine !== null
-    ? `${spec.filePath}#L${spec.startLine}-L${spec.endLine}`
-    : spec.filePath;
+  return spec.startLine !== null ? `${spec.filePath}#L${spec.startLine}-L${spec.endLine}` : spec.filePath;
 }
 
 function sha256Hex(text) {
-  return crypto.createHash("sha256").update(String(text ?? ""), "utf8").digest("hex");
+  return crypto
+    .createHash("sha256")
+    .update(String(text ?? ""), "utf8")
+    .digest("hex");
 }
 
 async function readParsedSpec(spec) {
@@ -125,7 +126,10 @@ async function readParsedSpec(spec) {
 
   if (IMAGE_MIME_BY_EXT[ext]) {
     if (stat.size > MAX_MEDIA_BYTES) {
-      return { kind: "warning", warning: `Skipped image "${spec.raw}" (${stat.size} bytes > ${MAX_MEDIA_BYTES} byte limit).` };
+      return {
+        kind: "warning",
+        warning: `Skipped image "${spec.raw}" (${stat.size} bytes > ${MAX_MEDIA_BYTES} byte limit).`,
+      };
     }
     let cached = getCachedFileEntry(spec.filePath, stat.mtimeMs, stat.size);
     if (!cached) {
@@ -136,7 +140,7 @@ async function readParsedSpec(spec) {
         size: stat.size,
         type: "image",
         mime,
-        dataUrl: `data:${mime};base64,${buf.toString("base64")}`
+        dataUrl: `data:${mime};base64,${buf.toString("base64")}`,
       };
       setCachedFileEntry(spec.filePath, cached);
     }
@@ -145,13 +149,16 @@ async function readParsedSpec(spec) {
       spec,
       size: stat.size,
       mime: cached.mime,
-      dataUrl: cached.dataUrl
+      dataUrl: cached.dataUrl,
     };
   }
 
   if (AUDIO_FORMAT_BY_EXT[ext]) {
     if (stat.size > MAX_MEDIA_BYTES) {
-      return { kind: "warning", warning: `Skipped audio "${spec.raw}" (${stat.size} bytes > ${MAX_MEDIA_BYTES} byte limit).` };
+      return {
+        kind: "warning",
+        warning: `Skipped audio "${spec.raw}" (${stat.size} bytes > ${MAX_MEDIA_BYTES} byte limit).`,
+      };
     }
     let cached = getCachedFileEntry(spec.filePath, stat.mtimeMs, stat.size);
     if (!cached) {
@@ -162,7 +169,7 @@ async function readParsedSpec(spec) {
         size: stat.size,
         type: "audio",
         format,
-        base64: buf.toString("base64")
+        base64: buf.toString("base64"),
       };
       setCachedFileEntry(spec.filePath, cached);
     }
@@ -171,7 +178,7 @@ async function readParsedSpec(spec) {
       spec,
       size: stat.size,
       format: cached.format,
-      base64: cached.base64
+      base64: cached.base64,
     };
   }
 
@@ -186,7 +193,7 @@ async function readParsedSpec(spec) {
         size: stat.size,
         type: "text",
         ext,
-        lines: rawBuf.toString("utf8").split(/\r?\n/)
+        lines: rawBuf.toString("utf8").split(/\r?\n/),
       };
     }
     setCachedFileEntry(spec.filePath, cached);
@@ -209,7 +216,9 @@ async function readParsedSpec(spec) {
   }
 
   const rangeLabel =
-    spec.startLine !== null ? ` (lines ${sliceStart}-${sliceEnd} of ${allLines.length})` : ` (${allLines.length} lines)`;
+    spec.startLine !== null
+      ? ` (lines ${sliceStart}-${sliceEnd} of ${allLines.length})`
+      : ` (${allLines.length} lines)`;
   const lang = ext.replace(/^\./, "") || "text";
   const blockText = `### File: ${spec.displayPath}${rangeLabel}\n\`\`\`${lang}\n${numbered}${truncatedNote}\n\`\`\``;
   const contentHash = sha256Hex(`${numbered}${truncatedNote}`);
@@ -220,7 +229,7 @@ async function readParsedSpec(spec) {
     seedKey: computeSeedKey(spec),
     contentHash,
     blockText,
-    blockBytes: Buffer.byteLength(numbered, "utf8")
+    blockBytes: Buffer.byteLength(numbered, "utf8"),
   };
 }
 
@@ -278,24 +287,28 @@ export function materializeContextForModel(preloadedItems, options = {}) {
     }
     if (item.kind === "image") {
       if (!supportsImage) {
-        warnings.push(`Skipped image "${item.spec.raw}" because the selected model does not advertise image input support.`);
+        warnings.push(
+          `Skipped image "${item.spec.raw}" because the selected model does not advertise image input support.`,
+        );
         continue;
       }
       multimodalParts.push({
         type: "image_url",
-        image_url: { url: item.dataUrl }
+        image_url: { url: item.dataUrl },
       });
       textBlocks.push(`[Attached image: ${item.spec.displayPath} (${item.mime}, ${item.size} bytes)]`);
       continue;
     }
     if (item.kind === "audio") {
       if (!supportsAudio) {
-        warnings.push(`Skipped audio "${item.spec.raw}" because the selected model does not advertise audio input support.`);
+        warnings.push(
+          `Skipped audio "${item.spec.raw}" because the selected model does not advertise audio input support.`,
+        );
         continue;
       }
       multimodalParts.push({
         type: "input_audio",
-        input_audio: { data: item.base64, format: item.format }
+        input_audio: { data: item.base64, format: item.format },
       });
       textBlocks.push(`[Attached audio: ${item.spec.displayPath} (${item.format}, ${item.size} bytes)]`);
       continue;
@@ -315,7 +328,7 @@ export function materializeContextForModel(preloadedItems, options = {}) {
         endLine: item.spec.endLine,
         hash: item.contentHash || sha256Hex(item.blockText),
         blockText: item.blockText,
-        blockBytes: item.blockBytes
+        blockBytes: item.blockBytes,
       });
     }
   }
@@ -325,7 +338,7 @@ export function materializeContextForModel(preloadedItems, options = {}) {
     textEntries,
     multimodalParts,
     warnings,
-    totalTextBytes
+    totalTextBytes,
   };
 }
 
@@ -337,10 +350,10 @@ export async function loadContextFiles(fileSpecs = [], options = {}) {
 export function buildUserMessageContent(promptText, loadedContext) {
   const sections = [];
   if (loadedContext.textBlocks.length > 0) {
-    sections.push("## Attached Workspace Context\n\n" + loadedContext.textBlocks.join("\n\n"));
+    sections.push(`## Attached Workspace Context\n\n${loadedContext.textBlocks.join("\n\n")}`);
   }
   if (loadedContext.warnings.length > 0) {
-    sections.push("## Context Loader Notes\n" + loadedContext.warnings.map((w) => `- ${w}`).join("\n"));
+    sections.push(`## Context Loader Notes\n${loadedContext.warnings.map((w) => `- ${w}`).join("\n")}`);
   }
   sections.push(String(promptText || "").trim());
   const combinedText = sections.filter(Boolean).join("\n\n");
@@ -349,8 +362,5 @@ export function buildUserMessageContent(promptText, loadedContext) {
     return combinedText;
   }
 
-  return [
-    { type: "text", text: combinedText },
-    ...loadedContext.multimodalParts
-  ];
+  return [{ type: "text", text: combinedText }, ...loadedContext.multimodalParts];
 }

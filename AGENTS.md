@@ -13,7 +13,19 @@ This file documents local verification, UI rebuild, and live testing commands fo
 
 These commands match `.github/workflows/ci.yml` and require no running local Magpie gateway:
 
-1. **Syntax check all runtime ESM scripts (`scripts/*.mjs`)**:
+1. **Install and run pre-commit hooks (includes strict Biome lint/format, JSON/YAML/whitespace hygiene, `node --check`, and Swarm UI drift check)**:
+   ```bash
+   # Install Git pre-commit hook once per clone
+   pre-commit install
+
+   # Run all hooks across the entire repository (mirrors CI)
+   pre-commit run --all-files
+
+   # Or without a global pre-commit install via uv
+   uvx pre-commit run --all-files
+   ```
+
+2. **Syntax check all runtime ESM scripts (`scripts/*.mjs`)**:
    ```bash
    for file in scripts/*.mjs; do
      echo "Checking $file"
@@ -21,7 +33,7 @@ These commands match `.github/workflows/ci.yml` and require no running local Mag
    done
    ```
 
-2. **Validate JSON manifests (`plugin.json` and `mcp_config.json`)**:
+3. **Validate JSON manifests (`plugin.json` and `mcp_config.json`)**:
    ```bash
    node -e '
      const fs = require("node:fs");
@@ -32,17 +44,17 @@ These commands match `.github/workflows/ci.yml` and require no running local Mag
    '
    ```
 
-3. **Run offline self-test suite** (MCP initialization, 15 tool schemas, `ui://magpie/swarm.html`, offline `open_magpie_swarm` / `magpie_ui_list_swarms` structure, ToS `agy/*` blocking, context compaction, post-edit syntax check, and `loadWorkspaceRules`):
+4. **Run offline self-test suite** (MCP initialization, 15 tool schemas, `ui://magpie/swarm.html`, offline `open_magpie_swarm` / `magpie_ui_list_swarms` structure, ToS `agy/*` blocking, context compaction, post-edit syntax check, and `loadWorkspaceRules`):
    ```bash
    node scripts/self-test.mjs --offline
    ```
 
-4. **Run Node.js unit test suites** (offline `node:test` suites in `scripts/*.test.mjs`):
+5. **Run Node.js unit test suites** (offline `node:test` suites in `scripts/*.test.mjs`):
    ```bash
    node --test scripts/*.test.mjs
    ```
 
-5. **Verify Swarm UI bundle has no drift** (builds in memory with pinned dependencies and compares byte-for-byte against `assets/swarm-ui.html` without writing to disk):
+6. **Verify Swarm UI bundle has no drift** (builds in memory with pinned dependencies and compares byte-for-byte against `assets/swarm-ui.html` without writing to disk):
    ```bash
    node scripts/build-ui.mjs --check
    ```

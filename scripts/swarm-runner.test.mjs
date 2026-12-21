@@ -6,21 +6,17 @@ import { runMagpieSwarm } from "./swarm-runner.mjs";
 
 test("swarm-runner.mjs re-exports all six swarm-engine lifecycle functions", () => {
   const expectedExports = [
-    "getMagpieSwarmSnapshot",
-    "listMagpieSwarms",
-    "mergeMagpieSwarmWorktrees",
-    "postToMagpieSwarm",
-    "startMagpieSwarm",
-    "stopMagpieSwarm"
+    ["getMagpieSwarmSnapshot", swarmRunner.getMagpieSwarmSnapshot, swarmEngine.getMagpieSwarmSnapshot],
+    ["listMagpieSwarms", swarmRunner.listMagpieSwarms, swarmEngine.listMagpieSwarms],
+    ["mergeMagpieSwarmWorktrees", swarmRunner.mergeMagpieSwarmWorktrees, swarmEngine.mergeMagpieSwarmWorktrees],
+    ["postToMagpieSwarm", swarmRunner.postToMagpieSwarm, swarmEngine.postToMagpieSwarm],
+    ["startMagpieSwarm", swarmRunner.startMagpieSwarm, swarmEngine.startMagpieSwarm],
+    ["stopMagpieSwarm", swarmRunner.stopMagpieSwarm, swarmEngine.stopMagpieSwarm],
   ];
 
-  for (const name of expectedExports) {
-    assert.equal(typeof swarmRunner[name], "function", `Expected ${name} to be exported as a function`);
-    assert.strictEqual(
-      swarmRunner[name],
-      swarmEngine[name],
-      `Expected swarm-runner.${name} to strictly re-export swarm-engine.${name}`
-    );
+  for (const [name, runnerFn, engineFn] of expectedExports) {
+    assert.equal(typeof runnerFn, "function", `Expected ${name} to be exported as a function`);
+    assert.strictEqual(runnerFn, engineFn, `Expected swarm-runner.${name} to strictly re-export swarm-engine.${name}`);
   }
   assert.equal(typeof swarmRunner.runMagpieSwarm, "function");
 });
@@ -55,7 +51,7 @@ test("runMagpieSwarm forces background: false, forwards params/env, emits Deprec
           filesModified: ["src/shared.js"],
           verifyResult: { ok: true, exitCode: 0 },
           tokens: { prompt: 120, completion: 45 },
-          lastSummary: "Implemented feature A."
+          lastSummary: "Implemented feature A.",
         },
         {
           name: "reviewer",
@@ -71,7 +67,7 @@ test("runMagpieSwarm forces background: false, forwards params/env, emits Deprec
           verifyResult: { ok: false, exitCode: 1 },
           tokens: { prompt: 80, completion: 20 },
           lastSummary: "Tests failed.",
-          error: "Verification command failed."
+          error: "Verification command failed.",
         },
         {
           name: "stopped-worker",
@@ -85,9 +81,9 @@ test("runMagpieSwarm forces background: false, forwards params/env, emits Deprec
           filesRead: [],
           filesModified: [],
           verifyResult: null,
-          lastSummary: ""
-        }
-      ]
+          lastSummary: "",
+        },
+      ],
     };
 
     const fakeEnv = { MAGPIE_TEST_FLAG: "1" };
@@ -96,14 +92,14 @@ test("runMagpieSwarm forces background: false, forwards params/env, emits Deprec
       return {
         swarmId: fakeSnapshot.swarmId,
         snapshot: fakeSnapshot,
-        timedOutWaiting: 0
+        timedOutWaiting: 0,
       };
     };
 
     const res = await runMagpieSwarm(
       { title: "Compat Test", background: true, workers: [{ name: "coder", task: "do work" }] },
       fakeEnv,
-      { startSwarm: fakeStart }
+      { startSwarm: fakeStart },
     );
 
     assert.equal(calls.length, 1);
@@ -138,7 +134,7 @@ test("runMagpieSwarm forces background: false, forwards params/env, emits Deprec
       totalPromptTokens: 120,
       totalCompletionTokens: 45,
       latencyMs: 4321,
-      finalAnswer: "Implemented feature A."
+      finalAnswer: "Implemented feature A.",
     });
     assert.equal("error" in res.results[0], false);
 
@@ -161,7 +157,7 @@ test("runMagpieSwarm forces background: false, forwards params/env, emits Deprec
       totalCompletionTokens: 20,
       latencyMs: 4321,
       finalAnswer: "Tests failed.",
-      error: "Verification command failed."
+      error: "Verification command failed.",
     });
 
     // Non-done worker without explicit error or tokens, and model without provider prefix
@@ -183,21 +179,17 @@ test("runMagpieSwarm forces background: false, forwards params/env, emits Deprec
       totalCompletionTokens: 0,
       latencyMs: 4321,
       finalAnswer: "",
-      error: 'Worker ended with status "stopped".'
+      error: 'Worker ended with status "stopped".',
     });
 
     // Second invocation should not emit a duplicate warning, and handles timedOutWaiting truthy + empty workers
-    const res2 = await runMagpieSwarm(
-      { workers: [] },
-      fakeEnv,
-      {
-        startSwarm: async () => ({
-          swarmId: "swarm_compat_2",
-          snapshot: { swarmId: "swarm_compat_2", wallTimeMs: 10 },
-          timedOutWaiting: true
-        })
-      }
-    );
+    const res2 = await runMagpieSwarm({ workers: [] }, fakeEnv, {
+      startSwarm: async () => ({
+        swarmId: "swarm_compat_2",
+        snapshot: { swarmId: "swarm_compat_2", wallTimeMs: 10 },
+        timedOutWaiting: true,
+      }),
+    });
     assert.equal(res2.timedOutWaiting, true);
     assert.equal(res2.totalWorkers, 0);
     assert.equal(res2.succeeded, 0);

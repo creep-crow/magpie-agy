@@ -9,7 +9,7 @@ const ANTHROPIC_EFFORT_BUDGET_MAP = {
   high: 16_384,
   xhigh: 24_576,
   max: 31_999,
-  ultra: 31_999
+  ultra: 31_999,
 };
 
 function extractPlainText(content) {
@@ -41,7 +41,7 @@ function parseDataUrl(rawUrl) {
   if (!match) return null;
   return {
     mediaType: match[1].trim().toLowerCase(),
-    data: match[2].replace(/\s+/g, "")
+    data: match[2].replace(/\s+/g, ""),
   };
 }
 
@@ -92,7 +92,7 @@ export function prepareChatMessages(messages = []) {
         out.push({
           role: "tool",
           tool_call_id: tm.tool_call_id || tm.id || "call_0",
-          content: textContent
+          content: textContent,
         });
         i++;
       }
@@ -100,10 +100,7 @@ export function prepareChatMessages(messages = []) {
       if (pendingMedia.length > 0) {
         out.push({
           role: "user",
-          content: [
-            { type: "text", text: "[Tool output media attachment]" },
-            ...pendingMedia
-          ]
+          content: [{ type: "text", text: "[Tool output media attachment]" }, ...pendingMedia],
         });
       }
       continue;
@@ -113,7 +110,7 @@ export function prepareChatMessages(messages = []) {
       const hasTools = Array.isArray(m.tool_calls) && m.tool_calls.length > 0;
       const cleanAssistant = {
         role: "assistant",
-        content: m.content ?? (hasTools ? null : "")
+        content: m.content ?? (hasTools ? null : ""),
       };
       if (typeof m.reasoning_content === "string" && m.reasoning_content) {
         cleanAssistant.reasoning_content = m.reasoning_content;
@@ -128,7 +125,7 @@ export function prepareChatMessages(messages = []) {
 
     out.push({
       role: m.role,
-      content: m.content
+      content: m.content,
     });
     i++;
   }
@@ -187,9 +184,7 @@ function convertToolsForResponses(tools) {
         name: fn.name,
         description: fn.description || "",
         parameters:
-          fn.parameters && typeof fn.parameters === "object"
-            ? fn.parameters
-            : { type: "object", properties: {} }
+          fn.parameters && typeof fn.parameters === "object" ? fn.parameters : { type: "object", properties: {} },
       };
       if (typeof fn.strict === "boolean") flat.strict = fn.strict;
       converted.push(flat);
@@ -225,7 +220,7 @@ export function buildResponsesRequestBody({
   maxTokens,
   temperature,
   responseFormat,
-  stream = true
+  stream = true,
 }) {
   const instructionChunks = [];
   const input = [];
@@ -248,7 +243,7 @@ export function buildResponsesRequestBody({
     if (m.role === "user") {
       input.push({
         role: "user",
-        content: convertUserContentToResponsesParts(m.content)
+        content: convertUserContentToResponsesParts(m.content),
       });
       i++;
       continue;
@@ -266,7 +261,7 @@ export function buildResponsesRequestBody({
         if (txt) {
           input.push({
             role: "assistant",
-            content: [{ type: "output_text", text: txt }]
+            content: [{ type: "output_text", text: txt }],
           });
         }
         if (Array.isArray(m.tool_calls)) {
@@ -279,7 +274,7 @@ export function buildResponsesRequestBody({
               arguments:
                 typeof tc.function?.arguments === "string"
                   ? tc.function.arguments
-                  : JSON.stringify(tc.function?.arguments || {})
+                  : JSON.stringify(tc.function?.arguments || {}),
             });
           }
         }
@@ -315,7 +310,7 @@ export function buildResponsesRequestBody({
         input.push({
           type: "function_call_output",
           call_id: callId,
-          output: outputText
+          output: outputText,
         });
         i++;
       }
@@ -323,10 +318,7 @@ export function buildResponsesRequestBody({
       if (pendingImages.length > 0) {
         input.push({
           role: "user",
-          content: [
-            { type: "input_text", text: "[Tool output image attachment]" },
-            ...pendingImages
-          ]
+          content: [{ type: "input_text", text: "[Tool output image attachment]" }, ...pendingImages],
         });
       }
       continue;
@@ -338,7 +330,7 @@ export function buildResponsesRequestBody({
   const body = {
     model: modelId,
     include: ["reasoning.encrypted_content"],
-    input
+    input,
   };
 
   if (instructionChunks.length > 0) {
@@ -412,21 +404,20 @@ function finalizeResponsesTurn(responseObj, fallbackState, modelId) {
         }
       }
     } else if (item.type === "function_call") {
-      const argsStr =
-        typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments || {});
+      const argsStr = typeof item.arguments === "string" ? item.arguments : JSON.stringify(item.arguments || {});
       const callId = item.call_id || item.id || `call_${toolCalls.length}`;
       serializableItems.push({
         ...item,
         call_id: callId,
-        arguments: argsStr
+        arguments: argsStr,
       });
       toolCalls.push({
         id: callId,
         type: "function",
         function: {
           name: item.name || "unknown",
-          arguments: argsStr
-        }
+          arguments: argsStr,
+        },
       });
     } else {
       serializableItems.push(item);
@@ -441,25 +432,18 @@ function finalizeResponsesTurn(responseObj, fallbackState, modelId) {
         : fallbackState.streamedTextParts.join("");
 
   const reasoningJoined =
-    reasoningChunks.length > 0
-      ? reasoningChunks.join("\n")
-      : fallbackState.streamedReasoningParts.join("");
+    reasoningChunks.length > 0 ? reasoningChunks.join("\n") : fallbackState.streamedReasoningParts.join("");
   const reasoning = reasoningJoined ? reasoningJoined : null;
 
   const status = responseObj?.status || fallbackState.status || "completed";
-  const finishReason =
-    toolCalls.length > 0
-      ? "tool_calls"
-      : status === "incomplete"
-        ? "length"
-        : "stop";
+  const finishReason = toolCalls.length > 0 ? "tool_calls" : status === "incomplete" ? "length" : "stop";
 
   const assistantMessage = {
     role: "assistant",
     content: content || (toolCalls.length > 0 ? null : ""),
     ...(reasoning ? { reasoning_content: reasoning } : {}),
     ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
-    ...(serializableItems.length > 0 ? { _nativeResponsesItems: serializableItems } : {})
+    ...(serializableItems.length > 0 ? { _nativeResponsesItems: serializableItems } : {}),
   };
 
   return {
@@ -469,7 +453,7 @@ function finalizeResponsesTurn(responseObj, fallbackState, modelId) {
     assistantMessage,
     toolCalls,
     finishReason,
-    usage: normalizeResponsesUsage(responseObj?.usage || fallbackState.usage)
+    usage: normalizeResponsesUsage(responseObj?.usage || fallbackState.usage),
   };
 }
 
@@ -488,7 +472,7 @@ export async function invokeResponsesEndpoint({
   temperature,
   responseFormat,
   signal,
-  startedAt = Date.now()
+  startedAt = Date.now(),
 }) {
   const url = `${cfg.baseUrl}/v1/responses`;
   const headers = cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {};
@@ -504,7 +488,7 @@ export async function invokeResponsesEndpoint({
     maxTokens,
     temperature,
     responseFormat,
-    stream
+    stream,
   });
 
   if (!stream) {
@@ -513,13 +497,20 @@ export async function invokeResponsesEndpoint({
       headers,
       body,
       timeoutMs: cfg.timeoutMs,
-      signal
+      signal,
     });
     const latencyMs = Date.now() - startedAt;
     const parsed = finalizeResponsesTurn(
       data,
-      { itemsByIndex: [], streamedTextParts: [], streamedReasoningParts: [], model: modelId, usage: null, status: null },
-      modelId
+      {
+        itemsByIndex: [],
+        streamedTextParts: [],
+        streamedReasoningParts: [],
+        model: modelId,
+        usage: null,
+        status: null,
+      },
+      modelId,
     );
     return { ...parsed, ttftMs: latencyMs, latencyMs };
   }
@@ -532,7 +523,7 @@ export async function invokeResponsesEndpoint({
     itemsByIndex: [],
     argDeltasByIndex: new Map(),
     streamedTextParts: [],
-    streamedReasoningParts: []
+    streamedReasoningParts: [],
   };
 
   let sseRes;
@@ -553,9 +544,7 @@ export async function invokeResponsesEndpoint({
           const eObj = evt.error || evt;
           const err = new Error(`Responses stream error: ${eObj.message || JSON.stringify(eObj)}`);
           err.retryable =
-            eObj.type === "overloaded_error" ||
-            eObj.type === "rate_limit_error" ||
-            eObj.code === "rate_limit_exceeded";
+            eObj.type === "overloaded_error" || eObj.type === "rate_limit_error" || eObj.code === "rate_limit_exceeded";
           throw err;
         }
 
@@ -634,7 +623,7 @@ export async function invokeResponsesEndpoint({
             if (evt.response.usage) state.usage = mergeStreamUsage(state.usage, evt.response.usage);
           }
         }
-      }
+      },
     });
   } catch (err) {
     if (err && typeof err === "object" && state.usage && !err.partialUsage) {
@@ -660,7 +649,7 @@ export async function invokeResponsesEndpoint({
   return {
     ...parsed,
     ttftMs: sseRes.ttftMs,
-    latencyMs: sseRes.latencyMs
+    latencyMs: sseRes.latencyMs,
   };
 }
 
@@ -693,16 +682,16 @@ function convertPartsToAnthropicBlocks(content) {
           source: {
             type: "base64",
             media_type: parsedData.mediaType,
-            data: parsedData.data
-          }
+            data: parsedData.data,
+          },
         });
       } else if (/^https?:\/\//i.test(rawUrl)) {
         blocks.push({
           type: "image",
           source: {
             type: "url",
-            url: rawUrl
-          }
+            url: rawUrl,
+          },
         });
       }
     } else if (part.type === "input_audio") {
@@ -734,16 +723,16 @@ function convertToolContentToAnthropicResultContent(content) {
           source: {
             type: "base64",
             media_type: parsedData.mediaType,
-            data: parsedData.data
-          }
+            data: parsedData.data,
+          },
         });
       } else if (rawUrl && /^https?:\/\//i.test(rawUrl)) {
         blocks.push({
           type: "image",
           source: {
             type: "url",
-            url: rawUrl
-          }
+            url: rawUrl,
+          },
         });
       }
     }
@@ -758,21 +747,21 @@ function sanitizeStoredAnthropicBlock(b, fallbackIdx = 0) {
     return {
       type: "thinking",
       thinking: typeof b.thinking === "string" ? b.thinking : "",
-      signature: String(b.signature)
+      signature: String(b.signature),
     };
   }
   if (b.type === "redacted_thinking") {
     if (!b.data) return null;
     return {
       type: "redacted_thinking",
-      data: String(b.data)
+      data: String(b.data),
     };
   }
   if (b.type === "text") {
     if (!b.text) return null;
     return {
       type: "text",
-      text: String(b.text)
+      text: String(b.text),
     };
   }
   if (b.type === "tool_use") {
@@ -780,7 +769,7 @@ function sanitizeStoredAnthropicBlock(b, fallbackIdx = 0) {
       type: "tool_use",
       id: sanitizeAnthropicToolId(b.id, fallbackIdx),
       name: String(b.name || "unknown"),
-      input: b.input && typeof b.input === "object" && !Array.isArray(b.input) ? b.input : {}
+      input: b.input && typeof b.input === "object" && !Array.isArray(b.input) ? b.input : {},
     };
   }
   return null;
@@ -812,7 +801,7 @@ export function buildAnthropicMessagesBody({
   maxTokens,
   temperature,
   responseFormat,
-  stream = true
+  stream = true,
 }) {
   const systemTexts = [];
   const anthropicMessages = [];
@@ -872,7 +861,7 @@ export function buildAnthropicMessagesBody({
               type: "tool_use",
               id: sanitizeAnthropicToolId(tc.id, idx),
               name: tc.function?.name || tc.name || "unknown",
-              input: parsedInput
+              input: parsedInput,
             });
           });
         }
@@ -892,7 +881,7 @@ export function buildAnthropicMessagesBody({
         const trBlock = {
           type: "tool_result",
           tool_use_id: sanitizeAnthropicToolId(tm.tool_call_id || tm.id, toolResultBlocks.length),
-          content: convertToolContentToAnthropicResultContent(tm.content)
+          content: convertToolContentToAnthropicResultContent(tm.content),
         };
         toolResultBlocks.push(trBlock);
         latestToolResultRef = trBlock;
@@ -934,7 +923,7 @@ export function buildAnthropicMessagesBody({
   const body = {
     model: modelId,
     max_tokens: resolvedMaxTokens,
-    messages: anthropicMessages
+    messages: anthropicMessages,
   };
 
   if (systemTexts.length > 0) {
@@ -942,8 +931,8 @@ export function buildAnthropicMessagesBody({
       {
         type: "text",
         text: systemTexts.join("\n\n"),
-        cache_control: { type: "ephemeral" }
-      }
+        cache_control: { type: "ephemeral" },
+      },
     ];
   }
 
@@ -961,7 +950,7 @@ export function buildAnthropicMessagesBody({
             ? fn.parameters
             : fn.input_schema && typeof fn.input_schema === "object"
               ? fn.input_schema
-              : { type: "object", properties: {} }
+              : { type: "object", properties: {} },
       });
     }
     if (convertedTools.length > 0) {
@@ -1010,14 +999,14 @@ function finalizeAnthropicTurn({ blocks, model, stopReason, rawUsage }, fallback
         cleanBlocks.push({
           type: "thinking",
           thinking: thinkText,
-          signature: String(b.signature)
+          signature: String(b.signature),
         });
       }
     } else if (b.type === "redacted_thinking") {
       if (b.data) {
         cleanBlocks.push({
           type: "redacted_thinking",
-          data: String(b.data)
+          data: String(b.data),
         });
       }
     } else if (b.type === "text") {
@@ -1044,15 +1033,15 @@ function finalizeAnthropicTurn({ blocks, model, stopReason, rawUsage }, fallback
         type: "tool_use",
         id,
         name,
-        input: inputObj
+        input: inputObj,
       });
       toolCalls.push({
         id,
         type: "function",
         function: {
           name,
-          arguments: JSON.stringify(inputObj)
-        }
+          arguments: JSON.stringify(inputObj),
+        },
       });
     }
   }
@@ -1060,18 +1049,14 @@ function finalizeAnthropicTurn({ blocks, model, stopReason, rawUsage }, fallback
   const content = textParts.join("");
   const reasoning = thinkingParts.length > 0 ? thinkingParts.join("\n") : null;
   const finishReason =
-    stopReason === "tool_use" || toolCalls.length > 0
-      ? "tool_calls"
-      : stopReason === "max_tokens"
-        ? "length"
-        : "stop";
+    stopReason === "tool_use" || toolCalls.length > 0 ? "tool_calls" : stopReason === "max_tokens" ? "length" : "stop";
 
   const assistantMessage = {
     role: "assistant",
     content: content || (toolCalls.length > 0 ? null : ""),
     ...(reasoning ? { reasoning_content: reasoning } : {}),
     ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
-    ...(cleanBlocks.length > 0 ? { _nativeAnthropicBlocks: cleanBlocks } : {})
+    ...(cleanBlocks.length > 0 ? { _nativeAnthropicBlocks: cleanBlocks } : {}),
   };
 
   return {
@@ -1081,7 +1066,7 @@ function finalizeAnthropicTurn({ blocks, model, stopReason, rawUsage }, fallback
     assistantMessage,
     toolCalls,
     finishReason,
-    usage: normalizeAnthropicUsage(rawUsage)
+    usage: normalizeAnthropicUsage(rawUsage),
   };
 }
 
@@ -1100,12 +1085,12 @@ export async function invokeAnthropicMessagesEndpoint({
   temperature,
   responseFormat,
   signal,
-  startedAt = Date.now()
+  startedAt = Date.now(),
 }) {
   const url = `${cfg.baseUrl}/v1/messages`;
   const headers = {
     ...(cfg.apiKey ? { "x-api-key": cfg.apiKey, Authorization: `Bearer ${cfg.apiKey}` } : {}),
-    "anthropic-version": ANTHROPIC_API_VERSION
+    "anthropic-version": ANTHROPIC_API_VERSION,
   };
   const stream = cfg.stream !== false;
 
@@ -1119,7 +1104,7 @@ export async function invokeAnthropicMessagesEndpoint({
     maxTokens,
     temperature,
     responseFormat,
-    stream
+    stream,
   });
 
   if (!stream) {
@@ -1128,7 +1113,7 @@ export async function invokeAnthropicMessagesEndpoint({
       headers,
       body,
       timeoutMs: cfg.timeoutMs,
-      signal
+      signal,
     });
     const latencyMs = Date.now() - startedAt;
     const parsed = finalizeAnthropicTurn(
@@ -1136,9 +1121,9 @@ export async function invokeAnthropicMessagesEndpoint({
         blocks: Array.isArray(data?.content) ? data.content : [],
         model: data?.model || modelId,
         stopReason: data?.stop_reason || "end_turn",
-        rawUsage: data?.usage || null
+        rawUsage: data?.usage || null,
       },
-      modelId
+      modelId,
     );
     return { ...parsed, ttftMs: latencyMs, latencyMs };
   }
@@ -1182,7 +1167,7 @@ export async function invokeAnthropicMessagesEndpoint({
           const cb = evt.content_block || {};
           blocks[idx] = {
             ...structuredClone(cb),
-            _partialJson: ""
+            _partialJson: "",
           };
           if (cb.type === "tool_use" || cb.type === "text" || cb.type === "thinking") {
             markFirstContent();
@@ -1217,7 +1202,7 @@ export async function invokeAnthropicMessagesEndpoint({
           if (evt.delta?.stop_reason) stopReason = evt.delta.stop_reason;
           if (evt.usage) mergedUsage = mergeStreamUsage(mergedUsage, evt.usage);
         }
-      }
+      },
     });
   } catch (err) {
     if (err && typeof err === "object" && mergedUsage && !err.partialUsage) {
@@ -1233,9 +1218,9 @@ export async function invokeAnthropicMessagesEndpoint({
         blocks: Array.isArray(data.content) ? data.content : [],
         model: data.model || modelId,
         stopReason: data.stop_reason || "end_turn",
-        rawUsage: data.usage || null
+        rawUsage: data.usage || null,
       },
-      modelId
+      modelId,
     );
     return { ...parsed, ttftMs: sseRes.ttftMs, latencyMs: sseRes.latencyMs };
   }
@@ -1245,14 +1230,14 @@ export async function invokeAnthropicMessagesEndpoint({
       blocks,
       model: resolvedModel,
       stopReason,
-      rawUsage: mergedUsage
+      rawUsage: mergedUsage,
     },
-    modelId
+    modelId,
   );
 
   return {
     ...parsed,
     ttftMs: sseRes.ttftMs,
-    latencyMs: sseRes.latencyMs
+    latencyMs: sseRes.latencyMs,
   };
 }

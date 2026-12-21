@@ -1,0 +1,34 @@
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: 3e8a8703264a2f4a69428a0aa4dcb512790b2c8c  # v6.0.0
+    hooks:
+      - id: check-json
+      - id: check-yaml
+      - id: check-merge-conflict
+      - id: end-of-file-fixer
+        exclude: ^assets/swarm-ui\.html$
+      - id: trailing-whitespace
+        exclude: ^assets/swarm-ui\.html$
+
+  - repo: https://github.com/biomejs/pre-commit
+    rev: c5af139375d63013448d618854b2e095fedd2ed2  # v2.6.11
+    hooks:
+      - id: biome-check
+        files: ^(scripts/[^/]+\.mjs|plugin\.json|mcp_config\.json)$
+        exclude: ^assets/swarm-ui\.html$
+        args: [--error-on-warnings]
+
+  - repo: local
+    hooks:
+      - id: node-syntax-check
+        name: Check Node.js ESM syntax
+        entry: bash -c 'for f in "$@"; do node --check "$f" || exit 1; done' --
+        language: system
+        files: ^scripts/[^/]+\.mjs$
+        pass_filenames: true
+      - id: build-ui-check
+        name: Verify Swarm UI bundle has no drift
+        entry: node scripts/build-ui.mjs --check
+        language: system
+        files: ^(scripts/build-ui\.mjs|assets/swarm-ui\.html)$
+        pass_filenames: false

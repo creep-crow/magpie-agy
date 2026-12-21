@@ -3,12 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { readJsonFileWithRecoverySync, updateJsonFileLocked } from "./json-store.mjs";
 
-export const DEFAULT_TOS_BLOCKED_PROVIDERS = [
-  "agy",
-  "antigravity",
-  "google-antigravity",
-  "gemini-cli-agy"
-];
+export const DEFAULT_TOS_BLOCKED_PROVIDERS = ["agy", "antigravity", "google-antigravity", "gemini-cli-agy"];
 
 export const DEFAULT_ALIASES = {
   sol: "auto/gpt-6.2-sol",
@@ -21,7 +16,7 @@ export const DEFAULT_ALIASES = {
   sonnet: "cpa/claude-sonnet-5-5",
   haiku: "cpa/claude-haiku-5-5",
   fable: "cpa/claude-fable-5-2",
-  flash: "ai-studio/gemini-4-hydrogen"
+  flash: "ai-studio/gemini-4-hydrogen",
 };
 
 export const DEFAULT_CONFIG = {
@@ -37,7 +32,7 @@ export const DEFAULT_CONFIG = {
   maxSessionHistoryBytes: 256 * 1024,
   maxAgentHistoryBytes: 512 * 1024,
   tosBlockedProviders: DEFAULT_TOS_BLOCKED_PROVIDERS,
-  aliases: DEFAULT_ALIASES
+  aliases: DEFAULT_ALIASES,
 };
 
 // Mtime/size/ino-keyed config cache so hot-path calls avoid synchronous disk reads + JSON.parse
@@ -46,7 +41,7 @@ let cachedCfgFile = {
   mtimeMs: -1,
   size: -1,
   ino: -1,
-  data: {}
+  data: {},
 };
 
 function isValidConfigObject(val) {
@@ -59,7 +54,7 @@ function clearConfigCache() {
     mtimeMs: -1,
     size: -1,
     ino: -1,
-    data: {}
+    data: {},
   };
 }
 
@@ -95,7 +90,10 @@ const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
 const ALLOWED_PROTOCOLS = new Set(["http:", "https:"]);
 
 function stripIpv6Brackets(hostname) {
-  return String(hostname || "").trim().replace(/^\[|\]$/g, "").toLowerCase();
+  return String(hostname || "")
+    .trim()
+    .replace(/^\[|\]$/g, "")
+    .toLowerCase();
 }
 
 export function isLoopbackHost(hostname) {
@@ -133,7 +131,7 @@ export function validateGatewayUrl(rawUrl, env = process.env) {
 
   if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
     throw new Error(
-      `Invalid Magpie gateway URL: protocol "${parsed.protocol}" is not allowed (only http: and https: are supported).`
+      `Invalid Magpie gateway URL: protocol "${parsed.protocol}" is not allowed (only http: and https: are supported).`,
     );
   }
 
@@ -154,7 +152,7 @@ export function validateGatewayUrl(rawUrl, env = process.env) {
       throw new Error(
         `Blocked non-loopback Magpie gateway host "${parsed.hostname}". ` +
           `Only loopback hosts (127.0.0.1, ::1, localhost) are allowed by default; ` +
-          `add "${parsed.hostname}" to MAGPIE_ALLOWED_HOSTS to explicitly allow it.`
+          `add "${parsed.hostname}" to MAGPIE_ALLOWED_HOSTS to explicitly allow it.`,
       );
     }
   }
@@ -170,9 +168,7 @@ export function normalizeBaseUrl(rawUrl, env = process.env) {
   const parsed = validateGatewayUrl(candidate, env);
   if (parsed.search || parsed.hash) {
     const hostInfo = parsed.host ? ` for host "${parsed.host}"` : "";
-    throw new Error(
-      `Invalid Magpie gateway baseUrl${hostInfo}: query strings and fragments are not allowed.`
-    );
+    throw new Error(`Invalid Magpie gateway baseUrl${hostInfo}: query strings and fragments are not allowed.`);
   }
   let pathname = parsed.pathname.replace(/\/+$/, "");
   if (pathname === "/v1" || pathname.endsWith("/v1")) {
@@ -215,7 +211,7 @@ export function readStoredConfigSync(env = process.env) {
 
   const loaded = readJsonFileWithRecoverySync(cfgPath, {
     validate: isValidConfigObject,
-    fallback: () => ({})
+    fallback: () => ({}),
   });
   const data = loaded.data;
   try {
@@ -225,7 +221,7 @@ export function readStoredConfigSync(env = process.env) {
       mtimeMs: latestStat.mtimeMs,
       size: latestStat.size,
       ino: latestStat.ino,
-      data
+      data,
     };
   } catch {
     clearConfigCache();
@@ -237,7 +233,9 @@ export function resolveRuntimeConfig(overrides = {}, env = process.env) {
   const stored = readStoredConfigSync(env);
 
   const envBlocked = env.MAGPIE_EXCLUDE_PROVIDERS
-    ? env.MAGPIE_EXCLUDE_PROVIDERS.split(",").map((s) => s.trim().toLowerCase()).filter(Boolean)
+    ? env.MAGPIE_EXCLUDE_PROVIDERS.split(",")
+        .map((s) => s.trim().toLowerCase())
+        .filter(Boolean)
     : null;
 
   const baseBlocked = Array.isArray(stored.tosBlockedProviders)
@@ -247,14 +245,14 @@ export function resolveRuntimeConfig(overrides = {}, env = process.env) {
   const mergedBlocked = Array.from(
     new Set([
       ...DEFAULT_TOS_BLOCKED_PROVIDERS,
-      ...(envBlocked || baseBlocked).map((s) => String(s).trim().toLowerCase()).filter(Boolean)
-    ])
+      ...(envBlocked || baseBlocked).map((s) => String(s).trim().toLowerCase()).filter(Boolean),
+    ]),
   );
 
   const mergedAliases = {
     ...DEFAULT_ALIASES,
     ...(stored.aliases && typeof stored.aliases === "object" ? stored.aliases : {}),
-    ...(overrides.aliases && typeof overrides.aliases === "object" ? overrides.aliases : {})
+    ...(overrides.aliases && typeof overrides.aliases === "object" ? overrides.aliases : {}),
   };
 
   const rawTimeout =
@@ -271,11 +269,13 @@ export function resolveRuntimeConfig(overrides = {}, env = process.env) {
     env.MAGPIE_DEFAULT_EFFORT ??
     stored.defaultReasoningEffort ??
     DEFAULT_CONFIG.defaultReasoningEffort;
-  const normalizedEffort = String(rawEffort || "").trim().toLowerCase();
+  const normalizedEffort = String(rawEffort || "")
+    .trim()
+    .toLowerCase();
 
   const baseUrl = normalizeBaseUrl(
     overrides.baseUrl || env.MAGPIE_BASE_URL || stored.baseUrl || DEFAULT_CONFIG.baseUrl,
-    env
+    env,
   );
   const effectiveUrl = new URL(baseUrl);
   const effectiveOrigin = effectiveUrl.origin;
@@ -285,9 +285,7 @@ export function resolveRuntimeConfig(overrides = {}, env = process.env) {
       ? String(env.MAGPIE_API_KEY).trim()
       : null;
   const storedApiKey =
-    stored.apiKey !== undefined && String(stored.apiKey).trim() !== ""
-      ? String(stored.apiKey).trim()
-      : null;
+    stored.apiKey !== undefined && String(stored.apiKey).trim() !== "" ? String(stored.apiKey).trim() : null;
 
   let resolvedApiKey = "";
   if (overrides.apiKey !== undefined) {
@@ -326,31 +324,30 @@ export function resolveRuntimeConfig(overrides = {}, env = process.env) {
     "MAGPIE_MAX_CONTEXT_BYTES",
     stored.maxContextBytes,
     DEFAULT_CONFIG.maxContextBytes,
-    2048
+    2048,
   );
   const maxSessionHistoryBytes = resolvePositiveIntBudget(
     overrides.maxSessionHistoryBytes,
     "MAGPIE_MAX_SESSION_HISTORY_BYTES",
     stored.maxSessionHistoryBytes,
     DEFAULT_CONFIG.maxSessionHistoryBytes,
-    1024
+    1024,
   );
   const maxAgentHistoryBytes = resolvePositiveIntBudget(
     overrides.maxAgentHistoryBytes,
     "MAGPIE_MAX_AGENT_HISTORY_BYTES",
     stored.maxAgentHistoryBytes,
     DEFAULT_CONFIG.maxAgentHistoryBytes,
-    1024
+    1024,
   );
 
   return {
     baseUrl,
     apiKey: resolvedApiKey,
     defaultModel: String(
-      overrides.defaultModel || env.MAGPIE_DEFAULT_MODEL || stored.defaultModel || DEFAULT_CONFIG.defaultModel
+      overrides.defaultModel || env.MAGPIE_DEFAULT_MODEL || stored.defaultModel || DEFAULT_CONFIG.defaultModel,
     ).trim(),
-    defaultReasoningEffort:
-      normalizedEffort === "default" || normalizedEffort === "auto" ? "" : normalizedEffort,
+    defaultReasoningEffort: normalizedEffort === "default" || normalizedEffort === "auto" ? "" : normalizedEffort,
     stream: overrides.stream ?? stored.stream ?? DEFAULT_CONFIG.stream,
     autoFallback: overrides.autoFallback ?? stored.autoFallback ?? DEFAULT_CONFIG.autoFallback,
     timeoutMs,
@@ -361,7 +358,7 @@ export function resolveRuntimeConfig(overrides = {}, env = process.env) {
     aliases: mergedAliases,
     configPath: getConfigFilePath(env),
     modelsCachePath: getModelsCacheFilePath(env),
-    dataDir: resolveDataDir(env)
+    dataDir: resolveDataDir(env),
   };
 }
 
@@ -415,7 +412,7 @@ export async function updateStoredConfig(patch = {}, env = process.env) {
       if (patch.aliases && typeof patch.aliases === "object" && !Array.isArray(patch.aliases)) {
         next.aliases = {
           ...(current.aliases && typeof current.aliases === "object" ? current.aliases : {}),
-          ...patch.aliases
+          ...patch.aliases,
         };
         for (const [k, v] of Object.entries(next.aliases)) {
           if (v === null || v === "") {
@@ -427,8 +424,8 @@ export async function updateStoredConfig(patch = {}, env = process.env) {
         next.tosBlockedProviders = Array.from(
           new Set([
             ...DEFAULT_TOS_BLOCKED_PROVIDERS,
-            ...patch.extraBlockedProviders.map((s) => String(s).trim().toLowerCase()).filter(Boolean)
-          ])
+            ...patch.extraBlockedProviders.map((s) => String(s).trim().toLowerCase()).filter(Boolean),
+          ]),
         );
       }
 
@@ -440,8 +437,8 @@ export async function updateStoredConfig(patch = {}, env = process.env) {
     },
     {
       validate: isValidConfigObject,
-      fallback: () => ({})
-    }
+      fallback: () => ({}),
+    },
   );
   clearConfigCache();
   return resolveRuntimeConfig({}, env);
@@ -456,15 +453,17 @@ export function maskSecret(secret) {
 }
 
 export function normalizeBlockedProviders(blockedProviders = DEFAULT_TOS_BLOCKED_PROVIDERS) {
-  const source = Array.isArray(blockedProviders)
-    ? blockedProviders
-    : DEFAULT_TOS_BLOCKED_PROVIDERS;
+  const source = Array.isArray(blockedProviders) ? blockedProviders : DEFAULT_TOS_BLOCKED_PROVIDERS;
   return Array.from(
     new Set(
       source
-        .map((p) => String(p ?? "").trim().toLowerCase())
-        .filter(Boolean)
-    )
+        .map((p) =>
+          String(p ?? "")
+            .trim()
+            .toLowerCase(),
+        )
+        .filter(Boolean),
+    ),
   ).sort();
 }
 
@@ -476,9 +475,13 @@ export function isTosBlockedModel(modelObjOrId, blockedProviders = DEFAULT_TOS_B
     return blocked.has(lower) || (prefix !== "" && blocked.has(prefix));
   }
   if (modelObjOrId && typeof modelObjOrId === "object") {
-    const id = String(modelObjOrId.id || "").trim().toLowerCase();
+    const id = String(modelObjOrId.id || "")
+      .trim()
+      .toLowerCase();
     const prefix = id.includes("/") ? id.split("/")[0] : "";
-    const owner = String(modelObjOrId.owned_by || "").trim().toLowerCase();
+    const owner = String(modelObjOrId.owned_by || "")
+      .trim()
+      .toLowerCase();
     return blocked.has(owner) || (prefix !== "" && blocked.has(prefix));
   }
   return false;

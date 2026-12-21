@@ -22,6 +22,7 @@ import {
   invokeResponsesEndpoint,
   prepareChatMessages
 } from "./native-protocols.mjs";
+import { canonicalizeExistingPath, resolveConfinedPath } from "./workspace-paths.mjs";
 
 const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"];
 const MODEL_FRESH_TTL_MS = 60_000;   // 0ms hot hit without background fetch
@@ -746,9 +747,20 @@ export async function askMagpieModel(params = {}, env = process.env) {
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
   assertNotTosBlocked(params.model, cfg);
 
+  const baseCwd = params.cwd || process.cwd();
+  let savedFilePath = null;
+  if (params.saveToFile && String(params.saveToFile).trim()) {
+    const canonicalRoot = canonicalizeExistingPath(baseCwd);
+    savedFilePath = resolveConfinedPath(params.saveToFile, canonicalRoot, {
+      forWrite: true,
+      checkAllSegments: true,
+      rejectEmpty: true
+    });
+  }
+
   const [modelsData, preloadedFiles, priorHistory] = await Promise.all([
     fetchMagpieModels({ config: cfg }),
-    preloadRawContextSpecs(Array.isArray(params.files) ? params.files : [], params.cwd || process.cwd()),
+    preloadRawContextSpecs(Array.isArray(params.files) ? params.files : [], baseCwd),
     params.sessionId ? loadSessionHistory(params.sessionId, env) : Promise.resolve(null)
   ]);
 
@@ -794,12 +806,7 @@ export async function askMagpieModel(params = {}, env = process.env) {
     postWrites.push(saveSessionHistory(params.sessionId, resolved.modelId, updatedMessages, env));
   }
 
-  let savedFilePath = null;
-  if (params.saveToFile && String(params.saveToFile).trim()) {
-    const baseCwd = params.cwd ? path.resolve(params.cwd) : process.cwd();
-    savedFilePath = path.isAbsolute(params.saveToFile)
-      ? path.resolve(params.saveToFile)
-      : path.resolve(baseCwd, params.saveToFile);
+  if (savedFilePath) {
     postWrites.push(
       fsp
         .mkdir(path.dirname(savedFilePath), { recursive: true })

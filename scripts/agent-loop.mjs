@@ -962,8 +962,8 @@ function extractAgentSummary(raw, fileName) {
     model: raw.model || "unknown",
     provider: raw.provider || "unknown",
     workspaceRoot: raw.workspaceRoot || "",
-    allowWrite: Boolean(raw.allowWrite),
-    allowShell: Boolean(raw.allowShell),
+    allowWrite: raw.allowWrite === true,
+    allowShell: raw.allowShell === true,
     turnsExecuted: Number(raw.turnsExecuted || 1),
     messageCount: Array.isArray(raw.messages) ? raw.messages.length : 0,
     filesReadCount: Array.isArray(raw.filesRead) ? raw.filesRead.length : 0,
@@ -1038,27 +1038,47 @@ function raceWithSignal(promise, signal) {
 }
 
 /**
+ * Validates an optional boolean permission parameter.
+ * Returns `undefined` when omitted (preserving inheritance/default semantics),
+ * returns the boolean value when valid, and throws a clear Error otherwise.
+ */
+export function assertOptionalBoolean(value, fieldName, contextLabel = "") {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    const received = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+    const prefix = contextLabel ? `${contextLabel}: ` : "";
+    throw new Error(`${prefix}'${fieldName}' must be a boolean (received ${received}).`);
+  }
+  return value;
+}
+
+/**
  * Creates a reusable multi-turn Magpie agent actor whose `messages[]` array, workspace rules,
  * native protocol items, and tracker persist across wakeups or resumed sessions.
  */
 export async function createMagpieAgentActor(params = {}, env = process.env) {
   const priorSession = params.priorSession && typeof params.priorSession === "object" ? params.priorSession : null;
+  const requestedAllowWrite = assertOptionalBoolean(params.allowWrite, "allowWrite");
+  const requestedAllowShell = assertOptionalBoolean(params.allowShell, "allowShell");
+  const allowWrite =
+    requestedAllowWrite !== undefined ? requestedAllowWrite : priorSession?.allowWrite === true;
+  const allowShell =
+    requestedAllowShell !== undefined ? requestedAllowShell : priorSession?.allowShell === true;
+  const verifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
+  if (verifyCommand && !allowShell) {
+    throw new Error("'verifyCommand' requires 'allowShell: true'.");
+  }
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
   const requestedModel = params.model || priorSession?.model;
   assertNotTosBlocked(requestedModel, cfg);
   const workspaceRoot = canonicalizeExistingPath(
     params.workspaceRoot || priorSession?.workspaceRoot || process.cwd()
   );
-  const allowWrite =
-    params.allowWrite !== undefined ? Boolean(params.allowWrite) : Boolean(priorSession?.allowWrite);
-  const allowShell =
-    params.allowShell !== undefined ? Boolean(params.allowShell) : Boolean(priorSession?.allowShell);
   const inheritWorkspaceRules =
     params.inheritWorkspaceRules !== undefined
       ? Boolean(params.inheritWorkspaceRules)
       : priorSession?.inheritWorkspaceRules !== false;
   const defaultEndpoint = params.endpoint || priorSession?.endpoint || "auto";
-  const verifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
   const defaultMaxSteps = Math.max(
     1,
     Math.min(MAX_ALLOWED_STEPS, Number(params.maxSteps) || DEFAULT_MAX_STEPS)
@@ -1202,6 +1222,9 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
           ? customCommand.trim()
           : verifyCommand;
       if (!cmd) return null;
+      if (!allowShell) {
+        throw new Error("'verifyCommand' requires 'allowShell: true'.");
+      }
       const vRes = await runBoundedShellCommand(cmd, workspaceRoot, 90, signal);
       tracker.verifyResult = { command: cmd, ...vRes };
       tracker.commandsRun.push({ command: cmd, exitCode: vRes.exitCode, durationMs: vRes.durationMs });
@@ -1321,6 +1344,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         if (!turn.toolCalls || turn.toolCalls.length === 0) {
           if (
             !skipAutoVerify() &&
+            allowShell &&
             verifyCommand &&
             (tracker.dirtySinceVerify || verifyAttempts === 0) &&
             verifyAttempts < 2 &&
@@ -1593,6 +1617,8 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
 }
 
 export async function runMagpieAgentTask(params = {}, env = process.env) {
+  assertOptionalBoolean(params.allowWrite, "allowWrite");
+  assertOptionalBoolean(params.allowShell, "allowShell");
   const resumeRaw = typeof params.resumeAgentId === "string" ? params.resumeAgentId.trim() : "";
   const customAgentRaw = typeof params.agentId === "string" ? params.agentId.trim() : "";
 

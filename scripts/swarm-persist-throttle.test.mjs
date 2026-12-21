@@ -4,7 +4,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
 import { getMetadataIndexPath } from "./metadata-index.mjs";
 import {
@@ -410,7 +410,7 @@ describe("Swarm progress persistence throttling and unchanged index write skippi
       const script = `
         import fsp from "node:fs/promises";
         import path from "node:path";
-        import { listMagpieSwarms } from ${JSON.stringify(path.join(SCRIPTS_DIR, "swarm-engine.mjs"))};
+        import { listMagpieSwarms } from ${JSON.stringify(pathToFileURL(path.join(SCRIPTS_DIR, "swarm-engine.mjs")).href)};
         const filesRead = [];
         const origReadFile = fsp.readFile;
         fsp.readFile = async function(p, ...rest) {

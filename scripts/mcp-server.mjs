@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { readFileSync } from "node:fs";
 import fsp from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
@@ -34,8 +35,13 @@ import {
 } from "./swarm-engine.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PLUGIN_MANIFEST_PATH = path.resolve(__dirname, "..", "plugin.json");
+const PLUGIN_MANIFEST = JSON.parse(readFileSync(PLUGIN_MANIFEST_PATH, "utf8"));
 const SERVER_NAME = "magpie-bridge";
-const SERVER_VERSION = "2.1.0";
+const SERVER_VERSION = String(PLUGIN_MANIFEST.version || "").trim();
+if (!SERVER_VERSION) {
+  throw new Error(`Missing "version" field in ${PLUGIN_MANIFEST_PATH}`);
+}
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const UI_RESOURCE_URI = "ui://magpie/swarm.html";

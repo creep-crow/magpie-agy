@@ -48,22 +48,23 @@ const APP_CSS = `
   --fb-bg-danger: #fef2f2;
   --fb-text-primary: #111827;
   --fb-text-secondary: #4b5563;
-  --fb-text-tertiary: #6b7280;
+  --fb-text-tertiary: #59636e;
   --fb-text-inverse: #f9fafb;
   --fb-text-info: #1d4ed8;
   --fb-text-success: #047857;
   --fb-text-warning: #b45309;
   --fb-text-danger: #b91c1c;
-  --fb-border-primary: #d8dee4;
+  --fb-border-primary: #78828f;
   --fb-border-secondary: #e5e7eb;
   --fb-border-info: #bfdbfe;
   --fb-border-success: #a7f3d0;
   --fb-border-warning: #fde68a;
   --fb-border-danger: #fecaca;
-  --fb-ring-primary: rgba(29, 78, 216, 0.25);
-  --fb-accent: #0284c7;
-  --fb-accent-hover: #0369a1;
-  --fb-accent-soft: rgba(2, 132, 199, 0.1);
+  --fb-ring-primary: #1d4ed8;
+  --fb-accent: #0369a1;
+  --fb-accent-hover: #075985;
+  --fb-accent-text: #ffffff;
+  --fb-accent-soft: rgba(3, 105, 161, 0.1);
   --fb-purple-text: #6d28d9;
   --fb-purple-bg: rgba(109, 40, 217, 0.08);
   --fb-purple-border: rgba(109, 40, 217, 0.22);
@@ -81,21 +82,22 @@ const APP_CSS = `
   --fb-bg-danger: rgba(239, 68, 68, 0.14);
   --fb-text-primary: #eceff4;
   --fb-text-secondary: #a7b0be;
-  --fb-text-tertiary: #7c8594;
+  --fb-text-tertiary: #8f99a8;
   --fb-text-inverse: #111827;
   --fb-text-info: #60a5fa;
   --fb-text-success: #34d399;
   --fb-text-warning: #fbbf24;
   --fb-text-danger: #f87171;
-  --fb-border-primary: #2e3440;
+  --fb-border-primary: #6c7687;
   --fb-border-secondary: #252a34;
   --fb-border-info: rgba(96, 165, 250, 0.3);
   --fb-border-success: rgba(52, 211, 153, 0.3);
   --fb-border-warning: rgba(251, 191, 36, 0.3);
   --fb-border-danger: rgba(248, 113, 113, 0.32);
-  --fb-ring-primary: rgba(56, 189, 248, 0.3);
+  --fb-ring-primary: #38bdf8;
   --fb-accent: #38bdf8;
-  --fb-accent-hover: #0ea5e9;
+  --fb-accent-hover: #7dd3fc;
+  --fb-accent-text: #0f172a;
   --fb-accent-soft: rgba(56, 189, 248, 0.13);
   --fb-purple-text: #c4b5fd;
   --fb-purple-bg: rgba(167, 139, 250, 0.12);
@@ -115,21 +117,22 @@ const APP_CSS = `
     --fb-bg-danger: rgba(239, 68, 68, 0.14);
     --fb-text-primary: #eceff4;
     --fb-text-secondary: #a7b0be;
-    --fb-text-tertiary: #7c8594;
+    --fb-text-tertiary: #8f99a8;
     --fb-text-inverse: #111827;
     --fb-text-info: #60a5fa;
     --fb-text-success: #34d399;
     --fb-text-warning: #fbbf24;
     --fb-text-danger: #f87171;
-    --fb-border-primary: #2e3440;
+    --fb-border-primary: #6c7687;
     --fb-border-secondary: #252a34;
     --fb-border-info: rgba(96, 165, 250, 0.3);
     --fb-border-success: rgba(52, 211, 153, 0.3);
     --fb-border-warning: rgba(251, 191, 36, 0.3);
     --fb-border-danger: rgba(248, 113, 113, 0.32);
-    --fb-ring-primary: rgba(56, 189, 248, 0.3);
+    --fb-ring-primary: #38bdf8;
     --fb-accent: #38bdf8;
-    --fb-accent-hover: #0ea5e9;
+    --fb-accent-hover: #7dd3fc;
+    --fb-accent-text: #0f172a;
     --fb-accent-soft: rgba(56, 189, 248, 0.13);
     --fb-purple-text: #c4b5fd;
     --fb-purple-bg: rgba(167, 139, 250, 0.12);
@@ -254,13 +257,50 @@ html[data-surface="full"] .app-shell {
   font-family: var(--sans);
   font-size: 12px;
   font-weight: 500;
-  outline: none;
   cursor: pointer;
 }
 
 .swarm-select:focus {
   border-color: var(--fb-accent);
-  box-shadow: 0 0 0 2px var(--ring);
+}
+
+/* Shared Forced-Colors-Safe Keyboard Focus Indicator */
+.btn:focus-visible,
+.swarm-select:focus-visible,
+.composer-input:focus-visible,
+.composer-select:focus-visible,
+.filter-select:focus-visible,
+.input:focus-visible,
+.textarea:focus-visible,
+.select:focus-visible,
+.file-chip:focus-visible,
+.chip-toggle:focus-visible,
+.recent-item:focus-visible,
+.worker-name-btn:focus-visible,
+input[type="checkbox"]:focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--bg-1);
+}
+
+@media (forced-colors: active) {
+  .btn:focus-visible,
+  .swarm-select:focus-visible,
+  .composer-input:focus-visible,
+  .composer-select:focus-visible,
+  .filter-select:focus-visible,
+  .input:focus-visible,
+  .textarea:focus-visible,
+  .select:focus-visible,
+  .file-chip:focus-visible,
+  .chip-toggle:focus-visible,
+  .recent-item:focus-visible,
+  .worker-name-btn:focus-visible,
+  input[type="checkbox"]:focus-visible {
+    outline: 2px solid Highlight;
+    outline-offset: 2px;
+    box-shadow: none;
+  }
 }
 
 /* Buttons */
@@ -287,11 +327,6 @@ html[data-surface="full"] .app-shell {
   background: var(--bg-3);
 }
 
-.btn:focus-visible {
-  outline: none;
-  box-shadow: 0 0 0 2px var(--ring);
-}
-
 .btn:disabled {
   opacity: 0.5;
   cursor: not-allowed;
@@ -300,7 +335,7 @@ html[data-surface="full"] .app-shell {
 .btn-primary {
   background: var(--fb-accent);
   border-color: var(--fb-accent);
-  color: #ffffff;
+  color: var(--fb-accent-text);
 }
 
 .btn-primary:hover:not(:disabled) {
@@ -1093,12 +1128,10 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   color: var(--tx-1);
   font-family: var(--sans);
   font-size: 12px;
-  outline: none;
 }
 
 .composer-input:focus {
   border-color: var(--fb-accent);
-  box-shadow: 0 0 0 2px var(--ring);
 }
 
 /* Idle / Empty View & Quick Launch Form */
@@ -1183,7 +1216,7 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   text-align: left;
   padding: 8px 10px;
   border-radius: var(--r-md);
-  border: 1px solid var(--bd-2);
+  border: 1px solid var(--bd-1);
   background: var(--bg-1);
   color: var(--tx-1);
   cursor: pointer;
@@ -1247,7 +1280,6 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   color: var(--tx-1);
   font-family: var(--sans);
   font-size: 12px;
-  outline: none;
 }
 
 .input.mono,
@@ -1259,7 +1291,6 @@ html[data-surface="inline"] .pane-board .pane-scroll {
 .textarea:focus,
 .select:focus {
   border-color: var(--fb-accent);
-  box-shadow: 0 0 0 2px var(--ring);
 }
 
 .textarea {
@@ -1454,7 +1485,9 @@ const state = {
 
 let pollTimer = null;
 let elapsedTimer = null;
-let pollInFlight = false;
+let pollInFlightEpoch = null;
+let swarmEpoch = 0;
+let selectRequestSeq = 0;
 let inFlightCalls = 0;
 const toolCallQueue = [];
 let toastTimer = null;
@@ -1951,6 +1984,7 @@ function applyStructuredData(data) {
       : null;
     state.activeLastSeq = computeLastBoardSeq(data.swarm.board);
     if (switching) {
+      swarmEpoch++;
       state.filterWorker = "all";
       state.filterKind = "all";
       state.mergeResult = null;
@@ -2045,20 +2079,21 @@ function updateElapsedDomOnly() {
 
 async function pollActiveSwarm() {
   if (
-    pollInFlight ||
+    pollInFlightEpoch === swarmEpoch ||
     document.hidden ||
     !state.activeSwarm ||
     state.activeSwarm.status !== "running"
   ) {
     return;
   }
+  const requestEpoch = swarmEpoch;
   const swarmId = state.activeSwarm.swarmId;
   const pollArgs = { swarmId };
   if (Number.isInteger(state.activeRevision)) {
     pollArgs.sinceRevision = state.activeRevision;
     pollArgs.sinceSeq = Number.isInteger(state.activeLastSeq) ? state.activeLastSeq : 0;
   }
-  pollInFlight = true;
+  pollInFlightEpoch = requestEpoch;
   try {
     const res = await callServerToolSafe(
       "magpie_ui_get_swarm",
@@ -2066,7 +2101,9 @@ async function pollActiveSwarm() {
       { isPoll: true }
     );
     if (!res || !res.structuredContent) return;
-    if (!state.activeSwarm || state.activeSwarm.swarmId !== swarmId) return;
+    if (requestEpoch !== swarmEpoch || !state.activeSwarm || state.activeSwarm.swarmId !== swarmId) {
+      return;
+    }
     if (res.structuredContent.unchanged === true) {
       if (
         !res.structuredContent.swarmId ||
@@ -2098,7 +2135,9 @@ async function pollActiveSwarm() {
   } catch (_) {
     // Transient poll error: keep UI responsive, next tick retries while running
   } finally {
-    pollInFlight = false;
+    if (pollInFlightEpoch === requestEpoch) {
+      pollInFlightEpoch = null;
+    }
   }
 }
 
@@ -2130,11 +2169,14 @@ async function refreshSwarmsList(opts) {
 }
 
 async function selectSwarm(swarmId) {
+  const requestEpoch = ++swarmEpoch;
+  const mySelectSeq = ++selectRequestSeq;
   if (!swarmId) {
     state.activeSwarm = null;
     state.activeRevision = null;
     state.activeLastSeq = 0;
     state.mergeResult = null;
+    state.busyAction = null;
     resetRenderGuards();
     syncTimers();
     renderAll();
@@ -2148,6 +2190,7 @@ async function selectSwarm(swarmId) {
   renderHeader();
   try {
     const res = await callServerToolSafe("magpie_ui_get_swarm", { swarmId });
+    if (requestEpoch !== swarmEpoch) return;
     if (res && res.isError) {
       showToast(extractTextFromResult(res) || "无法加载该蜂群", "danger");
       return;
@@ -2156,91 +2199,135 @@ async function selectSwarm(swarmId) {
       applyStructuredData(res.structuredContent);
     }
   } catch (err) {
+    if (requestEpoch !== swarmEpoch) return;
     showToast("加载蜂群失败：" + err.message, "danger");
   } finally {
-    state.busyAction = null;
-    renderHeader();
+    if (mySelectSeq === selectRequestSeq && state.busyAction === "load") {
+      state.busyAction = null;
+      renderHeader();
+    }
   }
 }
 
 async function handleRefreshClick() {
+  const requestEpoch = swarmEpoch;
+  const targetSwarmId = state.activeSwarm && state.activeSwarm.swarmId;
   state.busyAction = "refresh";
   renderHeader();
   try {
-    if (state.activeSwarm && state.activeSwarm.swarmId) {
+    if (targetSwarmId) {
       const res = await callServerToolSafe("magpie_ui_get_swarm", {
-        swarmId: state.activeSwarm.swarmId,
+        swarmId: targetSwarmId,
       });
-      if (res && res.structuredContent) {
+      if (
+        requestEpoch === swarmEpoch &&
+        res &&
+        res.structuredContent &&
+        (!res.structuredContent.swarm ||
+          !res.structuredContent.swarm.swarmId ||
+          res.structuredContent.swarm.swarmId === targetSwarmId)
+      ) {
         applyStructuredData(res.structuredContent);
       }
     }
     await refreshSwarmsList({ silent: true });
   } catch (err) {
-    showToast("刷新失败：" + err.message, "danger");
+    if (requestEpoch === swarmEpoch) {
+      showToast("刷新失败：" + err.message, "danger");
+    }
   } finally {
-    state.busyAction = null;
-    renderHeader();
+    if (requestEpoch === swarmEpoch && state.busyAction === "refresh") {
+      state.busyAction = null;
+      renderHeader();
+    }
   }
 }
 
 async function handleStopSwarm() {
   if (!state.activeSwarm) return;
+  const requestEpoch = swarmEpoch;
+  const targetSwarmId = state.activeSwarm.swarmId;
   state.busyAction = "stop";
   renderHeader();
   try {
     const res = await callServerToolSafe("magpie_ui_stop_swarm", {
-      swarmId: state.activeSwarm.swarmId,
+      swarmId: targetSwarmId,
     });
     if (res && res.isError) {
-      showToast(extractTextFromResult(res) || "停止蜂群失败", "danger");
+      if (requestEpoch === swarmEpoch) {
+        showToast(extractTextFromResult(res) || "停止蜂群失败", "danger");
+      }
       return;
     }
     if (res && res.structuredContent) {
-      applyStructuredData(res.structuredContent);
-      showToast("已停止蜂群。", "info");
+      if (requestEpoch === swarmEpoch) {
+        applyStructuredData(res.structuredContent);
+        showToast("已停止蜂群。", "info");
+      } else if (res.structuredContent.swarm) {
+        upsertSwarmSummary(res.structuredContent.swarm);
+        renderHeader();
+      }
     }
   } catch (err) {
-    showToast("停止蜂群失败：" + err.message, "danger");
+    if (requestEpoch === swarmEpoch) {
+      showToast("停止蜂群失败：" + err.message, "danger");
+    }
   } finally {
-    state.busyAction = null;
-    renderHeader();
+    if (requestEpoch === swarmEpoch && state.busyAction === "stop") {
+      state.busyAction = null;
+      renderHeader();
+    }
   }
 }
 
 async function handleMergeWorktrees() {
   if (!state.activeSwarm) return;
+  const requestEpoch = swarmEpoch;
+  const targetSwarmId = state.activeSwarm.swarmId;
   state.busyAction = "merge";
   renderHeader();
   try {
     const res = await callServerToolSafe("magpie_ui_merge_worktrees", {
-      swarmId: state.activeSwarm.swarmId,
+      swarmId: targetSwarmId,
     });
     if (res && res.isError) {
-      showToast(extractTextFromResult(res) || "合并工作树失败", "danger");
+      if (requestEpoch === swarmEpoch) {
+        showToast(extractTextFromResult(res) || "合并工作树失败", "danger");
+      }
       return;
     }
     if (res && res.structuredContent) {
-      applyStructuredData(res.structuredContent);
-      const mr = res.structuredContent.mergeResult;
-      if (mr && mr.ok) {
-        const count = Array.isArray(mr.filesApplied) ? mr.filesApplied.length : 0;
-        showToast("工作树合并成功（已应用 " + count + " 个文件）。", "success");
-      } else {
-        showToast("合并存在冲突，请查看上方提示横幅。", "danger");
+      if (requestEpoch === swarmEpoch) {
+        applyStructuredData(res.structuredContent);
+        const mr = res.structuredContent.mergeResult;
+        if (mr && mr.ok) {
+          const count = Array.isArray(mr.filesApplied) ? mr.filesApplied.length : 0;
+          showToast("工作树合并成功（已应用 " + count + " 个文件）。", "success");
+        } else {
+          showToast("合并存在冲突，请查看上方提示横幅。", "danger");
+        }
+      } else if (res.structuredContent.swarm) {
+        upsertSwarmSummary(res.structuredContent.swarm);
+        renderHeader();
       }
     }
   } catch (err) {
-    showToast("合并工作树失败：" + err.message, "danger");
+    if (requestEpoch === swarmEpoch) {
+      showToast("合并工作树失败：" + err.message, "danger");
+    }
   } finally {
-    state.busyAction = null;
-    renderHeader();
+    if (requestEpoch === swarmEpoch && state.busyAction === "merge") {
+      state.busyAction = null;
+      renderHeader();
+    }
   }
 }
 
 async function handleSendMessage(e) {
   if (e) e.preventDefault();
   if (!state.activeSwarm) return;
+  const requestEpoch = swarmEpoch;
+  const targetSwarmId = state.activeSwarm.swarmId;
   const input = document.getElementById("composer-input");
   const targetEl = document.getElementById("composer-target");
   const kindEl = document.getElementById("composer-kind");
@@ -2254,25 +2341,36 @@ async function handleSendMessage(e) {
   updateComposerDisabled();
   try {
     const res = await callServerToolSafe("magpie_ui_post_message", {
-      swarmId: state.activeSwarm.swarmId,
+      swarmId: targetSwarmId,
       to: [target],
       kind,
       text,
     });
     if (res && res.isError) {
-      showToast(extractTextFromResult(res) || "发送消息失败", "danger");
+      if (requestEpoch === swarmEpoch) {
+        showToast(extractTextFromResult(res) || "发送消息失败", "danger");
+      }
       return;
     }
-    if (input) input.value = "";
+    if (requestEpoch === swarmEpoch && input) input.value = "";
     if (res && res.structuredContent) {
-      applyStructuredData(res.structuredContent);
-      showToast("已发送至 " + target, "success");
+      if (requestEpoch === swarmEpoch) {
+        applyStructuredData(res.structuredContent);
+        showToast("已发送至 " + target, "success");
+      } else if (res.structuredContent.swarm) {
+        upsertSwarmSummary(res.structuredContent.swarm);
+        renderHeader();
+      }
     }
   } catch (err) {
-    showToast("发送失败：" + err.message, "danger");
+    if (requestEpoch === swarmEpoch) {
+      showToast("发送失败：" + err.message, "danger");
+    }
   } finally {
-    state.busyAction = null;
-    updateComposerDisabled();
+    if (requestEpoch === swarmEpoch && state.busyAction === "send") {
+      state.busyAction = null;
+      updateComposerDisabled();
+    }
   }
 }
 

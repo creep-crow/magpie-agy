@@ -8,7 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { compactMessagesIfNeeded } from "./agent-loop.mjs";
-import { runPostEditSyntaxCheck } from "./code-intel.mjs";
+import { runPostEditSyntaxCheck, searchWorkspaceText } from "./code-intel.mjs";
 import { MagpieMcpServer, MAX_STRUCTURED_SNAPSHOT_BYTES } from "./mcp-server.mjs";
 import {
   getMagpieSwarmLiveMeta,
@@ -16,11 +16,16 @@ import {
   startMagpieSwarm,
   stopMagpieSwarm
 } from "./swarm-engine.mjs";
-import { loadWorkspaceRules } from "./workspace-rules.mjs";
+import { compileGlobMatcher, loadWorkspaceRules } from "./workspace-rules.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.join(__dirname, "mcp-server.mjs");
 const WORKSPACE_ROOT = path.resolve(__dirname, "..");
+const PLUGIN_MANIFEST = JSON.parse(
+  fs.readFileSync(path.join(WORKSPACE_ROOT, "plugin.json"), "utf8")
+);
+const EXPECTED_VERSION = String(PLUGIN_MANIFEST.version || "").trim();
+assert.ok(EXPECTED_VERSION, "plugin.json must define a non-empty version");
 
 function createMcpTestClient(envOverrides = {}) {
   const child = spawn(process.execPath, [SERVER_PATH], {
@@ -362,7 +367,7 @@ async function runRevisionDeltaPollingTests() {
 }
 
 async function main() {
-  const offline = process.argv.includes("--offline");
+  const offline = process.argv.includes("--offline") || process.argv.includes("--offline-only");
   const tmpDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-bridge-test-"));
   const tmpParityDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-parity-test-"));
   const tmpVisionDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-vision-test-"));
@@ -371,7 +376,9 @@ async function main() {
   const client = createMcpTestClient({ PLUGIN_DATA: tmpDataDir });
 
   try {
-    console.log("1. Testing MCP initialize (v2.1.0 + resources), tools/list schemas, resources/read & silent startup...");
+    console.log(
+      `1. Testing MCP initialize (v${EXPECTED_VERSION} + resources), tools/list schemas, resources/read & silent startup...`
+    );
     assert.equal(fs.existsSync(path.join(WORKSPACE_ROOT, "hooks.json")), false, "hooks.json must not exist");
     assert.equal(
       fs.existsSync(path.join(WORKSPACE_ROOT, "scripts", "session-hook.mjs")),
@@ -382,9 +389,9 @@ async function main() {
     const initRes = await client.request("initialize", {
       protocolVersion: "2025-03-26",
       capabilities: { roots: { listChanged: true } },
-      clientInfo: { name: "antigravity-self-test", version: "2.1.0" }
+      clientInfo: { name: "antigravity-self-test", version: EXPECTED_VERSION }
     });
-    assert.equal(initRes.serverInfo.version, "2.1.0");
+    assert.equal(initRes.serverInfo.version, EXPECTED_VERSION);
     assert.ok(initRes.capabilities?.tools && typeof initRes.capabilities.tools === "object");
     assert.ok(initRes.capabilities?.resources && typeof initRes.capabilities.resources === "object");
     client.notify("notifications/initialized", {});
@@ -473,7 +480,7 @@ async function main() {
     assert.ok(html.includes("<title>Magpie 蜂群看板</title>"), "Swarm UI HTML missing Chinese title");
     assert.ok(!/<script[^>]+src=["']https?:/i.test(html), "Swarm UI HTML must not load external scripts");
     console.log(
-      `   OK -> ${toolsRes.tools.length} tools verified (v2.1.0), ui://magpie/swarm.html ready (${(htmlBytes / 1024).toFixed(1)} KiB)`
+      `   OK -> ${toolsRes.tools.length} tools verified (v${EXPECTED_VERSION}), ui://magpie/swarm.html ready (${(htmlBytes / 1024).toFixed(1)} KiB)`
     );
 
     console.log("1b. Testing revision/delta polling, trim fallback, and snapshot cache invalidation...");
@@ -481,11 +488,6 @@ async function main() {
     console.log(
       "   OK -> unchanged polls (<512B, 0 trims), incremental deltas, 450 KiB trim fallback, disk fallback & cache invalidation verified"
     );
-
-    if (process.argv.includes("--offline-only")) {
-      console.log("\nOFFLINE SELF-TESTS PASSED (--offline-only).");
-      return;
-    }
 
     console.log("2. Testing open_magpie_swarm({}) entrypoint launch & app-only UI tool...");
     const openEmptyRes = await client.request("tools/call", {
@@ -546,7 +548,7 @@ async function main() {
       });
       const askText = askDefault.content[0].text;
       assert.ok(!askDefault.isError, askText);
-      assert.ok(askText.includes("2.1.0"), askText);
+      assert.ok(askText.includes(EXPECTED_VERSION), askText);
       assert.ok(askText.includes("effort=`default`"), askText);
       assert.ok(!askText.includes("tier="), askText);
       console.log("   OK -> agy/* blocked across ask & agent; native default effort & 1x standard tier preserved");
@@ -584,7 +586,127 @@ async function main() {
     assert.equal(badSyn.ok, false);
     assert.ok(badSyn.diagnostic.length > 0, "Expected non-empty syntax diagnostic");
     await fsp.rm(badJsPath, { force: true });
-    console.log("   OK -> Smart 180K sliding compaction & runPostEditSyntaxCheck verified");
+
+    // 4d. compileGlobMatcher matchBasename, brace expansion & caseInsensitive checks
+    const basenameOn = compileGlobMatcher("*.mjs", { matchBasename: true });
+    assert.equal(basenameOn("app.mjs"), true);
+    assert.equal(basenameOn("src/nested/app.mjs"), true);
+    assert.equal(basenameOn("src/nested/app.js"), false);
+
+    const basenameOff = compileGlobMatcher("*.mjs", { matchBasename: false });
+    assert.equal(basenameOff("app.mjs"), true);
+    assert.equal(basenameOff("src/nested/app.mjs"), false);
+
+    const defaultBasename = compileGlobMatcher("*.mjs");
+    assert.equal(defaultBasename("app.mjs"), true);
+    assert.equal(defaultBasename("src/nested/app.mjs"), false);
+
+    const doubleStarBasename = compileGlobMatcher("**", { matchBasename: true });
+    assert.equal(doubleStarBasename("app.mjs"), true);
+    assert.equal(doubleStarBasename("src/nested/app.js"), true);
+
+    const braceBasenameOn = compileGlobMatcher("{*.mjs,src/*.js}", { matchBasename: true });
+    assert.equal(braceBasenameOn("root.mjs"), true);
+    assert.equal(braceBasenameOn("nested/deep.mjs"), true);
+    assert.equal(braceBasenameOn("src/util.js"), true);
+    assert.equal(braceBasenameOn("other/src/util.js"), false);
+    assert.equal(braceBasenameOn("src/sub/util.js"), false);
+
+    const braceBasenameOff = compileGlobMatcher("{*.mjs,src/*.js}", { matchBasename: false });
+    assert.equal(braceBasenameOff("root.mjs"), true);
+    assert.equal(braceBasenameOff("nested/deep.mjs"), false);
+    assert.equal(braceBasenameOff("src/util.js"), true);
+
+    const winCaseInsensitive = compileGlobMatcher("*.mjs", { caseInsensitive: true, matchBasename: true });
+    assert.equal(winCaseInsensitive("SRC/App.MJS"), true);
+    const caseSensitive = compileGlobMatcher("*.mjs", { caseInsensitive: false, matchBasename: true });
+    assert.equal(caseSensitive("SRC/App.MJS"), false);
+
+    const charClassMatcher = compileGlobMatcher("file[0-9].mjs", { matchBasename: true });
+    assert.equal(charClassMatcher("dir/file7.mjs"), true);
+    assert.equal(charClassMatcher("dir/filex.mjs"), false);
+
+    // 4e. searchWorkspaceText fileGlob filtering across js and git-grep engines
+    const tmpGlobSearchDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-glob-search-"));
+    try {
+      runGit(["init"], tmpGlobSearchDir);
+      runGit(["config", "user.email", "selftest@magpie.local"], tmpGlobSearchDir);
+      runGit(["config", "user.name", "Magpie SelfTest"], tmpGlobSearchDir);
+      runGit(["config", "core.autocrlf", "false"], tmpGlobSearchDir);
+      await fsp.mkdir(path.join(tmpGlobSearchDir, "src", "sub"), { recursive: true });
+      await fsp.writeFile(path.join(tmpGlobSearchDir, "root.mjs"), "const FIND_ME = 'root-mjs';\n", "utf8");
+      await fsp.writeFile(path.join(tmpGlobSearchDir, "src", "app.mjs"), "const FIND_ME = 'src-mjs';\n", "utf8");
+      await fsp.writeFile(path.join(tmpGlobSearchDir, "src", "util.js"), "const FIND_ME = 'src-js';\n", "utf8");
+      await fsp.writeFile(path.join(tmpGlobSearchDir, "src", "sub", "deep.js"), "const FIND_ME = 'deep-js';\n", "utf8");
+      await fsp.writeFile(path.join(tmpGlobSearchDir, "notes.txt"), "FIND_ME = 'notes-txt'\n", "utf8");
+      runGit(["add", "."], tmpGlobSearchDir);
+      runGit(["commit", "-m", "init glob search fixtures"], tmpGlobSearchDir);
+
+      for (const engine of ["js", "git-grep"]) {
+        const omittedRes = await searchWorkspaceText({
+          workspaceRoot: tmpGlobSearchDir,
+          query: "FIND_ME",
+          _forceEngine: engine
+        });
+        assert.equal(omittedRes.engine, engine);
+        assert.equal(omittedRes.matchCount, 5, `[${engine}] omitted fileGlob should match all 5 files`);
+
+        for (const emptyGlob of ["", "/", "./"]) {
+          const emptyRes = await searchWorkspaceText({
+            workspaceRoot: tmpGlobSearchDir,
+            query: "FIND_ME",
+            fileGlob: emptyGlob,
+            _forceEngine: engine
+          });
+          assert.equal(emptyRes.engine, engine);
+          assert.equal(
+            emptyRes.matchCount,
+            5,
+            `[${engine}] empty/slash-only fileGlob (${JSON.stringify(emptyGlob)}) should not filter out files`
+          );
+        }
+
+        const slashFreeRes = await searchWorkspaceText({
+          workspaceRoot: tmpGlobSearchDir,
+          query: "FIND_ME",
+          fileGlob: "*.mjs",
+          _forceEngine: engine
+        });
+        assert.equal(slashFreeRes.engine, engine);
+        assert.equal(slashFreeRes.matchCount, 2, `[${engine}] *.mjs should match root.mjs and src/app.mjs`);
+        assert.ok(slashFreeRes.formatted.includes("root.mjs:"));
+        assert.ok(slashFreeRes.formatted.includes("src/app.mjs:"));
+        assert.ok(!slashFreeRes.formatted.includes("src/util.js:"));
+
+        const pathQualifiedRes = await searchWorkspaceText({
+          workspaceRoot: tmpGlobSearchDir,
+          query: "FIND_ME",
+          fileGlob: "src/*.js",
+          _forceEngine: engine
+        });
+        assert.equal(pathQualifiedRes.engine, engine);
+        assert.equal(pathQualifiedRes.matchCount, 1, `[${engine}] src/*.js should match only src/util.js`);
+        assert.ok(pathQualifiedRes.formatted.includes("src/util.js:"));
+        assert.ok(!pathQualifiedRes.formatted.includes("src/sub/deep.js:"));
+
+        const braceQualifiedRes = await searchWorkspaceText({
+          workspaceRoot: tmpGlobSearchDir,
+          query: "FIND_ME",
+          fileGlob: "{*.mjs,src/*.js}",
+          _forceEngine: engine
+        });
+        assert.equal(braceQualifiedRes.engine, engine);
+        assert.equal(braceQualifiedRes.matchCount, 3, `[${engine}] {*.mjs,src/*.js} should match 3 files`);
+        assert.ok(braceQualifiedRes.formatted.includes("root.mjs:"));
+        assert.ok(braceQualifiedRes.formatted.includes("src/app.mjs:"));
+        assert.ok(braceQualifiedRes.formatted.includes("src/util.js:"));
+        assert.ok(!braceQualifiedRes.formatted.includes("src/sub/deep.js:"));
+      }
+    } finally {
+      await fsp.rm(tmpGlobSearchDir, { recursive: true, force: true }).catch(() => {});
+    }
+
+    console.log("   OK -> Smart 180K sliding compaction, runPostEditSyntaxCheck, compileGlobMatcher & searchWorkspaceText verified");
 
     console.log(
       offline
@@ -654,7 +776,7 @@ async function main() {
 
     if (offline) {
       console.log("   OK -> loadWorkspaceRules (AGENTS.md + glob rule) verified; skipping live gateway Steps 5b-8");
-      console.log("\nALL OFFLINE v2.1.0 SELF-TEST CHECKS PASSED!");
+      console.log(`\nALL OFFLINE v${EXPECTED_VERSION} SELF-TEST CHECKS PASSED!`);
       return;
     }
 
@@ -973,7 +1095,9 @@ async function main() {
     assert.ok(mergedBeta.includes("99"), `beta.js not merged:\n${mergedBeta}`);
     console.log(`   OK -> 2 isolated git worktrees edited & cleanly merged in ${wtSec}s`);
 
-    console.log("\nALL 8 v2.1.0 SUBAGENT PARITY, NATIVE PROTOCOLS, SWARM, UI & WORKTREE TESTS PASSED!");
+    console.log(
+      `\nALL 8 v${EXPECTED_VERSION} SUBAGENT PARITY, NATIVE PROTOCOLS, SWARM, UI & WORKTREE TESTS PASSED!`
+    );
   } finally {
     client.close();
     await fsp.rm(tmpDataDir, { recursive: true, force: true }).catch(() => {});

@@ -177,26 +177,26 @@ const SNAPSHOT_TRIM_STAGES = [
   { msgChars: 300, summaryChars: 300, verifyChars: 120, maxBoard: 12, maxFilesRead: 10 }
 ];
 
-function trimSnapshotForPayloadWithMeta(snapshot, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTES) {
-  if (!snapshot || typeof snapshot !== "object") {
-    return { trimmed: snapshot, boardTrimmed: false, fitsBudget: true };
+function trimStructuredPayload(payload, boardKey, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTES) {
+  if (!payload || typeof payload !== "object") {
+    return { trimmed: payload, boardTrimmed: false, fitsBudget: true };
   }
-  const serialized = JSON.stringify(snapshot);
+  const serialized = JSON.stringify(payload);
   if (Buffer.byteLength(serialized, "utf8") <= maxBytes) {
-    return { trimmed: snapshot, boardTrimmed: false, fitsBudget: true };
+    return { trimmed: payload, boardTrimmed: false, fitsBudget: true };
   }
 
-  let trimmed = snapshot;
+  let trimmed = payload;
   let boardTrimmed = false;
   for (const s of SNAPSHOT_TRIM_STAGES) {
-    const rawBoard = Array.isArray(snapshot.board) ? snapshot.board : [];
+    const rawBoard = Array.isArray(payload[boardKey]) ? payload[boardKey] : [];
     boardTrimmed = rawBoard.length > s.maxBoard;
     const slicedBoard = boardTrimmed ? rawBoard.slice(-s.maxBoard) : rawBoard;
-    const rawWorkers = Array.isArray(snapshot.workers) ? snapshot.workers : [];
+    const rawWorkers = Array.isArray(payload.workers) ? payload.workers : [];
 
     trimmed = {
-      ...snapshot,
-      board: slicedBoard.map((m) => ({
+      ...payload,
+      [boardKey]: slicedBoard.map((m) => ({
         ...m,
         text: truncateText(String(m?.text ?? ""), s.msgChars)
       })),
@@ -208,9 +208,9 @@ function trimSnapshotForPayloadWithMeta(snapshot, maxBytes = MAX_STRUCTURED_SNAP
         lastSummary: typeof w?.lastSummary === "string" ? truncateText(w.lastSummary, s.summaryChars) : w?.lastSummary,
         error: typeof w?.error === "string" ? truncateText(w.error, s.summaryChars) : w?.error
       })),
-      ...(Array.isArray(snapshot.worktreeCleanupErrors)
+      ...(Array.isArray(payload.worktreeCleanupErrors)
         ? {
-            worktreeCleanupErrors: snapshot.worktreeCleanupErrors.map((e) =>
+            worktreeCleanupErrors: payload.worktreeCleanupErrors.map((e) =>
               truncateText(String(e ?? ""), s.summaryChars)
             )
           }
@@ -227,6 +227,10 @@ function trimSnapshotForPayloadWithMeta(snapshot, maxBytes = MAX_STRUCTURED_SNAP
     boardTrimmed,
     fitsBudget: Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes
   };
+}
+
+function trimSnapshotForPayloadWithMeta(snapshot, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTES) {
+  return trimStructuredPayload(snapshot, "board", maxBytes);
 }
 
 function trimSnapshotForPayload(snapshot, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTES) {
@@ -234,55 +238,7 @@ function trimSnapshotForPayload(snapshot, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYT
 }
 
 function trimDeltaForPayload(deltaSwarm, maxBytes = MAX_STRUCTURED_SNAPSHOT_BYTES) {
-  if (!deltaSwarm || typeof deltaSwarm !== "object") {
-    return { trimmed: deltaSwarm, boardTrimmed: false, fitsBudget: true };
-  }
-  const serialized = JSON.stringify(deltaSwarm);
-  if (Buffer.byteLength(serialized, "utf8") <= maxBytes) {
-    return { trimmed: deltaSwarm, boardTrimmed: false, fitsBudget: true };
-  }
-
-  let trimmed = deltaSwarm;
-  let boardTrimmed = false;
-  for (const s of SNAPSHOT_TRIM_STAGES) {
-    const rawDelta = Array.isArray(deltaSwarm.boardDelta) ? deltaSwarm.boardDelta : [];
-    boardTrimmed = rawDelta.length > s.maxBoard;
-    const slicedDelta = boardTrimmed ? rawDelta.slice(-s.maxBoard) : rawDelta;
-    const rawWorkers = Array.isArray(deltaSwarm.workers) ? deltaSwarm.workers : [];
-
-    trimmed = {
-      ...deltaSwarm,
-      boardDelta: slicedDelta.map((m) => ({
-        ...m,
-        text: truncateText(String(m?.text ?? ""), s.msgChars)
-      })),
-      workers: rawWorkers.map((w) => ({
-        ...w,
-        task: typeof w?.task === "string" ? truncateText(w.task, s.summaryChars) : w?.task,
-        filesRead: Array.isArray(w?.filesRead) ? w.filesRead.slice(0, s.maxFilesRead) : [],
-        verifyResult: trimVerifyResult(w?.verifyResult, s.verifyChars),
-        lastSummary: typeof w?.lastSummary === "string" ? truncateText(w.lastSummary, s.summaryChars) : w?.lastSummary,
-        error: typeof w?.error === "string" ? truncateText(w.error, s.summaryChars) : w?.error
-      })),
-      ...(Array.isArray(deltaSwarm.worktreeCleanupErrors)
-        ? {
-            worktreeCleanupErrors: deltaSwarm.worktreeCleanupErrors.map((e) =>
-              truncateText(String(e ?? ""), s.summaryChars)
-            )
-          }
-        : {})
-    };
-
-    if (Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes) {
-      return { trimmed, boardTrimmed, fitsBudget: true };
-    }
-  }
-
-  return {
-    trimmed,
-    boardTrimmed,
-    fitsBudget: Buffer.byteLength(JSON.stringify(trimmed), "utf8") <= maxBytes
-  };
+  return trimStructuredPayload(deltaSwarm, "boardDelta", maxBytes);
 }
 
 async function buildGatewaySummary() {

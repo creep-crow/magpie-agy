@@ -13,7 +13,7 @@ import {
   getMagpieSwarmSnapshot,
   getMagpieSwarmDeltaSnapshot
 } from "./swarm-engine.mjs";
-import { createWorkerWorktree } from "./worktree-manager.mjs";
+import { createWorkerWorktree, mergeSwarmWorktrees } from "./worktree-manager.mjs";
 import { MagpieMcpServer } from "./mcp-server.mjs";
 import { runSwarmUiClonePermissionsRegressionTest } from "./ui-a11y-test.mjs";
 
@@ -81,7 +81,7 @@ async function initTempGitRepo(prefix) {
   return { tmpRoot, repoDir, dataDir };
 }
 
-async function createMockGateway({ onCompletionRequest } = {}) {
+async function createMockGateway({ onCompletionRequest, shouldCompleteWorker } = {}) {
   const server = http.createServer((req, res) => {
     if (req.url && req.url.includes("/v1/models")) {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -101,6 +101,47 @@ async function createMockGateway({ onCompletionRequest } = {}) {
     }
     if (typeof onCompletionRequest === "function") {
       onCompletionRequest(req);
+    }
+    if (typeof shouldCompleteWorker === "function") {
+      let body = "";
+      req.setEncoding("utf8");
+      req.on("data", (chunk) => {
+        body += chunk;
+      });
+      req.on("end", () => {
+        let workerName = "unknown";
+        try {
+          const parsed = JSON.parse(body);
+          const sysContent = String((parsed.messages || []).find((m) => m.role === "system")?.content || "");
+          const match = sysContent.match(/You are worker @([^\s,.\n]+)/);
+          if (match) workerName = match[1];
+        } catch {
+          // ignore malformed body
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        if (shouldCompleteWorker(workerName)) {
+          res.end(
+            JSON.stringify({
+              choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "stop" }],
+              usage: { prompt_tokens: 10, completion_tokens: 5 }
+            })
+          );
+          return;
+        }
+        const timer = setTimeout(() => {
+          if (!res.writableEnded) {
+            res.end(
+              JSON.stringify({
+                choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "stop" }],
+                usage: { prompt_tokens: 10, completion_tokens: 5 }
+              })
+            );
+          }
+        }, 30_000);
+        timer.unref?.();
+        req.on("close", () => clearTimeout(timer));
+      });
+      return;
     }
     // Keep completion requests open until aborted by stopMagpieSwarm
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -733,6 +774,297 @@ test("drain timeout returns worktreesCleanedUp=false with descriptive error and 
   } finally {
     releaseSlowWorktree.resolve();
     await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("persisted checkpoints include branch and baseCommit and post-restart mergeMagpieSwarmWorktrees applies committed edits", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-checkpoint-basecommit-");
+  const gateway = await createMockGateway({
+    shouldCompleteWorker: (workerName) => workerName !== "interrupted"
+  });
+
+  try {
+    const baseHead = runGit(["rev-parse", "HEAD"], repoDir).trim();
+
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key"
+    };
+
+    const { swarmId } = await startMagpieSwarm(
+      {
+        title: "Checkpoint BaseCommit Persistence Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: true,
+        workers: [
+          { name: "author", role: "author", task: "Commit feature", isolatedWorktree: true, allowWrite: true },
+          { name: "interrupted", role: "author", task: "In-progress work", isolatedWorktree: true, allowWrite: true },
+          { name: "reader", role: "researcher", task: "Read only", isolatedWorktree: false, allowWrite: false }
+        ]
+      },
+      env
+    );
+
+    const runningSnap = await waitForCondition(async () => {
+      const snap = await getMagpieSwarmSnapshot(swarmId, env);
+      const author = snap?.workers?.find((w) => w.name === "author");
+      const interrupted = snap?.workers?.find((w) => w.name === "interrupted");
+      const reader = snap?.workers?.find((w) => w.name === "reader");
+      if (
+        author?.status === "done" &&
+        reader?.status === "done" &&
+        author?.worktreePath &&
+        interrupted?.worktreePath &&
+        interrupted?.status === "working"
+      ) {
+        return snap;
+      }
+      return null;
+    }, 10_000, "author/reader completion and interrupted worktree creation");
+
+    const runningAuthor = runningSnap.workers.find((w) => w.name === "author");
+    const runningInterrupted = runningSnap.workers.find((w) => w.name === "interrupted");
+    const runningReader = runningSnap.workers.find((w) => w.name === "reader");
+    assert.ok(runningAuthor?.worktreePath && fs.existsSync(runningAuthor.worktreePath));
+    assert.match(String(runningAuthor.branch || ""), /^magpie-swarm\//);
+    assert.equal(runningAuthor.baseCommit, baseHead);
+    assert.ok(runningInterrupted?.worktreePath && fs.existsSync(runningInterrupted.worktreePath));
+    assert.match(String(runningInterrupted.branch || ""), /^magpie-swarm\//);
+    assert.equal(runningInterrupted.baseCommit, baseHead);
+    assert.equal(runningReader?.branch, null);
+    assert.equal(runningReader?.baseCommit, null);
+
+    const deltaPayload = getMagpieSwarmDeltaSnapshot(swarmId, 0, env);
+    const deltaAuthor = deltaPayload?.delta?.workers?.find((w) => w.name === "author");
+    const deltaInterrupted = deltaPayload?.delta?.workers?.find((w) => w.name === "interrupted");
+    const deltaReader = deltaPayload?.delta?.workers?.find((w) => w.name === "reader");
+    assert.equal(deltaAuthor?.branch, runningAuthor.branch);
+    assert.equal(deltaAuthor?.baseCommit, baseHead);
+    assert.equal(deltaInterrupted?.branch, runningInterrupted.branch);
+    assert.equal(deltaInterrupted?.baseCommit, baseHead);
+    assert.equal(deltaReader?.branch, null);
+    assert.equal(deltaReader?.baseCommit, null);
+
+    await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: false });
+
+    const diskPath = path.join(dataDir, "swarms", `${swarmId}.json`);
+    const diskSnap = JSON.parse(await fsp.readFile(diskPath, "utf8"));
+    const diskAuthor = diskSnap.workers.find((w) => w.name === "author");
+    const diskInterrupted = diskSnap.workers.find((w) => w.name === "interrupted");
+    const diskReader = diskSnap.workers.find((w) => w.name === "reader");
+    assert.equal(diskAuthor?.status, "done");
+    assert.equal(diskAuthor?.branch, runningAuthor.branch);
+    assert.equal(diskAuthor?.baseCommit, baseHead);
+    assert.equal(diskInterrupted?.status, "stopped");
+    assert.equal(diskInterrupted?.branch, runningInterrupted.branch);
+    assert.equal(diskInterrupted?.baseCommit, baseHead);
+    assert.equal(diskReader?.branch, null);
+    assert.equal(diskReader?.baseCommit, null);
+
+    // Commit a file inside the completed worker's isolated worktree so git status --porcelain is clean
+    const wtPath = runningAuthor.worktreePath;
+    await fsp.writeFile(path.join(wtPath, "feature.txt"), "committed from isolated worktree\n", "utf8");
+    runGit(["add", "feature.txt"], wtPath);
+    runGit(["commit", "-m", "add feature"], wtPath);
+    assert.equal(runGit(["status", "--porcelain"], wtPath).trim(), "");
+
+    // Also commit a file inside the stopped worker's worktree to verify stopped workers are skipped
+    const stoppedWtPath = runningInterrupted.worktreePath;
+    await fsp.writeFile(path.join(stoppedWtPath, "stopped-partial.txt"), "unfinished work\n", "utf8");
+    runGit(["add", "stopped-partial.txt"], stoppedWtPath);
+    runGit(["commit", "-m", "add unfinished work"], stoppedWtPath);
+
+    // Merge from a fresh Node process (empty activeSwarms) using the persisted disk checkpoint
+    const childScript = `
+      import { pathToFileURL } from "node:url";
+      const mod = await import(pathToFileURL(${JSON.stringify(SWARM_ENGINE_PATH)}).href);
+      const res = await mod.mergeMagpieSwarmWorktrees(${JSON.stringify(swarmId)}, process.env);
+      process.stdout.write(JSON.stringify(res));
+    `;
+    const childOut = execFileSync(process.execPath, ["--input-type=module", "-e", childScript], {
+      env,
+      encoding: "utf8"
+    });
+    const { mergeResult } = JSON.parse(childOut);
+
+    assert.equal(mergeResult.ok, true);
+    assert.deepEqual(mergeResult.mergedWorkers, ["author"]);
+    assert.deepEqual(mergeResult.conflicts, []);
+    assert.deepEqual(mergeResult.filesApplied, ["feature.txt"]);
+    assert.equal(mergeResult.skippedWorkers.length, 1);
+    assert.equal(mergeResult.skippedWorkers[0].name, "interrupted");
+    assert.equal(mergeResult.skippedWorkers[0].status, "stopped");
+    assert.equal(
+      await fsp.readFile(path.join(repoDir, "feature.txt"), "utf8"),
+      "committed from isolated worktree\n"
+    );
+    assert.equal(fs.existsSync(path.join(repoDir, "stopped-partial.txt")), false);
+    assert.equal(fs.existsSync(wtPath), false);
+    assert.equal(fs.existsSync(stoppedWtPath), true);
+  } finally {
+    await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("legacy disk checkpoints without baseCommit still merge committed edits via git merge-base fallback", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-legacy-checkpoint-merge-");
+  const gateway = await createMockGateway({
+    shouldCompleteWorker: () => true
+  });
+
+  try {
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key"
+    };
+
+    const { swarmId, snapshot: finalSnap } = await startMagpieSwarm(
+      {
+        title: "Legacy Checkpoint Merge-Base Fallback Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: false,
+        workers: [{ name: "author", role: "author", task: "Commit legacy feature", isolatedWorktree: true }]
+      },
+      env
+    );
+
+    const author = finalSnap.workers.find((w) => w.name === "author");
+    assert.equal(author?.status, "done");
+    const wtPath = author.worktreePath;
+    assert.ok(wtPath && fs.existsSync(wtPath));
+
+    // Commit work in the isolated worktree and also advance main repo HEAD
+    await fsp.writeFile(path.join(wtPath, "legacy-feature.txt"), "legacy committed content\n", "utf8");
+    runGit(["add", "legacy-feature.txt"], wtPath);
+    runGit(["commit", "-m", "add legacy feature"], wtPath);
+
+    await fsp.writeFile(path.join(repoDir, "main-advance.txt"), "main branch commit\n", "utf8");
+    runGit(["add", "main-advance.txt"], repoDir);
+    runGit(["commit", "-m", "advance main"], repoDir);
+
+    // Simulate a legacy checkpoint written before branch/baseCommit were persisted
+    const diskPath = path.join(dataDir, "swarms", `${swarmId}.json`);
+    const legacySnap = JSON.parse(await fsp.readFile(diskPath, "utf8"));
+    for (const w of legacySnap.workers) {
+      delete w.baseCommit;
+      delete w.branch;
+    }
+    await fsp.writeFile(diskPath, JSON.stringify(legacySnap, null, 2), "utf8");
+
+    // Merge from a fresh Node process (empty activeSwarms)
+    const childScript = `
+      import { pathToFileURL } from "node:url";
+      const mod = await import(pathToFileURL(${JSON.stringify(SWARM_ENGINE_PATH)}).href);
+      const res = await mod.mergeMagpieSwarmWorktrees(${JSON.stringify(swarmId)}, process.env);
+      process.stdout.write(JSON.stringify(res));
+    `;
+    const childOut = execFileSync(process.execPath, ["--input-type=module", "-e", childScript], {
+      env,
+      encoding: "utf8"
+    });
+    const { mergeResult } = JSON.parse(childOut);
+
+    assert.equal(mergeResult.ok, true);
+    assert.deepEqual(mergeResult.mergedWorkers, ["author"]);
+    assert.deepEqual(mergeResult.conflicts, []);
+    assert.deepEqual(mergeResult.filesApplied, ["legacy-feature.txt"]);
+    assert.deepEqual(mergeResult.skippedWorkers, []);
+    assert.equal(
+      await fsp.readFile(path.join(repoDir, "legacy-feature.txt"), "utf8"),
+      "legacy committed content\n"
+    );
+    assert.equal(
+      await fsp.readFile(path.join(repoDir, "main-advance.txt"), "utf8"),
+      "main branch commit\n"
+    );
+    assert.equal(fs.existsSync(wtPath), false);
+  } finally {
+    await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("mergeSwarmWorktrees fails closed with unresolved-base-commit when git merge-base fails on unrelated history", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-orphan-merge-base-");
+
+  try {
+    const wt = await createWorkerWorktree({
+      swarmId: "swarm-orphan-test",
+      workerName: "orphan_worker",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+
+    // Create an orphan history in the worktree so git merge-base fails
+    runGit(["checkout", "--orphan", "orphan-history"], wt.worktreePath);
+    runGit(["rm", "-rf", "."], wt.worktreePath);
+    await fsp.writeFile(path.join(wt.worktreePath, "orphan-committed.txt"), "orphan\n", "utf8");
+    runGit(["add", "orphan-committed.txt"], wt.worktreePath);
+    runGit(["commit", "-m", "orphan commit"], wt.worktreePath);
+
+    // Leave an uncommitted file as well; fail-closed merge should not apply partial edits
+    await fsp.writeFile(path.join(wt.worktreePath, "uncommitted.txt"), "uncommitted\n", "utf8");
+
+    const mergeResult = await mergeSwarmWorktrees({
+      workspaceRoot: repoDir,
+      workers: [
+        {
+          name: "orphan_worker",
+          worktreePath: wt.worktreePath,
+          branch: "orphan-history",
+          baseCommit: null
+        }
+      ]
+    });
+
+    assert.equal(mergeResult.ok, false);
+    assert.deepEqual(mergeResult.mergedWorkers, []);
+    assert.deepEqual(mergeResult.filesApplied, []);
+    assert.ok(
+      mergeResult.conflicts.some(
+        (c) => c.reason === "unresolved-base-commit" && c.workers.includes("orphan_worker")
+      )
+    );
+    assert.equal(fs.existsSync(path.join(repoDir, "uncommitted.txt")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, "orphan-committed.txt")), false);
+    assert.equal(fs.existsSync(wt.worktreePath), true);
+    assert.equal(fs.existsSync(path.join(wt.worktreePath, "orphan-committed.txt")), true);
+
+    // Whitespace-only baseCommit should also fail closed and preserve the worktree
+    const whitespaceMergeResult = await mergeSwarmWorktrees({
+      workspaceRoot: repoDir,
+      workers: [
+        {
+          name: "orphan_worker",
+          worktreePath: wt.worktreePath,
+          branch: "orphan-history",
+          baseCommit: "   "
+        }
+      ]
+    });
+    assert.equal(whitespaceMergeResult.ok, false);
+    assert.deepEqual(whitespaceMergeResult.mergedWorkers, []);
+    assert.deepEqual(whitespaceMergeResult.filesApplied, []);
+    assert.ok(
+      whitespaceMergeResult.conflicts.some(
+        (c) => c.reason === "unresolved-base-commit" && c.workers.includes("orphan_worker")
+      )
+    );
+    assert.equal(fs.existsSync(wt.worktreePath), true);
+    assert.equal(fs.existsSync(path.join(wt.worktreePath, "orphan-committed.txt")), true);
+  } finally {
     await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });

@@ -13,6 +13,10 @@ import {
 } from "./agent-loop.mjs";
 import { loadWorkspaceRules } from "./workspace-rules.mjs";
 import {
+  aggregateUsageSummaries,
+  buildWorkerTokensFromUsage
+} from "./usage-accounting.mjs";
+import {
   cleanupSwarmWorktrees,
   createWorkerWorktree,
   detectGitRepo,
@@ -559,10 +563,7 @@ function buildWorkerSnapshots(runtime) {
     filesRead: [...w.filesRead],
     filesModified: [...w.filesModified],
     verifyResult: w.verifyResult ? { ...w.verifyResult } : null,
-    tokens: {
-      prompt: w.tokens.prompt,
-      completion: w.tokens.completion
-    },
+    tokens: buildWorkerTokensFromUsage(w.tokens),
     lastSummary: w.lastSummary || "",
     error: w.error || null,
     ...(Array.isArray(w.stagingConflicts) && w.stagingConflicts.length > 0
@@ -607,6 +608,7 @@ function buildSnapshot(runtime) {
     : runtime.finalWallTimeMs ?? Date.now() - runtime.startedAtMs;
 
   const workers = buildWorkerSnapshots(runtime);
+  const swarmUsage = aggregateUsageSummaries(workers.map((w) => w.tokens));
 
   return {
     swarmId: runtime.swarmId,
@@ -619,6 +621,8 @@ function buildSnapshot(runtime) {
     createdAt: runtime.createdAt,
     updatedAt: runtime.updatedAt,
     wallTimeMs,
+    usage: swarmUsage,
+    estimatedCostUsd: swarmUsage.estimatedCostUsd,
     board: cloneBoardEntries(runtime.board),
     workers,
     overlappingFiles: computeOverlappingFiles(workers),
@@ -858,10 +862,10 @@ function syncActorStatsToWorker(worker, stats) {
   worker.filesRead = stats.filesRead;
   worker.filesModified = stats.filesModified;
   worker.verifyResult = trimVerifyResult(stats.verifyResult);
-  worker.tokens = {
+  worker.tokens = buildWorkerTokensFromUsage(stats.usage, {
     prompt: stats.totalPromptTokens || 0,
     completion: stats.totalCompletionTokens || 0
-  };
+  });
 }
 
 function isSwarmStopped(runtime) {
@@ -2250,7 +2254,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       filesRead: [],
       filesModified: [],
       verifyResult: null,
-      tokens: { prompt: 0, completion: 0 },
+      tokens: buildWorkerTokensFromUsage(),
       lastSummary: "",
       error: null,
       // Internal runtime-only actor fields (never serialized to snapshot)

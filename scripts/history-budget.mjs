@@ -222,7 +222,8 @@ const DEFAULT_OPTIONAL_METADATA_FIELDS = [
   "filesModified",
   "activatedGlobRules",
   "protocolsUsed",
-  "injectedSeedFiles"
+  "injectedSeedFiles",
+  "usage"
 ];
 
 function shrinkStringFieldToFit(payload, fieldName, maxBytes, suffix = "...") {

@@ -48,5 +48,8 @@ jobs:
       - name: Run Node.js unit test suites
         run: node --test scripts/*.test.mjs
 
+      - name: Run offline cost-quality evaluation harness
+        run: node scripts/cost-quality-eval.mjs
+
       - name: Verify Swarm UI bundle has no drift
         run: node scripts/build-ui.mjs --check

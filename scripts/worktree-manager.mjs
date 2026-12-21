@@ -1,6 +1,7 @@
 import { execFile } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
 import { canonicalizeExistingPath, isSameOrInside } from "./workspace-paths.mjs";
 
@@ -224,20 +225,6 @@ function parsePorcelainZ(stdout) {
 }
 
 /**
- * Parses `git -c core.quotepath=false diff --name-only -z <baseCommit> HEAD` output into a Set<relPath>.
- */
-function parseDiffNameOnlyZ(stdout) {
-  const files = new Set();
-  if (!stdout) return files;
-  for (const token of stdout.split("\0")) {
-    const rel = normalizePosixRel(token);
-    if (!rel || rel === ".git" || rel.startsWith(".git/")) continue;
-    files.add(rel);
-  }
-  return files;
-}
-
-/**
  * Parses `git -c core.quotepath=false diff --name-status -z <baseCommit>` output.
  */
 function parseDiffNameStatusZ(stdout) {
@@ -269,10 +256,24 @@ function parseDiffNameStatusZ(stdout) {
 }
 
 /**
+ * Parses `git -c core.quotepath=false diff --name-only --no-renames -z <base> <head>` output.
+ */
+function parseDiffNameOnlyZ(stdout) {
+  const files = new Set();
+  if (!stdout) return files;
+  for (const entry of stdout.split("\0")) {
+    const filePath = normalizePosixRel(entry);
+    if (!filePath || filePath === ".git" || filePath.startsWith(".git/")) continue;
+    files.add(filePath);
+  }
+  return files;
+}
+
+/**
  * Collects all added/modified/deleted files in a worktree, covering both uncommitted/untracked
  * changes (via `git status --porcelain`) and any commits made ahead of baseCommit.
  */
-async function collectWorktreeChanges(worktreePath, baseCommit = null) {
+async function collectWorktreeChanges(worktreePath, baseCommit = null, { requireBaseCommit = false } = {}) {
   const absWorktree = canonicalizeExistingPath(worktreePath);
   const { stdout: porcelainOut } = await runGit(
     ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
@@ -281,13 +282,35 @@ async function collectWorktreeChanges(worktreePath, baseCommit = null) {
   const statusChanges = parsePorcelainZ(porcelainOut);
 
   let effectiveChanges = statusChanges;
-  if (baseCommit) {
+  let resolvedBaseCommit = null;
+  const trimmedBaseCommit = typeof baseCommit === "string" ? baseCommit.trim() : "";
+
+  if (trimmedBaseCommit) {
+    if (trimmedBaseCommit.startsWith("-")) {
+      return {
+        changes: new Map(),
+        blocked: [{ file: "*", reason: "unresolved-base-commit" }],
+        resolvedBaseCommit: null
+      };
+    }
     try {
+      const { stdout: verifiedBaseOut } = await runGit(
+        ["rev-parse", "--verify", `${trimmedBaseCommit}^{commit}`],
+        absWorktree
+      );
+      resolvedBaseCommit = verifiedBaseOut.trim();
       const { stdout: headOut } = await runGit(["rev-parse", "HEAD"], absWorktree);
       const currentHead = headOut.trim();
-      if (currentHead && currentHead !== baseCommit) {
+      if (!resolvedBaseCommit || !currentHead) {
+        return {
+          changes: new Map(),
+          blocked: [{ file: "*", reason: "unresolved-base-commit" }],
+          resolvedBaseCommit: null
+        };
+      }
+      if (currentHead !== resolvedBaseCommit) {
         const { stdout: diffOut } = await runGit(
-          ["-c", "core.quotepath=false", "diff", "--name-status", "-z", baseCommit],
+          ["-c", "core.quotepath=false", "diff", "--name-status", "-z", resolvedBaseCommit],
           absWorktree
         );
         const diffChanges = parseDiffNameStatusZ(diffOut);
@@ -300,8 +323,18 @@ async function collectWorktreeChanges(worktreePath, baseCommit = null) {
         effectiveChanges = diffChanges;
       }
     } catch {
-      // Fallback to statusChanges
+      return {
+        changes: new Map(),
+        blocked: [{ file: "*", reason: "unresolved-base-commit" }],
+        resolvedBaseCommit: null
+      };
     }
+  } else if (requireBaseCommit) {
+    return {
+      changes: new Map(),
+      blocked: [{ file: "*", reason: "unresolved-base-commit" }],
+      resolvedBaseCommit: null
+    };
   }
 
   // Verify existence consistency and canonical confinement against worktree disk state
@@ -332,7 +365,7 @@ async function collectWorktreeChanges(worktreePath, baseCommit = null) {
       changes.set(item.rel, item.action);
     }
   }
-  return { changes, blocked };
+  return { changes, blocked, resolvedBaseCommit };
 }
 
 /**
@@ -444,9 +477,11 @@ export async function getWorktreeSummary(worktreePath, baseCommit = null) {
 /**
  * Inspects all worker worktrees for modified/added/deleted/untracked files, checks for
  * cross-worker overlaps, dirty main working tree conflicts, HEAD drift since each worker's
- * baseCommit, and path/symlink confinement BEFORE modifying workspaceRoot.
- * Applies changes atomically (all-or-nothing): when any conflict exists, zero files are
- * written to repoRoot and `{ ok: false, mergedWorkers: [], conflicts, filesApplied: [] }` is returned.
+ * resolved baseCommit, and path/symlink confinement BEFORE modifying workspaceRoot.
+ * Applies changes atomically (all-or-nothing): when any preflight conflict exists, zero files
+ * are written to repoRoot and `{ ok: false, mergedWorkers: [], conflicts, filesApplied: [] }`
+ * is returned; if an I/O error occurs mid-apply, all previously written/deleted files and
+ * newly created directories are rolled back before rethrowing.
  */
 export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
   const gitInfo = await detectGitRepo(workspaceRoot);
@@ -457,20 +492,35 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
   }
   const repoRoot = gitInfo.repoRoot;
 
-  // 1. Resolve current HEAD and detect dirty files in main repo working tree BEFORE touching anything
-  let currentHead = null;
-  try {
-    const headRes = await runGit(["rev-parse", "HEAD"], repoRoot);
-    currentHead = headRes.stdout.trim() || null;
-  } catch {
-    currentHead = null;
-  }
-
+  // 1. Detect dirty files and HEAD in main repo working tree BEFORE touching anything
   const mainStatusRes = await runGit(
     ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
     repoRoot
   );
   const mainDirtyFiles = new Set(parsePorcelainZ(mainStatusRes.stdout).keys());
+
+  let mainHead = null;
+  try {
+    const { stdout: mainHeadOut } = await runGit(["rev-parse", "HEAD"], repoRoot);
+    mainHead = mainHeadOut.trim() || null;
+  } catch {
+    mainHead = null;
+  }
+
+  const mainAdvancedCache = new Map();
+  const getMainAdvancedFiles = (baseCommit) => {
+    if (!mainHead || !baseCommit || mainHead === baseCommit) {
+      return Promise.resolve(new Set());
+    }
+    if (!mainAdvancedCache.has(baseCommit)) {
+      const promise = runGit(
+        ["-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "-z", baseCommit, mainHead, "--"],
+        repoRoot
+      ).then(({ stdout }) => parseDiffNameOnlyZ(stdout));
+      mainAdvancedCache.set(baseCommit, promise);
+    }
+    return mainAdvancedCache.get(baseCommit);
+  };
 
   // 2. Collect changes per worker worktree (bounded concurrency, deterministic input order)
   const rawWorkers = Array.isArray(workers) ? workers : [];
@@ -483,68 +533,69 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
       return null;
     }
     const workerName = String(w.name || path.basename(absWt));
-    const baseCommit = typeof w.baseCommit === "string" ? w.baseCommit.trim() : "";
-    const { changes, blocked } = await collectWorktreeChanges(absWt, baseCommit || null);
+
+    let effectiveBaseCommit = typeof w.baseCommit === "string" ? w.baseCommit.trim() : "";
+    if (!effectiveBaseCommit) {
+      try {
+        const { stdout: workerHeadOut } = await runGit(["rev-parse", "HEAD"], absWt);
+        const workerHead = workerHeadOut.trim();
+        if (workerHead) {
+          const { stdout: mergeBaseOut } = await runGit(["merge-base", "HEAD", workerHead], repoRoot);
+          effectiveBaseCommit = mergeBaseOut.trim() || null;
+        }
+      } catch {
+        effectiveBaseCommit = null;
+      }
+    }
+
+    const { changes, blocked, resolvedBaseCommit } = await collectWorktreeChanges(absWt, effectiveBaseCommit, {
+      requireBaseCommit: true
+    });
+
+    let mainAdvancedFiles = new Set();
+    if (resolvedBaseCommit && mainHead && mainHead !== resolvedBaseCommit) {
+      try {
+        mainAdvancedFiles = await getMainAdvancedFiles(resolvedBaseCommit);
+      } catch {
+        return {
+          name: workerName,
+          worktreePath: absWt,
+          branch: w.branch || null,
+          baseCommit: null,
+          changes: new Map(),
+          blocked: [{ file: "*", reason: "unresolved-base-commit" }],
+          mainAdvancedFiles: new Set()
+        };
+      }
+    }
+
     return {
       name: workerName,
       worktreePath: absWt,
       branch: w.branch || null,
-      baseCommit,
+      baseCommit: resolvedBaseCommit,
       changes,
-      blocked
+      blocked,
+      mainAdvancedFiles
     };
   });
 
   const workerEntries = [];
   const fileToEntries = new Map();
-  const distinctBaseCommits = [];
-  const seenBaseCommits = new Set();
 
   for (const entry of collected) {
     if (!entry) continue;
     workerEntries.push(entry);
-    if (entry.baseCommit && !seenBaseCommits.has(entry.baseCommit)) {
-      seenBaseCommits.add(entry.baseCommit);
-      distinctBaseCommits.push(entry.baseCommit);
-    }
     for (const rel of entry.changes.keys()) {
       if (!fileToEntries.has(rel)) fileToEntries.set(rel, []);
       fileToEntries.get(rel).push(entry);
     }
   }
 
-  // 3. Compare each distinct worker baseCommit against current HEAD
-  // Map<baseCommit, Set<string> | null> where null indicates invalid/unresolvable baseCommit
-  const baseCommitToDivergedFiles = new Map();
-  const divergedResults = await mapWithConcurrency(
-    distinctBaseCommits,
-    DEFAULT_WORKTREE_CONCURRENCY,
-    async (baseCommit) => {
-      if (!currentHead || baseCommit.startsWith("-")) {
-        return { baseCommit, divergedFiles: null };
-      }
-      if (baseCommit === currentHead) {
-        return { baseCommit, divergedFiles: new Set() };
-      }
-      try {
-        const { stdout } = await runGit(
-          ["-c", "core.quotepath=false", "diff", "--name-only", "--no-renames", "-z", baseCommit, "HEAD", "--"],
-          repoRoot
-        );
-        return { baseCommit, divergedFiles: parseDiffNameOnlyZ(stdout) };
-      } catch {
-        return { baseCommit, divergedFiles: null };
-      }
-    }
-  );
-  for (const item of divergedResults) {
-    baseCommitToDivergedFiles.set(item.baseCommit, item.divergedFiles);
-  }
-
-  // 4. Preflight ALL conflicts and confinement checks upfront before mutating repoRoot
+  // 3. Preflight ALL conflicts and confinement checks upfront before mutating repoRoot
   const overlapConflicts = [];
   const dirtyMainConflicts = [];
-  const mainDivergedConflicts = [];
+  const mainAdvancedConflicts = [];
   const confinementConflicts = [];
   const singleWorkerCandidates = [];
 
@@ -600,13 +651,10 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
         srcPath = srcCheck.absPath;
       }
 
-      const divergedFiles = entry.baseCommit
-        ? baseCommitToDivergedFiles.get(entry.baseCommit)
-        : null;
-      if (divergedFiles === null || divergedFiles === undefined || divergedFiles.has(rel)) {
+      if (entry.mainAdvancedFiles && entry.mainAdvancedFiles.has(rel)) {
         return {
-          kind: "main-diverged",
-          conflict: { file: rel, reason: "main-diverged", workers: [entry.name] }
+          kind: "main-advanced",
+          conflict: { file: rel, reason: "main-advanced", workers: [entry.name] }
         };
       }
 
@@ -622,8 +670,8 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
 
   const plannedOperations = [];
   for (const res of candidateChecks) {
-    if (res.kind === "main-diverged") {
-      mainDivergedConflicts.push(res.conflict);
+    if (res.kind === "main-advanced") {
+      mainAdvancedConflicts.push(res.conflict);
     } else if (res.kind === "confinement") {
       confinementConflicts.push(res.conflict);
     } else if (res.kind === "apply") {
@@ -644,11 +692,11 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
   const conflicts = [
     ...overlapConflicts,
     ...dirtyMainConflicts,
-    ...mainDivergedConflicts,
+    ...mainAdvancedConflicts,
     ...confinementConflicts
   ];
 
-  // 5. Atomic all-or-nothing gate: abort without mutating repoRoot if any conflict exists
+  // 4. Atomic all-or-nothing gate: abort without mutating repoRoot if any preflight conflict exists
   if (conflicts.length > 0) {
     return {
       ok: false,
@@ -658,19 +706,87 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
     };
   }
 
-  // 6. Apply all validated operations into repoRoot
+  // 5. Apply all validated operations into repoRoot with transactional rollback on mid-apply I/O failure
+  plannedOperations.sort((a, b) => a.rel.localeCompare(b.rel));
   const filesApplied = [];
-  for (const op of plannedOperations) {
-    if (op.action === "deleted") {
-      await fsp.rm(op.destPath, { force: true });
-    } else {
-      await fsp.mkdir(path.dirname(op.destPath), { recursive: true });
-      await fsp.copyFile(op.srcPath, op.destPath);
-    }
-    filesApplied.push(op.rel);
-  }
+  const rollbackEntries = [];
+  let backupDir = null;
+  let backupCounter = 0;
 
-  filesApplied.sort((a, b) => a.localeCompare(b));
+  try {
+    for (const op of plannedOperations) {
+      let prior = null;
+      try {
+        const st = await fsp.lstat(op.destPath);
+        if (st.isFile()) {
+          if (!backupDir) {
+            backupDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-merge-backup-"));
+          }
+          const backupPath = path.join(backupDir, `bak-${backupCounter++}`);
+          await fsp.copyFile(op.destPath, backupPath);
+          prior = { existed: true, destPath: op.destPath, backupPath, mode: st.mode };
+        } else {
+          prior = { existed: true, skipRestore: true, destPath: op.destPath };
+        }
+      } catch (err) {
+        if (err && err.code === "ENOENT") {
+          const createdDirs = [];
+          if (op.action !== "deleted") {
+            let dir = path.dirname(op.destPath);
+            while (dir && dir !== repoRoot && isSameOrInside(dir, repoRoot)) {
+              try {
+                await fsp.access(dir);
+                break;
+              } catch {
+                createdDirs.push(dir);
+                const parent = path.dirname(dir);
+                if (parent === dir) break;
+                dir = parent;
+              }
+            }
+          }
+          prior = { existed: false, destPath: op.destPath, createdDirs };
+        } else {
+          throw err;
+        }
+      }
+
+      if (!prior.skipRestore) {
+        rollbackEntries.push(prior);
+      }
+
+      if (op.action === "deleted") {
+        await fsp.rm(op.destPath, { force: true });
+      } else {
+        await fsp.mkdir(path.dirname(op.destPath), { recursive: true });
+        await fsp.copyFile(op.srcPath, op.destPath);
+      }
+      filesApplied.push(op.rel);
+    }
+  } catch (applyErr) {
+    for (let i = rollbackEntries.length - 1; i >= 0; i--) {
+      const entry = rollbackEntries[i];
+      try {
+        if (entry.existed) {
+          await fsp.mkdir(path.dirname(entry.destPath), { recursive: true });
+          await fsp.copyFile(entry.backupPath, entry.destPath);
+          await fsp.chmod(entry.destPath, entry.mode).catch(() => {});
+        } else {
+          await fsp.rm(entry.destPath, { force: true });
+          for (const dir of entry.createdDirs) {
+            await fsp.rmdir(dir).catch(() => {});
+          }
+        }
+      } catch {
+        // Best-effort restore remaining entries even if one rollback step fails
+      }
+    }
+    throw applyErr;
+  } finally {
+    if (backupDir) {
+      await fsp.rm(backupDir, { recursive: true, force: true }).catch(() => {});
+    }
+  }
 
   return {
     ok: true,

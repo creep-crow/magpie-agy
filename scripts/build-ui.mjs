@@ -3736,10 +3736,14 @@ function renderMergeConflictBannerHtml(sw, mergeObj) {
         reasonLabel = "主工作区存在未提交改动";
         guidance =
           "主工作区中的该文件包含未提交的本地修改，与工作树改动冲突。请先提交、暂存或还原主工作区改动，再点击「重试合并」。";
-      } else if (reason === "main-diverged") {
+      } else if (reason === "main-advanced" || reason === "main-diverged") {
         reasonLabel = "主分支已产生新提交";
         guidance =
-          "自工作树创建后，主分支 HEAD 已提交对该文件的修改（或缺少有效基准提交）。请先对比主工作区与工作树中的改动并手动合并，完成后点击「重试合并」。";
+          "自工作树创建后，主分支 HEAD 已提交对该文件的修改。请先对比主工作区与工作树中的改动并手动合并，完成后点击「重试合并」。";
+      } else if (reason === "unresolved-base-commit") {
+        reasonLabel = "无法解析基准提交";
+        guidance =
+          "无法验证该工作树的基准提交（baseCommit 无效或历史无关），为防止遗漏提交已中止合并。请检查对应工作树分支后手动合并或修复快照。";
       } else if (reason) {
         reasonLabel = reason;
       }
@@ -3749,7 +3753,7 @@ function renderMergeConflictBannerHtml(sw, mergeObj) {
         .join("");
 
       const inspectBtns = [];
-      if (file && file !== "未知文件") {
+      if (file && file !== "未知文件" && file !== "*") {
         inspectBtns.push(
           '<button type="button" class="btn btn-sm" data-action="open-file" data-file-path="' +
             escapeHtml(file) +

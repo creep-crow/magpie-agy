@@ -1,11 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import {
   cleanupSwarmWorktrees,
   createWorkerWorktree,
@@ -890,7 +891,7 @@ test("mergeSwarmWorktrees blocks dangling symlinks and symlinked parent director
   }
 });
 
-test("mergeSwarmWorktrees detects HEAD drift (main-diverged) and aborts atomically without partial writes (Probe P3)", async () => {
+test("mergeSwarmWorktrees detects HEAD drift (main-advanced) and aborts atomically without partial writes (Probe P3)", async () => {
   const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-drift-p3-");
   const worktrees = [];
   try {
@@ -938,7 +939,7 @@ test("mergeSwarmWorktrees detects HEAD drift (main-diverged) and aborts atomical
     assert.deepEqual(res.filesApplied, []);
     assert.deepEqual(res.conflicts, [
       { file: "shared.txt", reason: "worker-overlap", workers: ["w1", "w2"] },
-      { file: "user.txt", reason: "main-diverged", workers: ["w1"] }
+      { file: "user.txt", reason: "main-advanced", workers: ["w1"] }
     ]);
 
     // Committed user.txt must remain intact, and disjoint files must NOT be written
@@ -955,54 +956,51 @@ test("mergeSwarmWorktrees detects HEAD drift (main-diverged) and aborts atomical
   }
 });
 
-test("mergeSwarmWorktrees flags all modified files as main-diverged when baseCommit is missing or invalid", async () => {
-  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-badbase-");
+test("mergeSwarmWorktrees rolls back all prior file writes, deletes, and created dirs on mid-apply I/O failure", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-rollback-");
   const worktrees = [];
   try {
-    await fsp.writeFile(path.join(repoDir, "a.txt"), "base-a\n", "utf8");
-    await fsp.writeFile(path.join(repoDir, "b.txt"), "base-b\n", "utf8");
+    await fsp.writeFile(path.join(repoDir, "a.txt"), "original-a\n", "utf8");
+    await fsp.writeFile(path.join(repoDir, "b.txt"), "original-b\n", "utf8");
+    await fsp.mkdir(path.join(repoDir, "z-dir"), { recursive: true });
+    await fsp.writeFile(path.join(repoDir, "z-dir", "placeholder.txt"), "keep-me\n", "utf8");
     runGitSync(["add", "."], repoDir);
     runGitSync(["commit", "-m", "initial"], repoDir);
 
-    const wtMissing = await createWorkerWorktree({
-      swarmId: "swarm-badbase",
-      workerName: "w-missing",
+    const wt = await createWorkerWorktree({
+      swarmId: "swarm-rollback",
+      workerName: "w1",
       workspaceRoot: repoDir,
       dataDir
     });
-    const wtInvalid = await createWorkerWorktree({
-      swarmId: "swarm-badbase",
-      workerName: "w-invalid",
-      workspaceRoot: repoDir,
-      dataDir
-    });
-    worktrees.push(wtMissing, wtInvalid);
+    worktrees.push(wt);
 
-    await fsp.writeFile(path.join(wtMissing.worktreePath, "a.txt"), "worker-a\n", "utf8");
-    await fsp.writeFile(path.join(wtInvalid.worktreePath, "b.txt"), "worker-b\n", "utf8");
+    // Worker modifies a.txt, deletes b.txt, adds newdir/nested/c.txt, and replaces directory z-dir with a regular file.
+    // Because plannedOperations are sorted by path, a.txt, b.txt, and newdir/nested/c.txt are applied BEFORE z-dir,
+    // where copyFile(src, repoDir/z-dir) fails deterministically with EISDIR (even as root).
+    await fsp.writeFile(path.join(wt.worktreePath, "a.txt"), "worker-modified-a\n", "utf8");
+    await fsp.rm(path.join(wt.worktreePath, "b.txt"));
+    await fsp.mkdir(path.join(wt.worktreePath, "newdir", "nested"), { recursive: true });
+    await fsp.writeFile(path.join(wt.worktreePath, "newdir", "nested", "c.txt"), "worker-new-c\n", "utf8");
+    await fsp.rm(path.join(wt.worktreePath, "z-dir"), { recursive: true, force: true });
+    await fsp.writeFile(path.join(wt.worktreePath, "z-dir"), "worker-file-replacing-dir\n", "utf8");
 
-    const res = await mergeSwarmWorktrees({
-      workspaceRoot: repoDir,
-      workers: [
-        { name: "w-missing", worktreePath: wtMissing.worktreePath, branch: wtMissing.branch, baseCommit: null },
-        {
-          name: "w-invalid",
-          worktreePath: wtInvalid.worktreePath,
-          branch: wtInvalid.branch,
-          baseCommit: "0000000000000000000000000000000000000000"
-        }
-      ]
-    });
+    await assert.rejects(
+      () =>
+        mergeSwarmWorktrees({
+          workspaceRoot: repoDir,
+          workers: [{ name: "w1", worktreePath: wt.worktreePath, branch: wt.branch, baseCommit: wt.baseCommit }]
+        }),
+      (err) => err && (err.code === "EISDIR" || err.code === "EPERM" || err.code === "EACCES")
+    );
 
-    assert.equal(res.ok, false);
-    assert.deepEqual(res.mergedWorkers, []);
-    assert.deepEqual(res.filesApplied, []);
-    assert.deepEqual(res.conflicts, [
-      { file: "a.txt", reason: "main-diverged", workers: ["w-missing"] },
-      { file: "b.txt", reason: "main-diverged", workers: ["w-invalid"] }
-    ]);
-    assert.equal(await fsp.readFile(path.join(repoDir, "a.txt"), "utf8"), "base-a\n");
-    assert.equal(await fsp.readFile(path.join(repoDir, "b.txt"), "utf8"), "base-b\n");
+    // All mutations prior to the I/O failure must be completely rolled back
+    assert.equal(await fsp.readFile(path.join(repoDir, "a.txt"), "utf8"), "original-a\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "b.txt"), "utf8"), "original-b\n");
+    assert.equal(fs.existsSync(path.join(repoDir, "newdir", "nested", "c.txt")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, "newdir")), false);
+    assert.equal(await fsp.readFile(path.join(repoDir, "z-dir", "placeholder.txt"), "utf8"), "keep-me\n");
+    assert.equal(runGitSync(["status", "--porcelain"], repoDir), "");
   } finally {
     if (worktrees.length > 0) {
       await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
@@ -1073,7 +1071,7 @@ test("mergeMagpieSwarmWorktrees preserves all worktrees on conflict and succeeds
     assert.deepEqual(first.mergeResult.filesApplied, []);
     assert.deepEqual(first.mergeResult.conflicts, [
       { file: "shared.txt", reason: "worker-overlap", workers: ["w1", "w2"] },
-      { file: "user.txt", reason: "main-diverged", workers: ["w1"] }
+      { file: "user.txt", reason: "main-advanced", workers: ["w1"] }
     ]);
 
     assert.equal(await fsp.readFile(path.join(repoDir, "user.txt"), "utf8"), "user-committed\n");
@@ -1113,6 +1111,391 @@ test("mergeMagpieSwarmWorktrees preserves all worktrees on conflict and succeeds
       await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees: worktreesToCleanup }).catch(() => {});
     }
     await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+const SWARM_ENGINE_PATH = path.join(path.dirname(fileURLToPath(import.meta.url)), "swarm-engine.mjs");
+
+function runColdMergeInFreshProcess(swarmId, env) {
+  const childScript = `
+    import { pathToFileURL } from "node:url";
+    const mod = await import(pathToFileURL(${JSON.stringify(SWARM_ENGINE_PATH)}).href);
+    const res = await mod.mergeMagpieSwarmWorktrees(${JSON.stringify(swarmId)}, process.env);
+    process.stdout.write(JSON.stringify(res));
+  `;
+  const out = execFileSync(process.execPath, ["--input-type=module", "-e", childScript], {
+    env,
+    encoding: "utf8"
+  });
+  return JSON.parse(out);
+}
+
+test("persisted swarm snapshot stores baseCommit and branch and cold-start merge applies committed worktree edits", async () => {
+  const gateway = await startMockGateway();
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-persist-");
+  const worktreesToCleanup = [];
+
+  try {
+    await fsp.writeFile(path.join(repoDir, "app.js"), "export const v = 1;\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial"], repoDir);
+    const initialHead = runGitSync(["rev-parse", "HEAD"], repoDir);
+
+    const env = { ...process.env, PLUGIN_DATA: dataDir };
+    const cfgOverrides = { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" };
+
+    const started = await startMagpieSwarm(
+      {
+        title: "Persist BaseCommit Test",
+        model: "mock/test-model",
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        allowWrite: true,
+        isolatedWorktree: true,
+        autoMergeWorktrees: false,
+        configOverrides: cfgOverrides,
+        workers: [{ name: "coder", task: "Update app.js and add feature.js" }]
+      },
+      env
+    );
+
+    assert.equal(started.snapshot.status, "completed");
+    const swarmId = started.swarmId;
+    const snapFile = path.join(dataDir, "swarms", `${swarmId}.json`);
+    const diskSnap = JSON.parse(await fsp.readFile(snapFile, "utf8"));
+    const diskWorker = diskSnap.workers.find((w) => w.name === "coder");
+
+    assert.ok(diskWorker, "Expected worker entry in persisted snapshot");
+    assert.equal(diskWorker.baseCommit, initialHead, "Persisted snapshot must include worker baseCommit");
+    assert.ok(
+      typeof diskWorker.branch === "string" && diskWorker.branch.startsWith("magpie-swarm/"),
+      `Persisted snapshot must include magpie-swarm/* branch, got ${diskWorker.branch}`
+    );
+    assert.ok(diskWorker.worktreePath && fs.existsSync(diskWorker.worktreePath));
+    worktreesToCleanup.push({ worktreePath: diskWorker.worktreePath, branch: diskWorker.branch });
+
+    // Commit edits inside the worker worktree
+    await fsp.writeFile(path.join(diskWorker.worktreePath, "app.js"), "export const v = 2;\n", "utf8");
+    await fsp.writeFile(path.join(diskWorker.worktreePath, "feature.js"), "export const f = true;\n", "utf8");
+    runGitSync(["add", "app.js", "feature.js"], diskWorker.worktreePath);
+    runGitSync(["commit", "-m", "worker feature commit"], diskWorker.worktreePath);
+
+    // Simulate process restart with empty activeSwarms
+    const { mergeResult } = runColdMergeInFreshProcess(swarmId, env);
+
+    assert.equal(mergeResult.ok, true);
+    assert.deepEqual(mergeResult.conflicts, []);
+    assert.deepEqual(mergeResult.mergedWorkers, ["coder"]);
+    assert.deepEqual(mergeResult.filesApplied, ["app.js", "feature.js"]);
+    assert.equal(await fsp.readFile(path.join(repoDir, "app.js"), "utf8"), "export const v = 2;\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "feature.js"), "utf8"), "export const f = true;\n");
+
+    // Merged worktree and branch must be cleaned up
+    assert.equal(fs.existsSync(diskWorker.worktreePath), false);
+    assert.equal(runGitSync(["branch", "--list", "magpie-swarm/*"], repoDir), "");
+    worktreesToCleanup.length = 0;
+  } finally {
+    if (worktreesToCleanup.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees: worktreesToCleanup }).catch(() => {});
+    }
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("cold-start merge recovers committed worktree edits from legacy snapshot missing baseCommit and branch via git merge-base", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-legacy-");
+  let wt = null;
+
+  try {
+    await fsp.writeFile(path.join(repoDir, "app.js"), "export const v = 1;\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial"], repoDir);
+
+    const swarmId = "swarm-legacy-cold";
+    wt = await createWorkerWorktree({
+      swarmId,
+      workerName: "legacy-worker",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+
+    await fsp.writeFile(path.join(wt.worktreePath, "app.js"), "export const v = 2;\n", "utf8");
+    await fsp.writeFile(path.join(wt.worktreePath, "feature.js"), "export const f = 42;\n", "utf8");
+    runGitSync(["add", "app.js", "feature.js"], wt.worktreePath);
+    runGitSync(["commit", "-m", "legacy worker commit"], wt.worktreePath);
+
+    // Write a legacy snapshot that omits baseCommit and branch
+    await fsp.mkdir(path.join(dataDir, "swarms"), { recursive: true });
+    const legacySnapshot = {
+      swarmId,
+      title: "Legacy Snapshot",
+      status: "completed",
+      revision: 1,
+      workspaceRoot: repoDir,
+      createdAt: new Date().toISOString(),
+      updatedAt: new Date().toISOString(),
+      board: [],
+      workers: [
+        {
+          name: "legacy-worker",
+          isolatedWorktree: true,
+          worktreePath: wt.worktreePath,
+          status: "done"
+        }
+      ]
+    };
+    await fsp.writeFile(
+      path.join(dataDir, "swarms", `${swarmId}.json`),
+      JSON.stringify(legacySnapshot, null, 2),
+      "utf8"
+    );
+
+    const env = { ...process.env, PLUGIN_DATA: dataDir };
+    const { mergeResult } = runColdMergeInFreshProcess(swarmId, env);
+
+    assert.equal(mergeResult.ok, true);
+    assert.deepEqual(mergeResult.conflicts, []);
+    assert.deepEqual(mergeResult.mergedWorkers, ["legacy-worker"]);
+    assert.deepEqual(mergeResult.filesApplied, ["app.js", "feature.js"]);
+    assert.equal(await fsp.readFile(path.join(repoDir, "app.js"), "utf8"), "export const v = 2;\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "feature.js"), "utf8"), "export const f = 42;\n");
+    assert.equal(fs.existsSync(wt.worktreePath), false);
+    assert.equal(runGitSync(["branch", "--list", "magpie-swarm/*"], repoDir), "");
+    wt = null;
+  } finally {
+    if (wt) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees: [wt] }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("cold-start merge fails closed with unresolved-base-commit and preserves worktree and branch when baseCommit is invalid or history is unrelated", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-unresolved-");
+  const worktreesToCleanup = [];
+
+  try {
+    await fsp.writeFile(path.join(repoDir, "app.js"), "export const v = 1;\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial"], repoDir);
+
+    await fsp.mkdir(path.join(dataDir, "swarms"), { recursive: true });
+    const env = { ...process.env, PLUGIN_DATA: dataDir };
+
+    // Case 1: Invalid explicit baseCommit
+    const swarmInvalid = "swarm-invalid-base";
+    const wtInvalid = await createWorkerWorktree({
+      swarmId: swarmInvalid,
+      workerName: "w-invalid",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    worktreesToCleanup.push(wtInvalid);
+    await fsp.writeFile(path.join(wtInvalid.worktreePath, "app.js"), "export const v = 99;\n", "utf8");
+    runGitSync(["add", "app.js"], wtInvalid.worktreePath);
+    runGitSync(["commit", "-m", "worker commit"], wtInvalid.worktreePath);
+
+    await fsp.writeFile(
+      path.join(dataDir, "swarms", `${swarmInvalid}.json`),
+      JSON.stringify({
+        swarmId: swarmInvalid,
+        status: "completed",
+        revision: 1,
+        workspaceRoot: repoDir,
+        board: [],
+        workers: [
+          {
+            name: "w-invalid",
+            isolatedWorktree: true,
+            worktreePath: wtInvalid.worktreePath,
+            branch: wtInvalid.branch,
+            baseCommit: "0000000000000000000000000000000000000000"
+          }
+        ]
+      }),
+      "utf8"
+    );
+
+    const resInvalid = runColdMergeInFreshProcess(swarmInvalid, env);
+    assert.equal(resInvalid.mergeResult.ok, false);
+    assert.deepEqual(resInvalid.mergeResult.mergedWorkers, []);
+    assert.deepEqual(resInvalid.mergeResult.filesApplied, []);
+    assert.ok(
+      resInvalid.mergeResult.conflicts.some(
+        (c) => c.reason === "unresolved-base-commit" && c.workers.includes("w-invalid")
+      ),
+      `Expected unresolved-base-commit conflict, got ${JSON.stringify(resInvalid.mergeResult.conflicts)}`
+    );
+    assert.equal(await fsp.readFile(path.join(repoDir, "app.js"), "utf8"), "export const v = 1;\n");
+    assert.equal(fs.existsSync(wtInvalid.worktreePath), true, "Worktree must remain on disk on unresolved-base-commit");
+    assert.ok(
+      runGitSync(["branch", "--list", wtInvalid.branch], repoDir).includes(wtInvalid.branch),
+      "Branch must remain intact on unresolved-base-commit"
+    );
+
+    // Case 2: Missing baseCommit and unrelated orphan history so git merge-base fails
+    const swarmOrphan = "swarm-orphan-base";
+    const wtOrphan = await createWorkerWorktree({
+      swarmId: swarmOrphan,
+      workerName: "w-orphan",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    worktreesToCleanup.push(wtOrphan);
+    runGitSync(["checkout", "--orphan", "temp-orphan-branch"], wtOrphan.worktreePath);
+    await fsp.writeFile(path.join(wtOrphan.worktreePath, "orphan.js"), "export const o = 1;\n", "utf8");
+    runGitSync(["add", "orphan.js"], wtOrphan.worktreePath);
+    runGitSync(["commit", "-m", "orphan commit"], wtOrphan.worktreePath);
+    runGitSync(["branch", "-f", wtOrphan.branch, "HEAD"], wtOrphan.worktreePath);
+    runGitSync(["checkout", wtOrphan.branch], wtOrphan.worktreePath);
+    runGitSync(["branch", "-D", "temp-orphan-branch"], wtOrphan.worktreePath);
+
+    await fsp.writeFile(
+      path.join(dataDir, "swarms", `${swarmOrphan}.json`),
+      JSON.stringify({
+        swarmId: swarmOrphan,
+        status: "completed",
+        revision: 1,
+        workspaceRoot: repoDir,
+        board: [],
+        workers: [
+          {
+            name: "w-orphan",
+            isolatedWorktree: true,
+            worktreePath: wtOrphan.worktreePath,
+            branch: wtOrphan.branch
+          }
+        ]
+      }),
+      "utf8"
+    );
+
+    const resOrphan = runColdMergeInFreshProcess(swarmOrphan, env);
+    assert.equal(resOrphan.mergeResult.ok, false);
+    assert.deepEqual(resOrphan.mergeResult.mergedWorkers, []);
+    assert.deepEqual(resOrphan.mergeResult.filesApplied, []);
+    assert.ok(
+      resOrphan.mergeResult.conflicts.some(
+        (c) => c.reason === "unresolved-base-commit" && c.workers.includes("w-orphan")
+      ),
+      `Expected unresolved-base-commit conflict for orphan history, got ${JSON.stringify(resOrphan.mergeResult.conflicts)}`
+    );
+    assert.equal(fs.existsSync(path.join(repoDir, "orphan.js")), false);
+    assert.equal(fs.existsSync(wtOrphan.worktreePath), true, "Orphan worktree must remain on disk");
+    assert.ok(
+      runGitSync(["branch", "--list", wtOrphan.branch], repoDir).includes(wtOrphan.branch),
+      "Orphan branch must remain intact"
+    );
+  } finally {
+    if (worktreesToCleanup.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees: worktreesToCleanup }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("merge reports main-advanced conflict atomically without partial writes and preserves all worktrees", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-main-advanced-");
+  const worktreesToCleanup = [];
+
+  try {
+    await fsp.writeFile(path.join(repoDir, "app.js"), "export const v = 1;\n", "utf8");
+    await fsp.writeFile(path.join(repoDir, "untouched.js"), "export const u = 1;\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "initial"], repoDir);
+
+    const swarmId = "swarm-main-adv";
+    const wtConflict = await createWorkerWorktree({
+      swarmId,
+      workerName: "w-conflict",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    worktreesToCleanup.push(wtConflict);
+
+    const wtClean = await createWorkerWorktree({
+      swarmId,
+      workerName: "w-clean",
+      workspaceRoot: repoDir,
+      dataDir
+    });
+    worktreesToCleanup.push(wtClean);
+
+    // w-conflict edits app.js (will conflict with main) and feature.js (non-conflicting)
+    await fsp.writeFile(path.join(wtConflict.worktreePath, "app.js"), "export const v = 2;\n", "utf8");
+    await fsp.writeFile(path.join(wtConflict.worktreePath, "feature.js"), "export const f = true;\n", "utf8");
+    runGitSync(["add", "app.js", "feature.js"], wtConflict.worktreePath);
+    runGitSync(["commit", "-m", "worker conflict edits"], wtConflict.worktreePath);
+
+    // w-clean edits untouched.js (not modified on main)
+    await fsp.writeFile(path.join(wtClean.worktreePath, "untouched.js"), "export const u = 2;\n", "utf8");
+    runGitSync(["add", "untouched.js"], wtClean.worktreePath);
+    runGitSync(["commit", "-m", "worker clean edits"], wtClean.worktreePath);
+
+    // Advance main with a newer commit touching app.js
+    await fsp.writeFile(path.join(repoDir, "app.js"), "export const v = 3;\n", "utf8");
+    runGitSync(["add", "app.js"], repoDir);
+    runGitSync(["commit", "-m", "main advanced app.js"], repoDir);
+
+    await fsp.mkdir(path.join(dataDir, "swarms"), { recursive: true });
+    await fsp.writeFile(
+      path.join(dataDir, "swarms", `${swarmId}.json`),
+      JSON.stringify({
+        swarmId,
+        status: "completed",
+        revision: 1,
+        workspaceRoot: repoDir,
+        board: [],
+        workers: [
+          {
+            name: "w-conflict",
+            isolatedWorktree: true,
+            worktreePath: wtConflict.worktreePath,
+            branch: wtConflict.branch,
+            baseCommit: wtConflict.baseCommit
+          },
+          {
+            name: "w-clean",
+            isolatedWorktree: true,
+            worktreePath: wtClean.worktreePath,
+            branch: wtClean.branch,
+            baseCommit: wtClean.baseCommit
+          }
+        ]
+      }),
+      "utf8"
+    );
+
+    const env = { ...process.env, PLUGIN_DATA: dataDir };
+    const { mergeResult } = runColdMergeInFreshProcess(swarmId, env);
+
+    assert.equal(mergeResult.ok, false);
+    assert.deepEqual(mergeResult.mergedWorkers, []);
+    assert.deepEqual(mergeResult.filesApplied, []);
+    assert.deepEqual(mergeResult.conflicts, [
+      { file: "app.js", reason: "main-advanced", workers: ["w-conflict"] }
+    ]);
+
+    // Main's newer commit on app.js must not be overwritten, and zero files are applied atomically
+    assert.equal(await fsp.readFile(path.join(repoDir, "app.js"), "utf8"), "export const v = 3;\n");
+    assert.equal(fs.existsSync(path.join(repoDir, "feature.js")), false);
+    assert.equal(await fsp.readFile(path.join(repoDir, "untouched.js"), "utf8"), "export const u = 1;\n");
+
+    // Both worktrees and branches remain intact for clean retry
+    assert.equal(fs.existsSync(wtClean.worktreePath), true);
+    assert.ok(runGitSync(["branch", "--list", wtClean.branch], repoDir).includes(wtClean.branch));
+    assert.equal(fs.existsSync(wtConflict.worktreePath), true);
+    assert.ok(runGitSync(["branch", "--list", wtConflict.branch], repoDir).includes(wtConflict.branch));
+  } finally {
+    if (worktreesToCleanup.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees: worktreesToCleanup }).catch(() => {});
+    }
     await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
   }

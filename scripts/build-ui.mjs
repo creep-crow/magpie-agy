@@ -9,6 +9,7 @@
  * Usage:
  *   node scripts/build-ui.mjs           # build (reuses temp cache if present)
  *   node scripts/build-ui.mjs --clean   # wipe temp cache and reinstall before building
+ *   node scripts/build-ui.mjs --check   # build in memory and fail if assets/swarm-ui.html differs
  */
 
 import fs from "node:fs";
@@ -26,8 +27,8 @@ const BUILD_DIR = path.join(os.tmpdir(), "magpie-agy-ui-build");
 const MAX_HTML_BYTES = 1024 * 1024; // 1 MiB strict budget (host resource limit is 10 MiB)
 
 const REQUIRED_PACKAGES = [
-  "@modelcontextprotocol/ext-apps",
-  "esbuild",
+  "@modelcontextprotocol/ext-apps@2.2.0",
+  "esbuild@0.28.2",
 ];
 
 // =============================================================================
@@ -3732,33 +3733,47 @@ function ensureBuildDirOutsideRepo() {
   }
 }
 
+function parsePinnedPackage(spec) {
+  const at = spec.lastIndexOf("@");
+  if (at <= 0 || at === spec.length - 1) {
+    throw new Error(`Expected pinned package spec "name@version", got: ${spec}`);
+  }
+  return { name: spec.slice(0, at), version: spec.slice(at + 1) };
+}
+
 function hasInstalledDeps(dir) {
-  return (
-    fs.existsSync(path.join(dir, "node_modules", "@modelcontextprotocol", "ext-apps", "package.json")) &&
-    fs.existsSync(path.join(dir, "node_modules", "esbuild", "lib", "main.js"))
-  );
+  for (const spec of REQUIRED_PACKAGES) {
+    const { name, version } = parsePinnedPackage(spec);
+    const pkgJsonPath = path.join(dir, "node_modules", ...name.split("/"), "package.json");
+    if (!fs.existsSync(pkgJsonPath)) return false;
+    try {
+      const pkg = JSON.parse(fs.readFileSync(pkgJsonPath, "utf8"));
+      if (pkg.version !== version) return false;
+    } catch {
+      return false;
+    }
+  }
+  return fs.existsSync(path.join(dir, "node_modules", "esbuild", "lib", "main.js"));
 }
 
 async function ensureDependencies(clean) {
   ensureBuildDirOutsideRepo();
-  if (clean && fs.existsSync(BUILD_DIR)) {
+  if (!clean && hasInstalledDeps(BUILD_DIR)) {
+    console.log(`[build-ui] Reusing cached build deps in ${BUILD_DIR}`);
+    return;
+  }
+
+  if (fs.existsSync(BUILD_DIR)) {
     await fsp.rm(BUILD_DIR, { recursive: true, force: true });
   }
   await fsp.mkdir(BUILD_DIR, { recursive: true });
 
   const pkgPath = path.join(BUILD_DIR, "package.json");
-  if (!fs.existsSync(pkgPath)) {
-    await fsp.writeFile(
-      pkgPath,
-      JSON.stringify({ name: "magpie-swarm-ui-builder", private: true, type: "module" }, null, 2),
-      "utf8"
-    );
-  }
-
-  if (!clean && hasInstalledDeps(BUILD_DIR)) {
-    console.log(`[build-ui] Reusing cached build deps in ${BUILD_DIR}`);
-    return;
-  }
+  await fsp.writeFile(
+    pkgPath,
+    JSON.stringify({ name: "magpie-swarm-ui-builder", private: true, type: "module" }, null, 2),
+    "utf8"
+  );
 
   console.log(`[build-ui] Installing ${REQUIRED_PACKAGES.join(", ")} in ${BUILD_DIR}...`);
   const isWin = process.platform === "win32";
@@ -3766,12 +3781,12 @@ async function ensureDependencies(clean) {
   const result = isWin
     ? spawnSync(
         "cmd.exe",
-        ["/d", "/s", "/c", `npm.cmd install --no-audit --no-fund ${REQUIRED_PACKAGES.join(" ")}`],
+        ["/d", "/s", "/c", `npm.cmd install --no-audit --no-fund --save-exact ${REQUIRED_PACKAGES.join(" ")}`],
         { cwd: BUILD_DIR, stdio: "inherit" }
       )
     : spawnSync(
         "npm",
-        ["install", "--no-audit", "--no-fund", ...REQUIRED_PACKAGES],
+        ["install", "--no-audit", "--no-fund", "--save-exact", ...REQUIRED_PACKAGES],
         { cwd: BUILD_DIR, stdio: "inherit" }
       );
 
@@ -3851,6 +3866,7 @@ function verifyBuiltHtml(html) {
 
 async function main() {
   const clean = process.argv.includes("--clean");
+  const check = process.argv.includes("--check");
   await ensureDependencies(clean);
 
   const entryPath = path.join(BUILD_DIR, "swarm-ui-entry.mjs");
@@ -3879,11 +3895,30 @@ async function main() {
   const html = buildHtmlDocument(APP_CSS, bundledJs);
   const bytes = verifyBuiltHtml(html);
 
+  const kib = (bytes / 1024).toFixed(1);
+  const pct = ((bytes / MAX_HTML_BYTES) * 100).toFixed(1);
+
+  if (check) {
+    if (!fs.existsSync(OUTPUT_HTML)) {
+      console.error(`[build-ui] Drift detected: ${OUTPUT_HTML} does not exist. Run \`node scripts/build-ui.mjs\` to generate it.`);
+      process.exit(1);
+    }
+    const committed = await fsp.readFile(OUTPUT_HTML);
+    const built = Buffer.from(html, "utf8");
+    if (!built.equals(committed)) {
+      console.error(
+        `[build-ui] Drift detected: ${OUTPUT_HTML} does not match deterministic build output (committed: ${committed.length} bytes, built: ${built.length} bytes). Run \`node scripts/build-ui.mjs\` to update.`
+      );
+      process.exit(1);
+    }
+    console.log(`[build-ui] OK: ${OUTPUT_HTML} is up to date (${bytes} bytes, ${kib} KiB, ${pct}% of 1 MiB limit).`);
+    console.log("[build-ui] Checks passed: 0 external URLs, 0 repo node_modules/package.json.");
+    return;
+  }
+
   await fsp.mkdir(path.dirname(OUTPUT_HTML), { recursive: true });
   await fsp.writeFile(OUTPUT_HTML, html, "utf8");
 
-  const kib = (bytes / 1024).toFixed(1);
-  const pct = ((bytes / MAX_HTML_BYTES) * 100).toFixed(1);
   console.log(`[build-ui] Built ${OUTPUT_HTML}`);
   console.log(`[build-ui] Size: ${bytes} bytes (${kib} KiB, ${pct}% of 1 MiB limit)`);
   console.log("[build-ui] Checks passed: 0 external URLs, 0 repo node_modules/package.json.");

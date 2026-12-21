@@ -1,7 +1,7 @@
 import fs from "node:fs";
-import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { readJsonFileWithRecoverySync, updateJsonFileLocked } from "./json-store.mjs";
 
 export const DEFAULT_TOS_BLOCKED_PROVIDERS = [
   "agy",
@@ -40,12 +40,28 @@ export const DEFAULT_CONFIG = {
   aliases: DEFAULT_ALIASES
 };
 
-// Mtime-keyed config cache so hot-path calls avoid synchronous disk reads + JSON.parse
+// Mtime/size/ino-keyed config cache so hot-path calls avoid synchronous disk reads + JSON.parse
 let cachedCfgFile = {
   path: "",
   mtimeMs: -1,
+  size: -1,
+  ino: -1,
   data: {}
 };
+
+function isValidConfigObject(val) {
+  return val !== null && typeof val === "object" && !Array.isArray(val);
+}
+
+function clearConfigCache() {
+  cachedCfgFile = {
+    path: "",
+    mtimeMs: -1,
+    size: -1,
+    ino: -1,
+    data: {}
+  };
+}
 
 export function resolveDataDir(env = process.env) {
   const pluginData = env.PLUGIN_DATA?.trim();
@@ -175,18 +191,46 @@ function tryGetNormalizedOrigin(rawUrl, env = process.env) {
 
 export function readStoredConfigSync(env = process.env) {
   const cfgPath = getConfigFilePath(env);
+  let st;
   try {
-    const st = fs.statSync(cfgPath);
-    if (cachedCfgFile.path === cfgPath && cachedCfgFile.mtimeMs === st.mtimeMs) {
-      return cachedCfgFile.data;
+    st = fs.statSync(cfgPath);
+  } catch (err) {
+    if (err?.code === "ENOENT") {
+      if (cachedCfgFile.path === cfgPath) {
+        clearConfigCache();
+      }
+      return {};
     }
-    const parsed = JSON.parse(fs.readFileSync(cfgPath, "utf8"));
-    const valid = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : {};
-    cachedCfgFile = { path: cfgPath, mtimeMs: st.mtimeMs, data: valid };
-    return valid;
-  } catch {
-    return {};
+    throw err;
   }
+
+  if (
+    cachedCfgFile.path === cfgPath &&
+    cachedCfgFile.mtimeMs === st.mtimeMs &&
+    cachedCfgFile.size === st.size &&
+    cachedCfgFile.ino === st.ino
+  ) {
+    return cachedCfgFile.data;
+  }
+
+  const loaded = readJsonFileWithRecoverySync(cfgPath, {
+    validate: isValidConfigObject,
+    fallback: () => ({})
+  });
+  const data = loaded.data;
+  try {
+    const latestStat = loaded.status === "recovered" ? fs.statSync(cfgPath) : st;
+    cachedCfgFile = {
+      path: cfgPath,
+      mtimeMs: latestStat.mtimeMs,
+      size: latestStat.size,
+      ino: latestStat.ino,
+      data
+    };
+  } catch {
+    clearConfigCache();
+  }
+  return data;
 }
 
 export function resolveRuntimeConfig(overrides = {}, env = process.env) {
@@ -322,74 +366,84 @@ export function resolveRuntimeConfig(overrides = {}, env = process.env) {
 }
 
 export async function updateStoredConfig(patch = {}, env = process.env) {
-  const current = readStoredConfigSync(env);
-  const next = { ...current };
-
-  const prevOrigin = tryGetNormalizedOrigin(current.baseUrl || DEFAULT_CONFIG.baseUrl, env);
-  let nextOrigin = prevOrigin;
-
-  if (patch.baseUrl !== undefined) {
-    next.baseUrl = normalizeBaseUrl(patch.baseUrl, env);
-    nextOrigin = new URL(next.baseUrl).origin;
-  }
-
-  const hasNewApiKey = patch.apiKey !== undefined && String(patch.apiKey).trim() !== "";
-  if (hasNewApiKey) {
-    next.apiKey = String(patch.apiKey).trim();
-    if (nextOrigin) {
-      next.apiKeyOrigin = nextOrigin;
-    }
-  } else if (
-    (patch.baseUrl !== undefined && nextOrigin !== prevOrigin) ||
-    (typeof current.apiKeyOrigin === "string" && current.apiKeyOrigin.trim() && nextOrigin && current.apiKeyOrigin.trim() !== nextOrigin)
-  ) {
-    delete next.apiKey;
-    delete next.apiKeyOrigin;
-  } else if (next.apiKey !== undefined && !next.apiKeyOrigin && nextOrigin) {
-    next.apiKeyOrigin = nextOrigin;
-  }
-  if (patch.defaultModel !== undefined && String(patch.defaultModel).trim() !== "") {
-    next.defaultModel = String(patch.defaultModel).trim();
-  }
-  if (patch.defaultReasoningEffort !== undefined) {
-    const val = String(patch.defaultReasoningEffort).trim().toLowerCase();
-    if (!val || val === "default" || val === "auto") {
-      delete next.defaultReasoningEffort;
-    } else {
-      next.defaultReasoningEffort = val;
-    }
-  }
-  if (patch.timeoutMs !== undefined && Number.isFinite(Number(patch.timeoutMs))) {
-    next.timeoutMs = Math.max(5000, Math.min(600000, Math.round(Number(patch.timeoutMs))));
-  }
-  if (patch.aliases && typeof patch.aliases === "object" && !Array.isArray(patch.aliases)) {
-    next.aliases = {
-      ...(current.aliases && typeof current.aliases === "object" ? current.aliases : {}),
-      ...patch.aliases
-    };
-    for (const [k, v] of Object.entries(next.aliases)) {
-      if (v === null || v === "") {
-        delete next.aliases[k];
-      }
-    }
-  }
-  if (Array.isArray(patch.extraBlockedProviders)) {
-    next.tosBlockedProviders = Array.from(
-      new Set([
-        ...DEFAULT_TOS_BLOCKED_PROVIDERS,
-        ...patch.extraBlockedProviders.map((s) => String(s).trim().toLowerCase()).filter(Boolean)
-      ])
-    );
-  }
-
-  // Ensure legacy fast-tier keys are cleaned up if present
-  delete next.preferFastTier;
-  delete next.defaultSpeedProfile;
-
   const cfgPath = getConfigFilePath(env);
-  await fsp.mkdir(path.dirname(cfgPath), { recursive: true });
-  await fsp.writeFile(cfgPath, `${JSON.stringify(next, null, 2)}\n`, "utf8");
-  cachedCfgFile = { path: "", mtimeMs: -1, data: {} };
+  await updateJsonFileLocked(
+    cfgPath,
+    (current) => {
+      const next = { ...current };
+
+      const prevOrigin = tryGetNormalizedOrigin(current.baseUrl || DEFAULT_CONFIG.baseUrl, env);
+      let nextOrigin = prevOrigin;
+
+      if (patch.baseUrl !== undefined) {
+        next.baseUrl = normalizeBaseUrl(patch.baseUrl, env);
+        nextOrigin = new URL(next.baseUrl).origin;
+      }
+
+      const hasNewApiKey = patch.apiKey !== undefined && String(patch.apiKey).trim() !== "";
+      if (hasNewApiKey) {
+        next.apiKey = String(patch.apiKey).trim();
+        if (nextOrigin) {
+          next.apiKeyOrigin = nextOrigin;
+        }
+      } else if (
+        (patch.baseUrl !== undefined && nextOrigin !== prevOrigin) ||
+        (typeof current.apiKeyOrigin === "string" &&
+          current.apiKeyOrigin.trim() &&
+          nextOrigin &&
+          current.apiKeyOrigin.trim() !== nextOrigin)
+      ) {
+        delete next.apiKey;
+        delete next.apiKeyOrigin;
+      } else if (next.apiKey !== undefined && !next.apiKeyOrigin && nextOrigin) {
+        next.apiKeyOrigin = nextOrigin;
+      }
+      if (patch.defaultModel !== undefined && String(patch.defaultModel).trim() !== "") {
+        next.defaultModel = String(patch.defaultModel).trim();
+      }
+      if (patch.defaultReasoningEffort !== undefined) {
+        const val = String(patch.defaultReasoningEffort).trim().toLowerCase();
+        if (!val || val === "default" || val === "auto") {
+          delete next.defaultReasoningEffort;
+        } else {
+          next.defaultReasoningEffort = val;
+        }
+      }
+      if (patch.timeoutMs !== undefined && Number.isFinite(Number(patch.timeoutMs))) {
+        next.timeoutMs = Math.max(5000, Math.min(600000, Math.round(Number(patch.timeoutMs))));
+      }
+      if (patch.aliases && typeof patch.aliases === "object" && !Array.isArray(patch.aliases)) {
+        next.aliases = {
+          ...(current.aliases && typeof current.aliases === "object" ? current.aliases : {}),
+          ...patch.aliases
+        };
+        for (const [k, v] of Object.entries(next.aliases)) {
+          if (v === null || v === "") {
+            delete next.aliases[k];
+          }
+        }
+      }
+      if (Array.isArray(patch.extraBlockedProviders)) {
+        next.tosBlockedProviders = Array.from(
+          new Set([
+            ...DEFAULT_TOS_BLOCKED_PROVIDERS,
+            ...patch.extraBlockedProviders.map((s) => String(s).trim().toLowerCase()).filter(Boolean)
+          ])
+        );
+      }
+
+      // Ensure legacy fast-tier keys are cleaned up if present
+      delete next.preferFastTier;
+      delete next.defaultSpeedProfile;
+
+      return next;
+    },
+    {
+      validate: isValidConfigObject,
+      fallback: () => ({})
+    }
+  );
+  clearConfigCache();
   return resolveRuntimeConfig({}, env);
 }
 
@@ -401,8 +455,21 @@ export function maskSecret(secret) {
   return `${s.slice(0, 3)}...${s.slice(-3)}`;
 }
 
+export function normalizeBlockedProviders(blockedProviders = DEFAULT_TOS_BLOCKED_PROVIDERS) {
+  const source = Array.isArray(blockedProviders)
+    ? blockedProviders
+    : DEFAULT_TOS_BLOCKED_PROVIDERS;
+  return Array.from(
+    new Set(
+      source
+        .map((p) => String(p ?? "").trim().toLowerCase())
+        .filter(Boolean)
+    )
+  ).sort();
+}
+
 export function isTosBlockedModel(modelObjOrId, blockedProviders = DEFAULT_TOS_BLOCKED_PROVIDERS) {
-  const blocked = new Set(blockedProviders.map((p) => String(p).toLowerCase()));
+  const blocked = new Set(normalizeBlockedProviders(blockedProviders));
   if (typeof modelObjOrId === "string") {
     const lower = modelObjOrId.trim().toLowerCase();
     const prefix = lower.includes("/") ? lower.split("/")[0] : "";

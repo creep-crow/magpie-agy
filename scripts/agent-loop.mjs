@@ -37,6 +37,8 @@ export { canonicalizeExistingPath };
 
 const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const MAX_SHELL_OUTPUT_CHARS = 16_000;
+const SHELL_KILL_ESCALATION_MS = 250;
+const SHELL_FORCE_SETTLE_MS = 1_000;
 const DEFAULT_MAX_STEPS = 16;
 const MAX_ALLOWED_STEPS = 50;
 
@@ -139,13 +141,18 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
         })
       : spawn("sh", ["-lc", command], {
           cwd,
-          stdio: ["ignore", "pipe", "pipe"]
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: true
         });
 
     let stdout = "";
     let stderr = "";
     let timedOut = false;
     let aborted = false;
+    let settled = false;
+    let killing = false;
+    let escalationTimer = null;
+    let fallbackTimer = null;
 
     const appendBounded = (prev, chunk) => {
       if (prev.length >= MAX_SHELL_OUTPUT_CHARS) return prev;
@@ -162,12 +169,132 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
       stderr = appendBounded(stderr, c);
     });
 
-    const killChild = () => {
+    const destroyStreams = () => {
       try {
-        child.kill("SIGKILL");
+        child.stdout?.destroy();
       } catch {
         // ignore
       }
+      try {
+        child.stderr?.destroy();
+      } catch {
+        // ignore
+      }
+    };
+
+    const signalPosixTree = (sig) => {
+      const pid = child.pid;
+      if (typeof pid !== "number" || pid <= 0) {
+        try {
+          child.kill(sig);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      try {
+        process.kill(-pid, sig);
+      } catch (err) {
+        if (err?.code === "ESRCH") {
+          return;
+        }
+        if (err?.code === "EPERM") {
+          try {
+            child.kill(sig);
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        try {
+          child.kill(sig);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const killChild = () => {
+      if (settled || killing) return;
+      killing = true;
+
+      if (isWin) {
+        const pid = child.pid;
+        if (typeof pid === "number" && pid > 0) {
+          try {
+            const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+              stdio: "ignore",
+              windowsHide: true
+            });
+            killer.on("error", () => {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              destroyStreams();
+            });
+            killer.on("close", (code) => {
+              if (code !== 0 && !settled) {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  // ignore
+                }
+              }
+              destroyStreams();
+            });
+            killer.unref?.();
+          } catch {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            destroyStreams();
+          }
+        } else {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          destroyStreams();
+        }
+      } else {
+        signalPosixTree("SIGTERM");
+        escalationTimer = setTimeout(() => {
+          escalationTimer = null;
+          if (settled) return;
+          signalPosixTree("SIGKILL");
+          destroyStreams();
+        }, SHELL_KILL_ESCALATION_MS);
+        escalationTimer.unref?.();
+      }
+
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null;
+        if (settled) return;
+        if (!isWin) {
+          signalPosixTree("SIGKILL");
+        } else {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        destroyStreams();
+        settle({
+          exitCode: aborted ? 130 : timedOut ? 124 : -1,
+          timedOut,
+          aborted,
+          durationMs: Date.now() - startedAt,
+          stdout: stdout.trim(),
+          stderr: stderr.trim()
+        });
+      }, SHELL_FORCE_SETTLE_MS);
+      fallbackTimer.unref?.();
     };
 
     const onAbort = () => {
@@ -186,14 +313,28 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
 
     const cleanup = () => {
       clearTimeout(timer);
+      if (escalationTimer) {
+        clearTimeout(escalationTimer);
+        escalationTimer = null;
+      }
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
       if (signal) {
         signal.removeEventListener("abort", onAbort);
       }
     };
 
-    child.on("error", (err) => {
+    const settle = (result) => {
+      if (settled) return;
+      settled = true;
       cleanup();
-      resolve({
+      resolve(result);
+    };
+
+    child.on("error", (err) => {
+      settle({
         exitCode: -1,
         timedOut: false,
         aborted,
@@ -204,8 +345,10 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
     });
 
     child.on("close", (code) => {
-      cleanup();
-      resolve({
+      if (killing && !isWin) {
+        signalPosixTree("SIGKILL");
+      }
+      settle({
         exitCode: aborted ? 130 : timedOut ? 124 : (code ?? -1),
         timedOut,
         aborted,
@@ -1107,8 +1250,8 @@ function extractAgentSummary(raw, fileName) {
     model: raw.model || "unknown",
     provider: raw.provider || "unknown",
     workspaceRoot: raw.workspaceRoot || "",
-    allowWrite: Boolean(raw.allowWrite),
-    allowShell: Boolean(raw.allowShell),
+    allowWrite: raw.allowWrite === true,
+    allowShell: raw.allowShell === true,
     turnsExecuted: Number(raw.turnsExecuted || 1),
     messageCount: Array.isArray(raw.messages) ? raw.messages.length : 0,
     filesReadCount: Array.isArray(raw.filesRead) ? raw.filesRead.length : 0,
@@ -1183,27 +1326,47 @@ function raceWithSignal(promise, signal) {
 }
 
 /**
+ * Validates an optional boolean permission parameter.
+ * Returns `undefined` when omitted (preserving inheritance/default semantics),
+ * returns the boolean value when valid, and throws a clear Error otherwise.
+ */
+export function assertOptionalBoolean(value, fieldName, contextLabel = "") {
+  if (value === undefined) return undefined;
+  if (typeof value !== "boolean") {
+    const received = value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+    const prefix = contextLabel ? `${contextLabel}: ` : "";
+    throw new Error(`${prefix}'${fieldName}' must be a boolean (received ${received}).`);
+  }
+  return value;
+}
+
+/**
  * Creates a reusable multi-turn Magpie agent actor whose `messages[]` array, workspace rules,
  * native protocol items, and tracker persist across wakeups or resumed sessions.
  */
 export async function createMagpieAgentActor(params = {}, env = process.env) {
   const priorSession = params.priorSession && typeof params.priorSession === "object" ? params.priorSession : null;
+  const requestedAllowWrite = assertOptionalBoolean(params.allowWrite, "allowWrite");
+  const requestedAllowShell = assertOptionalBoolean(params.allowShell, "allowShell");
+  const allowWrite =
+    requestedAllowWrite !== undefined ? requestedAllowWrite : priorSession?.allowWrite === true;
+  const allowShell =
+    requestedAllowShell !== undefined ? requestedAllowShell : priorSession?.allowShell === true;
+  const verifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
+  if (verifyCommand && !allowShell) {
+    throw new Error("'verifyCommand' requires 'allowShell: true'.");
+  }
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
   const requestedModel = params.model || priorSession?.model;
   assertNotTosBlocked(requestedModel, cfg);
   const workspaceRoot = canonicalizeExistingPath(
     params.workspaceRoot || priorSession?.workspaceRoot || process.cwd()
   );
-  const allowWrite =
-    params.allowWrite !== undefined ? Boolean(params.allowWrite) : Boolean(priorSession?.allowWrite);
-  const allowShell =
-    params.allowShell !== undefined ? Boolean(params.allowShell) : Boolean(priorSession?.allowShell);
   const inheritWorkspaceRules =
     params.inheritWorkspaceRules !== undefined
       ? Boolean(params.inheritWorkspaceRules)
       : priorSession?.inheritWorkspaceRules !== false;
   const defaultEndpoint = params.endpoint || priorSession?.endpoint || "auto";
-  const verifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
   const defaultMaxSteps = Math.max(
     1,
     Math.min(MAX_ALLOWED_STEPS, Number(params.maxSteps) || DEFAULT_MAX_STEPS)
@@ -1371,6 +1534,9 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
           ? customCommand.trim()
           : verifyCommand;
       if (!cmd) return null;
+      if (!allowShell) {
+        throw new Error("'verifyCommand' requires 'allowShell: true'.");
+      }
       const vRes = await runBoundedShellCommand(cmd, workspaceRoot, 90, signal);
       tracker.verifyResult = { command: cmd, ...vRes };
       tracker.commandsRun.push({ command: cmd, exitCode: vRes.exitCode, durationMs: vRes.durationMs });
@@ -1496,7 +1662,8 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
               reasoningEffort: params.reasoningEffort,
               serviceTier: params.serviceTier,
               maxTokens: params.maxTokens,
-              endpoint: turnEndpoint
+              endpoint: turnEndpoint,
+              signal
             }),
             signal
           );
@@ -1526,6 +1693,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         if (!turn.toolCalls || turn.toolCalls.length === 0) {
           if (
             !skipAutoVerify() &&
+            allowShell &&
             verifyCommand &&
             (tracker.dirtySinceVerify || verifyAttempts === 0) &&
             verifyAttempts < 2 &&
@@ -1758,7 +1926,8 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
               messages,
               reasoningEffort: params.reasoningEffort,
               serviceTier: params.serviceTier,
-              endpoint: turnEndpoint
+              endpoint: turnEndpoint,
+              signal
             }),
             signal
           );
@@ -1804,6 +1973,8 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
 }
 
 export async function runMagpieAgentTask(params = {}, env = process.env) {
+  assertOptionalBoolean(params.allowWrite, "allowWrite");
+  assertOptionalBoolean(params.allowShell, "allowShell");
   const resumeRaw = typeof params.resumeAgentId === "string" ? params.resumeAgentId.trim() : "";
   const customAgentRaw = typeof params.agentId === "string" ? params.agentId.trim() : "";
 

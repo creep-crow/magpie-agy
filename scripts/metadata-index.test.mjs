@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
@@ -67,6 +68,28 @@ async function trackJsonReads(fn) {
     return { result, filesRead };
   } finally {
     fsp.readFile = origReadFile;
+  }
+}
+
+async function trackStatCalls(fn) {
+  const syncPaths = [];
+  const asyncPaths = [];
+  const origStatSync = fs.statSync;
+  const origFspStat = fsp.stat;
+  fs.statSync = function trackedStatSync(p, ...rest) {
+    syncPaths.push(String(p));
+    return origStatSync.call(this, p, ...rest);
+  };
+  fsp.stat = function trackedFspStat(p, ...rest) {
+    asyncPaths.push(String(p));
+    return origFspStat.call(this, p, ...rest);
+  };
+  try {
+    const result = await fn();
+    return { result, syncPaths, asyncPaths };
+  } finally {
+    fs.statSync = origStatSync;
+    fsp.stat = origFspStat;
   }
 }
 
@@ -1001,6 +1024,230 @@ describe("Atomic metadata index for list endpoints", () => {
       assert.equal(restarted.readLog1.includes("resilient_sess.json"), true);
       assert.equal(restarted.readLog1.includes("untouched.json"), false);
       assert.deepEqual(restarted.readLog2, []);
+    });
+  });
+
+  it("uses async fsp.stat with zero fs.statSync calls and deduplicates uncontended rebuild scans", async () => {
+    await withTempEnv(async ({ tmpDir }) => {
+      const dir = path.join(tmpDir, "records");
+      const resolvedDir = path.resolve(dir);
+      const indexPath = getMetadataIndexPath(dir);
+      await fsp.mkdir(dir, { recursive: true });
+
+      const N = 8;
+      for (let i = 0; i < N; i++) {
+        await fsp.writeFile(
+          path.join(dir, `rec_${i}.json`),
+          JSON.stringify({ id: `rec_${i}`, label: `v1-${i}` })
+        );
+      }
+
+      const idx = createMetadataIndex({
+        extractSummary: (raw) => (raw?.id ? { id: raw.id, label: raw.label } : null)
+      });
+
+      const classifyStats = (paths) => {
+        const candidateStats = [];
+        const dirStats = [];
+        const indexStats = [];
+        for (const p of paths) {
+          if (p === resolvedDir) {
+            dirStats.push(p);
+          } else if (p === indexPath) {
+            indexStats.push(p);
+          } else if (path.dirname(p) === resolvedDir && p.endsWith(".json")) {
+            candidateStats.push(p);
+          }
+        }
+        return { candidateStats, dirStats, indexStats };
+      };
+
+      // 1. Uncontended cold rebuild: 0 fs.statSync, exactly N candidate fsp.stat calls (not 2 * N)
+      const cold = await trackStatCalls(() => idx.list(dir));
+      assert.equal(cold.result.length, N);
+      assert.equal(cold.syncPaths.length, 0);
+      const coldStats = classifyStats(cold.asyncPaths);
+      assert.equal(coldStats.candidateStats.length, N);
+      assert.equal(coldStats.dirStats.length, 2);
+      assert.equal(coldStats.indexStats.length, 3);
+      assert.equal(cold.asyncPaths.length, N + coldStats.dirStats.length + coldStats.indexStats.length);
+
+      // 2. Warm in-sync list(): 0 fs.statSync, N candidate fsp.stat calls
+      const warm = await trackStatCalls(() => idx.list(dir));
+      assert.equal(warm.result.length, N);
+      assert.equal(warm.syncPaths.length, 0);
+      const warmStats = classifyStats(warm.asyncPaths);
+      assert.equal(warmStats.candidateStats.length, N);
+      assert.equal(warmStats.dirStats.length, 1);
+      assert.equal(warmStats.indexStats.length, 1);
+
+      // 3. Uncontended stale single-file rebuild: 0 fs.statSync, exactly N candidate fsp.stat calls (not 2 * N)
+      await fsp.writeFile(
+        path.join(dir, "rec_0.json"),
+        JSON.stringify({ id: "rec_0", label: "v2-updated-externally" })
+      );
+      const stale = await trackStatCalls(() => idx.list(dir));
+      assert.equal(stale.result.length, N);
+      assert.equal(stale.result.find((r) => r.id === "rec_0").label, "v2-updated-externally");
+      assert.equal(stale.syncPaths.length, 0);
+      const staleStats = classifyStats(stale.asyncPaths);
+      assert.equal(staleStats.candidateStats.length, N);
+      assert.equal(staleStats.dirStats.length, 2);
+      assert.equal(staleStats.indexStats.length, 3);
+      assert.equal(stale.asyncPaths.length, N + staleStats.dirStats.length + staleStats.indexStats.length);
+
+      // 4. upsert() rebuild when index is missing: 0 fs.statSync, async fsp.stat only
+      await fsp.rm(indexPath);
+      await fsp.writeFile(
+        path.join(dir, "rec_new.json"),
+        JSON.stringify({ id: "rec_new", label: "v1-new" })
+      );
+      const upsertRebuild = await trackStatCalls(() =>
+        idx.upsert(dir, "rec_new.json", { id: "rec_new", label: "v1-new" })
+      );
+      assert.equal(upsertRebuild.syncPaths.length, 0);
+      assert.ok(upsertRebuild.asyncPaths.length >= N + 1);
+
+      const afterUpsert = await idx.list(dir);
+      assert.equal(afterUpsert.length, N + 1);
+      assert.equal(afterUpsert.find((r) => r.id === "rec_new").label, "v1-new");
+    });
+  });
+
+  it("re-scans inside directory lock when overlapping mutations advance mutation version or directory mtime changes", async () => {
+    await withTempEnv(async ({ tmpDir }) => {
+      const dir = path.join(tmpDir, "concurrent-dedup");
+      const resolvedDir = path.resolve(dir);
+      const indexPath = getMetadataIndexPath(dir);
+      await fsp.mkdir(dir, { recursive: true });
+
+      await fsp.writeFile(path.join(dir, "a.json"), JSON.stringify({ id: "a", label: "v1" }));
+      await fsp.writeFile(path.join(dir, "b.json"), JSON.stringify({ id: "b", label: "v1" }));
+
+      const idx = createMetadataIndex({
+        extractSummary: (raw) => (raw?.id ? { id: raw.id, label: raw.label } : null)
+      });
+
+      // Scenario A: Two overlapping upsert() mutations finish while list() is mid-pre-lock scan
+      let pausedFirstStat = false;
+      let signalListPaused;
+      const listPaused = new Promise((resolve) => {
+        signalListPaused = resolve;
+      });
+      let releaseListPreLock;
+      const preLockGate = new Promise((resolve) => {
+        releaseListPreLock = resolve;
+      });
+
+      let readdirCount = 0;
+      let syncStatCount = 0;
+      const origReaddir = fsp.readdir;
+      const origStat = fsp.stat;
+      const origStatSync = fs.statSync;
+
+      fsp.readdir = async function trackedReaddir(p, ...rest) {
+        if (path.resolve(String(p)) === resolvedDir) {
+          readdirCount++;
+        }
+        return origReaddir.call(this, p, ...rest);
+      };
+      fs.statSync = function trackedStatSync(...args) {
+        syncStatCount++;
+        return origStatSync.apply(this, args);
+      };
+      fsp.stat = async function gatedStat(p, ...rest) {
+        if (!pausedFirstStat && String(p) === path.join(resolvedDir, "a.json")) {
+          pausedFirstStat = true;
+          signalListPaused();
+          await preLockGate;
+        }
+        return origStat.call(this, p, ...rest);
+      };
+
+      let listResult;
+      try {
+        const listPromise = idx.list(dir);
+        await listPaused;
+
+        // Run two overlapping mutations while list() is paused before acquiring the directory lock
+        await fsp.writeFile(path.join(dir, "c.json"), JSON.stringify({ id: "c", label: "from-upsert-1" }));
+        await fsp.writeFile(path.join(dir, "d.json"), JSON.stringify({ id: "d", label: "from-upsert-2" }));
+        const u1 = idx.upsert(dir, "c.json", { id: "c", label: "from-upsert-1" });
+        const u2 = idx.upsert(dir, "d.json", { id: "d", label: "from-upsert-2" });
+        await Promise.all([u1, u2]);
+
+        releaseListPreLock();
+        listResult = await listPromise;
+      } finally {
+        fsp.readdir = origReaddir;
+        fsp.stat = origStat;
+        fs.statSync = origStatSync;
+      }
+
+      assert.equal(syncStatCount, 0);
+      // 1 pre-lock readdir + 1 re-scan inside enqueueDirMutation due to mutation version change
+      // (+ 1 readdir during first upsert's cold rebuild = 3 total)
+      assert.ok(readdirCount >= 2, `Expected re-scan after overlapping mutations, got readdirCount=${readdirCount}`);
+      assert.deepEqual(
+        listResult.map((r) => r.id).sort(),
+        ["a", "b", "c", "d"]
+      );
+      assert.equal(listResult.find((r) => r.id === "c").label, "from-upsert-1");
+      assert.equal(listResult.find((r) => r.id === "d").label, "from-upsert-2");
+
+      // Scenario B: External directory mtime change (no queued internal mutation) also triggers re-scan
+      await fsp.rm(indexPath);
+      let pausedExternal = false;
+      let signalExternalPaused;
+      const externalPaused = new Promise((resolve) => {
+        signalExternalPaused = resolve;
+      });
+      let releaseExternal;
+      const externalGate = new Promise((resolve) => {
+        releaseExternal = resolve;
+      });
+
+      let externalReaddirCount = 0;
+      fsp.readdir = async function trackedExternalReaddir(p, ...rest) {
+        if (path.resolve(String(p)) === resolvedDir) {
+          externalReaddirCount++;
+        }
+        return origReaddir.call(this, p, ...rest);
+      };
+      fsp.stat = async function gatedExternalStat(p, ...rest) {
+        if (!pausedExternal && String(p) === path.join(resolvedDir, "a.json")) {
+          pausedExternal = true;
+          signalExternalPaused();
+          await externalGate;
+        }
+        return origStat.call(this, p, ...rest);
+      };
+
+      let afterExternal;
+      try {
+        const listPromise = idx.list(dir);
+        await externalPaused;
+
+        await fsp.writeFile(
+          path.join(dir, "external.json"),
+          JSON.stringify({ id: "external", label: "added-externally" })
+        );
+        const dirStat = await origStat.call(fsp, resolvedDir);
+        const bumped = new Date(dirStat.mtimeMs + 2000);
+        await fsp.utimes(resolvedDir, bumped, bumped);
+
+        releaseExternal();
+        afterExternal = await listPromise;
+      } finally {
+        fsp.readdir = origReaddir;
+        fsp.stat = origStat;
+      }
+
+      assert.equal(externalReaddirCount, 2);
+      assert.deepEqual(
+        afterExternal.map((r) => r.id).sort(),
+        ["a", "b", "c", "d", "external"]
+      );
     });
   });
 });

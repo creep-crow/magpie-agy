@@ -1,4 +1,3 @@
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 
@@ -20,8 +19,9 @@ export function getMetadataIndexPath(dir) {
 
 /**
  * Returns true if `name` is an individual record JSON file.
- * Atomic temp files end with `.tmp` (never `.json`), so valid record IDs
- * containing `.tmp` (e.g. `foo.tmp.json`) are never falsely excluded.
+ * Auxiliary files end with `.tmp`, `.bak`, `.corrupt`, or `.lock` (never `.json`),
+ * so they are always ignored while valid record IDs containing `.tmp` (e.g.
+ * `foo.tmp.json`) are never falsely excluded.
  */
 export function isRecordJsonFile(name) {
   return typeof name === "string" && name.endsWith(".json");
@@ -98,19 +98,30 @@ function fileStatMatches(a, b) {
   );
 }
 
-function collectCandidateStats(resolvedDir, candidateFiles) {
+async function statPathSafe(filePath) {
+  try {
+    return await fsp.stat(filePath);
+  } catch {
+    return null;
+  }
+}
+
+async function collectCandidateStats(
+  resolvedDir,
+  candidateFiles,
+  concurrency = DEFAULT_REBUILD_CONCURRENCY
+) {
   const statsByFile = new Map();
-  for (let i = 0; i < candidateFiles.length; i++) {
-    const fileName = candidateFiles[i];
+  await mapWithConcurrency(candidateFiles, concurrency, async (fileName) => {
     try {
-      const st = fs.statSync(path.join(resolvedDir, fileName), { throwIfNoEntry: false });
+      const st = await fsp.stat(path.join(resolvedDir, fileName));
       if (st && st.isFile()) {
         statsByFile.set(fileName, toFileStatTuple(st));
       }
     } catch {
       // Ignore files that cannot be stat'd (e.g. concurrently removed or inaccessible)
     }
-  }
+  });
   return statsByFile;
 }
 
@@ -190,10 +201,19 @@ export function createMetadataIndex({
   const cache = new Map();
   // resolvedDir -> Promise chain for serialized mutations
   const dirQueues = new Map();
+  // resolvedDir -> monotonic mutation version counter
+  const dirVersions = new Map();
 
   function enqueueDirMutation(resolvedDir, fn) {
     const prev = dirQueues.get(resolvedDir) || Promise.resolve();
-    const next = prev.then(fn, fn);
+    const run = async () => {
+      try {
+        return await fn();
+      } finally {
+        dirVersions.set(resolvedDir, (dirVersions.get(resolvedDir) || 0) + 1);
+      }
+    };
+    const next = prev.then(run, run);
     const tail = next.catch(() => {});
     dirQueues.set(resolvedDir, tail);
     tail.finally(() => {
@@ -204,32 +224,38 @@ export function createMetadataIndex({
     return next;
   }
 
-  async function loadCachedOrDiskIndex(resolvedDir) {
+  async function loadIndexSnapshot(resolvedDir) {
     const indexPath = resolveIndexPath(resolvedDir);
     let stat;
     try {
       stat = await fsp.stat(indexPath);
     } catch {
       cache.delete(resolvedDir);
-      return null;
+      return { data: null, statTuple: null };
     }
+    const statTuple = toFileStatTuple(stat);
     const cached = cache.get(resolvedDir);
     if (cached && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
-      return cached.data;
+      return { data: cached.data, statTuple };
     }
     try {
       const raw = await fsp.readFile(indexPath, "utf8");
       const parsed = JSON.parse(raw);
       if (!isValidIndexData(parsed)) {
         cache.delete(resolvedDir);
-        return null;
+        return { data: null, statTuple };
       }
       cache.set(resolvedDir, { mtimeMs: stat.mtimeMs, size: stat.size, data: parsed });
-      return parsed;
+      return { data: parsed, statTuple };
     } catch {
       cache.delete(resolvedDir);
-      return null;
+      return { data: null, statTuple };
     }
+  }
+
+  async function loadCachedOrDiskIndex(resolvedDir) {
+    const snapshot = await loadIndexSnapshot(resolvedDir);
+    return snapshot.data;
   }
 
   async function persistIndex(resolvedDir, data) {
@@ -302,6 +328,8 @@ export function createMetadataIndex({
 
   async function list(dir, { liveOverrides = null } = {}) {
     const resolvedDir = path.resolve(dir);
+    const versionBefore = dirVersions.get(resolvedDir) || 0;
+    const dirStatBefore = await statPathSafe(resolvedDir);
     let dirEntries;
     try {
       dirEntries = await fsp.readdir(resolvedDir);
@@ -311,7 +339,7 @@ export function createMetadataIndex({
     }
 
     const candidateFiles = dirEntries.filter(isRecordJsonFile);
-    const existing = await loadCachedOrDiskIndex(resolvedDir);
+    const { data: existing, statTuple: indexStatBefore } = await loadIndexSnapshot(resolvedDir);
     if (candidateFiles.length === 0) {
       if (!existing) {
         cache.delete(resolvedDir);
@@ -322,7 +350,7 @@ export function createMetadataIndex({
       }
     }
 
-    const statsByFile = collectCandidateStats(resolvedDir, candidateFiles);
+    const statsByFile = await collectCandidateStats(resolvedDir, candidateFiles, concurrency);
     if (existing && isIndexInSync(existing, statsByFile, liveOverrides)) {
       return Object.values(existing.entries);
     }
@@ -332,26 +360,45 @@ export function createMetadataIndex({
     }
 
     return enqueueDirMutation(resolvedDir, async () => {
-      let latestDirEntries;
-      try {
-        latestDirEntries = await fsp.readdir(resolvedDir);
-      } catch {
-        cache.delete(resolvedDir);
-        return [];
+      let current = existing;
+      let latestStats = statsByFile;
+      let canReusePreLockScan = false;
+
+      if ((dirVersions.get(resolvedDir) || 0) === versionBefore && dirStatBefore !== null) {
+        const [dirStatNow, indexStatNow] = await Promise.all([
+          statPathSafe(resolvedDir),
+          statPathSafe(resolveIndexPath(resolvedDir))
+        ]);
+        const dirUnchanged = dirStatNow !== null && dirStatNow.mtimeMs === dirStatBefore.mtimeMs;
+        const indexUnchanged =
+          indexStatBefore === null
+            ? indexStatNow === null
+            : indexStatNow !== null && fileStatMatches(indexStatBefore, toFileStatTuple(indexStatNow));
+        canReusePreLockScan = dirUnchanged && indexUnchanged;
       }
-      const latestCandidates = latestDirEntries.filter(isRecordJsonFile);
-      const current = await loadCachedOrDiskIndex(resolvedDir);
-      if (latestCandidates.length === 0 && !current) {
-        cache.delete(resolvedDir);
-        return [];
-      }
-      const latestStats = collectCandidateStats(resolvedDir, latestCandidates);
-      if (current && isIndexInSync(current, latestStats, liveOverrides)) {
-        return Object.values(current.entries);
-      }
-      if (latestStats.size === 0 && !current) {
-        cache.delete(resolvedDir);
-        return [];
+
+      if (!canReusePreLockScan) {
+        let latestDirEntries;
+        try {
+          latestDirEntries = await fsp.readdir(resolvedDir);
+        } catch {
+          cache.delete(resolvedDir);
+          return [];
+        }
+        const latestCandidates = latestDirEntries.filter(isRecordJsonFile);
+        current = await loadCachedOrDiskIndex(resolvedDir);
+        if (latestCandidates.length === 0 && !current) {
+          cache.delete(resolvedDir);
+          return [];
+        }
+        latestStats = await collectCandidateStats(resolvedDir, latestCandidates, concurrency);
+        if (current && isIndexInSync(current, latestStats, liveOverrides)) {
+          return Object.values(current.entries);
+        }
+        if (latestStats.size === 0 && !current) {
+          cache.delete(resolvedDir);
+          return [];
+        }
       }
 
       const rebuilt = await scanFilesToIndex(resolvedDir, latestStats, liveOverrides, current);
@@ -407,7 +454,7 @@ export function createMetadataIndex({
         if (!candidates.includes(fileName)) {
           candidates.push(fileName);
         }
-        const statsByFile = collectCandidateStats(resolvedDir, candidates);
+        const statsByFile = await collectCandidateStats(resolvedDir, candidates, concurrency);
         if (fileStat && !statsByFile.has(fileName)) {
           statsByFile.set(fileName, fileStat);
         }

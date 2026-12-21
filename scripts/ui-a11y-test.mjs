@@ -1585,6 +1585,24 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       expectedAllowShell,
       `[${label}] Launch payload allowShell must be ${expectedAllowShell} (no permission escalation)`
     );
+    const verifyInputs = Array.from(form.querySelectorAll('[data-field="verifyCommand"]'));
+    if (!expectedAllowShell) {
+      for (const vInput of verifyInputs) {
+        assert.equal(
+          vInput.value,
+          "",
+          `[${label}] Cloned verifyCommand input must be cleared when allowShell is false`
+        );
+      }
+      for (const w of launchArgs.workers || []) {
+        assert.equal(
+          w.verifyCommand,
+          undefined,
+          `[${label}] Launch payload worker must omit verifyCommand when allowShell is false`
+        );
+      }
+    }
+    return { form, launchArgs };
   }
 
   try {
@@ -1633,8 +1651,8 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       expectedAllowShell: false,
     });
 
-    // 3. Explicit uniform read-write + shell
-    await cloneAndVerifyLaunch({
+    // 3. Explicit uniform read-write + shell (verifyCommand preserved when allowShell=true)
+    const rwShellClone = await cloneAndVerifyLaunch({
       label: "explicit uniform rw + shell",
       swarmId: "sw_clone_rw_shell",
       workers: [
@@ -1644,6 +1662,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
           task: "Implement fix and run tests",
           allowWrite: true,
           allowShell: true,
+          verifyCommand: "npm test",
           phase: 0,
           status: "stopped",
         },
@@ -1651,6 +1670,11 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       expectedAllowWrite: true,
       expectedAllowShell: true,
     });
+    assert.equal(
+      rwShellClone.launchArgs.workers[0].verifyCommand,
+      "npm test",
+      "[explicit uniform rw + shell] verifyCommand should be preserved when allowShell is true"
+    );
 
     // 4. Explicit uniform read-write without shell (even with historical verifyResult)
     await cloneAndVerifyLaunch({
@@ -1731,7 +1755,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     });
 
     // 7. Legacy snapshot missing permission fields (with author, filesModified, verifyCommand, verifyResult)
-    await cloneAndVerifyLaunch({
+    const legacyClone = await cloneAndVerifyLaunch({
       label: "legacy snapshot missing permissions",
       swarmId: "sw_clone_legacy",
       presetDraftChecks: { allowWrite: true, allowShell: true },
@@ -1750,6 +1774,37 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       expectedAllowWrite: false,
       expectedAllowShell: false,
     });
+
+    // 8. Manual verifyCommand input with allowShell unchecked must NOT send verifyCommand on submit
+    const newSwarmBtn = document.getElementById("btn-new-swarm");
+    assert.ok(newSwarmBtn, "Expected #btn-new-swarm button");
+    newSwarmBtn.click();
+    await flushMicrotasks();
+    const drawerForm = document.querySelector("#launcher-drawer .launch-form");
+    assert.ok(drawerForm, "Expected open .launch-form in #launcher-drawer");
+    const manualVerifyInput = drawerForm.querySelector('[data-field="verifyCommand"]');
+    const manualShellCheck = drawerForm.querySelector('[data-top-check="allowShell"]');
+    const manualLaunchBtn = drawerForm.querySelector('[data-action="submit-launch"]');
+    assert.ok(manualVerifyInput && manualShellCheck && manualLaunchBtn);
+    manualShellCheck.checked = false;
+    manualVerifyInput.value = "npm test";
+    const beforeManualCount = hostCalls.filter(
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm"
+    ).length;
+    manualLaunchBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const manualCalls = hostCalls.filter(
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm"
+    );
+    assert.equal(manualCalls.length, beforeManualCount + 1);
+    const manualArgs = manualCalls[manualCalls.length - 1].params.arguments;
+    assert.equal(manualArgs.allowShell, false);
+    assert.equal(
+      manualArgs.workers[0].verifyCommand,
+      undefined,
+      "Launch serialization must omit verifyCommand when allowShell is false"
+    );
   } finally {
     for (const id of timers) clearTimeout(id);
     for (const id of intervals) clearInterval(id);

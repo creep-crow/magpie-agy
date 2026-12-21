@@ -31,7 +31,7 @@ async function withIsolatedDataDir(fn) {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-perm-val-"));
   const env = {
     ...process.env,
-    MAGPIE_DATA_DIR: tmpDir,
+    PLUGIN_DATA: tmpDir,
     // Deliberately unreachable gateway so any accidental network/task execution fails loudly
     MAGPIE_BASE_URL: "http://127.0.0.1:1/v1"
   };
@@ -241,9 +241,9 @@ test("startMagpieSwarm rejects non-boolean top-level and worker allowShell/allow
 
 test("MCP entry points reject non-boolean allowShell/allowWrite at top-level, worker, and resume paths before task creation", async () => {
   await withIsolatedDataDir(async ({ tmpDir, env }) => {
-    const prevDataDir = process.env.MAGPIE_DATA_DIR;
+    const prevPluginData = process.env.PLUGIN_DATA;
     const prevBaseUrl = process.env.MAGPIE_BASE_URL;
-    process.env.MAGPIE_DATA_DIR = env.MAGPIE_DATA_DIR;
+    process.env.PLUGIN_DATA = env.PLUGIN_DATA;
     process.env.MAGPIE_BASE_URL = env.MAGPIE_BASE_URL;
 
     try {
@@ -343,8 +343,8 @@ test("MCP entry points reject non-boolean allowShell/allowWrite at top-level, wo
       assert.deepEqual(await listSavedAgents(env), [], "MCP validation failures must not create saved agents");
       assert.deepEqual(await listMagpieSwarms(env), [], "MCP validation failures must not create swarms");
     } finally {
-      if (prevDataDir === undefined) delete process.env.MAGPIE_DATA_DIR;
-      else process.env.MAGPIE_DATA_DIR = prevDataDir;
+      if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+      else process.env.PLUGIN_DATA = prevPluginData;
       if (prevBaseUrl === undefined) delete process.env.MAGPIE_BASE_URL;
       else process.env.MAGPIE_BASE_URL = prevBaseUrl;
     }

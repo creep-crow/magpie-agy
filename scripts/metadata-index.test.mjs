@@ -518,14 +518,16 @@ describe("Atomic metadata index for list endpoints", () => {
       const first = await idx.list(dir);
       assert.deepEqual(first, [{ id: "a", label: "v1" }]);
 
-      // Externally update index file with a different size & mtime
+      // Externally update index file with a different size & mtime (matching a.json stat)
       const idxPath = getMetadataIndexPath(dir);
+      const aStat = await fsp.stat(path.join(dir, "a.json"));
       await fsp.writeFile(
         idxPath,
         JSON.stringify({
-          version: 1,
+          version: 2,
           fileCount: 1,
-          entries: { "a.json": { id: "a", label: "v2-updated-externally" } }
+          entries: { "a.json": { id: "a", label: "v2-updated-externally" } },
+          fileStats: { "a.json": [aStat.mtimeMs, aStat.size, aStat.ctimeMs, aStat.ino] }
         })
       );
 
@@ -793,6 +795,212 @@ describe("Atomic metadata index for list endpoints", () => {
       );
       await clearSavedAgent("ag.tmp.1", env);
       assert.deepEqual(await listSavedAgents(env), []);
+    });
+  });
+
+  it("detects same-filename overwrite and backup restore without reading untouched message bodies", async () => {
+    await withTempEnv(async ({ tmpDir, env }) => {
+      const sessionsDir = path.join(tmpDir, "sessions");
+
+      // Save an untouched session and a target session (1 turn, 2 messages)
+      await saveSessionHistory(
+        "untouched",
+        "openai/gpt-5.4",
+        [
+          { role: "user", content: "stay untouched" },
+          { role: "assistant", content: "still untouched" }
+        ],
+        env
+      );
+      await saveSessionHistory(
+        "shared_sess",
+        "openai/gpt-5.4",
+        [
+          { role: "user", content: "turn 1 question" },
+          { role: "assistant", content: "turn 1 answer" }
+        ],
+        env
+      );
+
+      // Warm list confirms initial state
+      const initial = await listStoredSessions(env);
+      const initialShared = initial.find((s) => s.sessionId === "shared_sess");
+      assert.equal(initialShared.turns, 1);
+      assert.equal(initialShared.lastModel, "openai/gpt-5.4");
+
+      // Simulate another process overwriting the exact same filename with 2 turns and a new lastModel
+      const targetPath = path.join(sessionsDir, "shared_sess.json");
+      const originalStat = await fsp.stat(targetPath);
+      const updatedPayload = {
+        sessionId: "shared_sess",
+        lastModel: "anthropic/claude-sonnet-4",
+        updatedAt: new Date(Date.now() + 1000).toISOString(),
+        messages: [
+          { role: "user", content: "turn 1 question" },
+          { role: "assistant", content: "turn 1 answer" },
+          { role: "user", content: "turn 2 question" },
+          { role: "assistant", content: "turn 2 answer" }
+        ]
+      };
+      await fsp.writeFile(targetPath, `${JSON.stringify(updatedPayload, null, 2)}\n`, "utf8");
+
+      // Full history load reads all 4 messages
+      const loaded = await loadSessionHistory("shared_sess", env);
+      assert.equal(loaded.messages.length, 4);
+
+      // List must detect the same-filename change and re-read ONLY shared_sess.json (not untouched.json)
+      const afterOverwrite = await trackJsonReads(() => listStoredSessions(env));
+      const updatedShared = afterOverwrite.result.find((s) => s.sessionId === "shared_sess");
+      assert.equal(updatedShared.turns, 2);
+      assert.equal(updatedShared.lastModel, "anthropic/claude-sonnet-4");
+      assert.equal(afterOverwrite.filesRead.includes("shared_sess.json"), true);
+      assert.equal(afterOverwrite.filesRead.includes("untouched.json"), false);
+
+      // Subsequent list call is fully in sync with 0 record file reads
+      const afterHeal = await trackJsonReads(() => listStoredSessions(env));
+      assert.deepEqual(afterHeal.filesRead, []);
+      assert.equal(afterHeal.result.find((s) => s.sessionId === "shared_sess").turns, 2);
+
+      // Simulate backup restore via atomic rename with preserved original mtime
+      const backupTmpPath = path.join(tmpDir, "backup-restore-src.json");
+      const restoredPayload = {
+        sessionId: "shared_sess",
+        lastModel: "google/gemini-2.5-pro",
+        updatedAt: new Date(Date.now() + 2000).toISOString(),
+        messages: [
+          { role: "user", content: "restored q1" },
+          { role: "assistant", content: "restored a1" },
+          { role: "user", content: "restored q2" },
+          { role: "assistant", content: "restored a2" },
+          { role: "user", content: "restored q3" },
+          { role: "assistant", content: "restored a3" }
+        ]
+      };
+      await fsp.writeFile(backupTmpPath, `${JSON.stringify(restoredPayload, null, 2)}\n`, "utf8");
+      await fsp.utimes(backupTmpPath, originalStat.atime, originalStat.mtime);
+      await fsp.rename(backupTmpPath, targetPath);
+
+      const afterRestore = await trackJsonReads(() => listStoredSessions(env));
+      const restoredShared = afterRestore.result.find((s) => s.sessionId === "shared_sess");
+      assert.equal(restoredShared.turns, 3);
+      assert.equal(restoredShared.lastModel, "google/gemini-2.5-pro");
+      assert.equal(afterRestore.filesRead.includes("shared_sess.json"), true);
+      assert.equal(afterRestore.filesRead.includes("untouched.json"), false);
+    });
+  });
+
+  it("self-heals after index write failure on same-filename update and stays consistent across process restart", async () => {
+    await withTempEnv(async ({ tmpDir, env }) => {
+      const sessionsDir = path.join(tmpDir, "sessions");
+      const sessionsIdxPath = getMetadataIndexPath(sessionsDir);
+
+      // Initial save: 1 turn with old model + an untouched session
+      await saveSessionHistory(
+        "untouched",
+        "openai/gpt-5.4",
+        [
+          { role: "user", content: "u0" },
+          { role: "assistant", content: "a0" }
+        ],
+        env
+      );
+      await saveSessionHistory(
+        "resilient_sess",
+        "openai/gpt-5.4",
+        [
+          { role: "user", content: "u1" },
+          { role: "assistant", content: "a1" }
+        ],
+        env
+      );
+
+      // Simulate index write failure during same-filename update to 2 turns and new model
+      let failIndexWrites = true;
+      const origWriteFile = fsp.writeFile;
+      fsp.writeFile = async function failingIndexWrite(p, ...rest) {
+        if (failIndexWrites && typeof p === "string" && p.startsWith(sessionsIdxPath)) {
+          const err = new Error("Simulated EACCES writing metadata index");
+          err.code = "EACCES";
+          throw err;
+        }
+        return origWriteFile.call(this, p, ...rest);
+      };
+
+      try {
+        // Record write succeeds; index write fails non-fatally and evicts cache
+        await saveSessionHistory(
+          "resilient_sess",
+          "anthropic/claude-sonnet-4",
+          [
+            { role: "user", content: "u1" },
+            { role: "assistant", content: "a1" },
+            { role: "user", content: "u2" },
+            { role: "assistant", content: "a2" }
+          ],
+          env
+        );
+
+        // Even while index writes continue failing, listStoredSessions must return fresh metadata
+        const whileUnwritable = await listStoredSessions(env);
+        const itemWhileUnwritable = whileUnwritable.find((s) => s.sessionId === "resilient_sess");
+        assert.equal(itemWhileUnwritable.turns, 2);
+        assert.equal(itemWhileUnwritable.lastModel, "anthropic/claude-sonnet-4");
+      } finally {
+        failIndexWrites = false;
+        fsp.writeFile = origWriteFile;
+      }
+
+      // Confirm disk index is still stale (turns: 1) before fresh process restart
+      const staleDiskIdx = JSON.parse(await fsp.readFile(sessionsIdxPath, "utf8"));
+      assert.equal(staleDiskIdx.entries["resilient_sess.json"].turns, 1);
+      assert.equal(staleDiskIdx.entries["resilient_sess.json"].lastModel, "openai/gpt-5.4");
+
+      // Spawn a fresh process (simulating restart) and verify list & load consistency + selective re-read
+      const clientModuleUrl = new URL("./magpie-client.mjs", import.meta.url).href;
+      const { stdout } = await execFileAsync(
+        process.execPath,
+        [
+          "--input-type=module",
+          "-e",
+          `import fsp from "node:fs/promises";
+           import path from "node:path";
+           import { listStoredSessions, loadSessionHistory } from ${JSON.stringify(clientModuleUrl)};
+           const readLog1 = [];
+           const readLog2 = [];
+           let activeLog = readLog1;
+           const origReadFile = fsp.readFile;
+           fsp.readFile = async function(p, ...rest) {
+             if (typeof p === "string" && p.endsWith(".json")) activeLog.push(path.basename(p));
+             return origReadFile.call(this, p, ...rest);
+           };
+           const list1 = await listStoredSessions(process.env);
+           activeLog = readLog2;
+           const list2 = await listStoredSessions(process.env);
+           fsp.readFile = origReadFile;
+           const loaded = await loadSessionHistory("resilient_sess", process.env);
+           const item1 = list1.find(s => s.sessionId === "resilient_sess");
+           const item2 = list2.find(s => s.sessionId === "resilient_sess");
+           console.log(JSON.stringify({
+             turns1: item1.turns,
+             model1: item1.lastModel,
+             turns2: item2.turns,
+             model2: item2.lastModel,
+             loadedMessages: loaded.messages.length,
+             readLog1,
+             readLog2
+           }));`
+        ],
+        { cwd: SCRIPTS_DIR, env }
+      );
+      const restarted = JSON.parse(stdout.trim());
+      assert.equal(restarted.turns1, 2);
+      assert.equal(restarted.model1, "anthropic/claude-sonnet-4");
+      assert.equal(restarted.turns2, 2);
+      assert.equal(restarted.model2, "anthropic/claude-sonnet-4");
+      assert.equal(restarted.loadedMessages, 4);
+      assert.equal(restarted.readLog1.includes("resilient_sess.json"), true);
+      assert.equal(restarted.readLog1.includes("untouched.json"), false);
+      assert.deepEqual(restarted.readLog2, []);
     });
   });
 });

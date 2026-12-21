@@ -1,7 +1,8 @@
+import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 
-const INDEX_VERSION = 1;
+const INDEX_VERSION = 2;
 const DEFAULT_REBUILD_CONCURRENCY = 32;
 
 let tmpWriteCounter = 0;
@@ -65,11 +66,62 @@ async function mapWithConcurrency(items, concurrency, worker) {
   await Promise.all(runners);
 }
 
+function toFileStatTuple(stat) {
+  return [stat.mtimeMs, stat.size, stat.ctimeMs, stat.ino];
+}
+
+function isValidFileStatTuple(val) {
+  return (
+    Array.isArray(val) &&
+    val.length === 4 &&
+    typeof val[0] === "number" &&
+    Number.isFinite(val[0]) &&
+    typeof val[1] === "number" &&
+    Number.isFinite(val[1]) &&
+    typeof val[2] === "number" &&
+    Number.isFinite(val[2]) &&
+    typeof val[3] === "number" &&
+    Number.isFinite(val[3])
+  );
+}
+
+function fileStatMatches(a, b) {
+  return (
+    Array.isArray(a) &&
+    Array.isArray(b) &&
+    a.length === 4 &&
+    b.length === 4 &&
+    a[0] === b[0] &&
+    a[1] === b[1] &&
+    a[2] === b[2] &&
+    a[3] === b[3]
+  );
+}
+
+function collectCandidateStats(resolvedDir, candidateFiles) {
+  const statsByFile = new Map();
+  for (let i = 0; i < candidateFiles.length; i++) {
+    const fileName = candidateFiles[i];
+    try {
+      const st = fs.statSync(path.join(resolvedDir, fileName), { throwIfNoEntry: false });
+      if (st && st.isFile()) {
+        statsByFile.set(fileName, toFileStatTuple(st));
+      }
+    } catch {
+      // Ignore files that cannot be stat'd (e.g. concurrently removed or inaccessible)
+    }
+  }
+  return statsByFile;
+}
+
 function isValidIndexData(parsed) {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
   if (parsed.version !== INDEX_VERSION) return false;
   if (!Number.isInteger(parsed.fileCount) || parsed.fileCount < 0) return false;
   if (!parsed.entries || typeof parsed.entries !== "object" || Array.isArray(parsed.entries)) {
+    return false;
+  }
+  if (!parsed.fileStats || typeof parsed.fileStats !== "object" || Array.isArray(parsed.fileStats)) {
     return false;
   }
   if (parsed.ignoredFiles !== undefined && !Array.isArray(parsed.ignoredFiles)) {
@@ -78,30 +130,47 @@ function isValidIndexData(parsed) {
   for (const val of Object.values(parsed.entries)) {
     if (!val || typeof val !== "object" || Array.isArray(val)) return false;
   }
+  for (const statTuple of Object.values(parsed.fileStats)) {
+    if (!isValidFileStatTuple(statTuple)) return false;
+  }
+  if (Array.isArray(parsed.ignoredFiles)) {
+    for (const name of parsed.ignoredFiles) {
+      if (typeof name !== "string") return false;
+    }
+  }
   return true;
 }
 
-function isIndexInSync(indexData, candidateFiles) {
-  if (indexData.fileCount !== candidateFiles.length) return false;
+function isIndexInSync(indexData, statsByFile, liveOverrides = null) {
+  if (indexData.fileCount !== statsByFile.size) return false;
   const entries = indexData.entries;
+  const fileStats = indexData.fileStats;
   const ignoredSet =
     Array.isArray(indexData.ignoredFiles) && indexData.ignoredFiles.length > 0
       ? new Set(indexData.ignoredFiles)
       : null;
-  for (let i = 0; i < candidateFiles.length; i++) {
-    const name = candidateFiles[i];
-    if (!Object.hasOwn(entries, name) && !(ignoredSet && ignoredSet.has(name))) {
+  for (const [name, currentStat] of statsByFile.entries()) {
+    const hasEntry = Object.hasOwn(entries, name);
+    const isIgnored = Boolean(ignoredSet && ignoredSet.has(name));
+    if (!hasEntry && !isIgnored) {
+      return false;
+    }
+    if (liveOverrides && liveOverrides.has(name)) {
+      continue;
+    }
+    if (!fileStatMatches(fileStats[name], currentStat)) {
       return false;
     }
   }
   return true;
 }
 
-function buildIndexPayload(entries, ignoredFiles) {
+function buildIndexPayload(entries, fileStats, ignoredFiles) {
   const payload = {
     version: INDEX_VERSION,
     fileCount: Object.keys(entries).length + ignoredFiles.length,
-    entries
+    entries,
+    fileStats
   };
   if (ignoredFiles.length > 0) {
     payload.ignoredFiles = ignoredFiles;
@@ -174,17 +243,45 @@ export function createMetadataIndex({
     }
   }
 
-  async function scanFilesToIndex(resolvedDir, candidateFiles, liveOverrides = null) {
+  async function scanFilesToIndex(resolvedDir, statsByFile, liveOverrides = null, previousIndex = null) {
     const entries = {};
+    const fileStats = {};
     const ignoredFiles = [];
-    await mapWithConcurrency(candidateFiles, concurrency, async (fileName) => {
+    const prevEntries = previousIndex?.entries || null;
+    const prevStats = previousIndex?.fileStats || null;
+    const prevIgnored =
+      previousIndex && Array.isArray(previousIndex.ignoredFiles) && previousIndex.ignoredFiles.length > 0
+        ? new Set(previousIndex.ignoredFiles)
+        : null;
+
+    const files = Array.from(statsByFile.keys());
+    await mapWithConcurrency(files, concurrency, async (fileName) => {
+      const currentStat = statsByFile.get(fileName);
       if (liveOverrides && liveOverrides.has(fileName)) {
         const liveSummary = liveOverrides.get(fileName);
         if (liveSummary && typeof liveSummary === "object") {
           entries[fileName] = liveSummary;
+          if (currentStat) {
+            fileStats[fileName] = currentStat;
+          }
           return;
         }
       }
+
+      // Reuse previous summary or ignored status when file stat signature is unchanged
+      if (prevStats && currentStat && fileStatMatches(prevStats[fileName], currentStat)) {
+        if (prevEntries && Object.hasOwn(prevEntries, fileName)) {
+          entries[fileName] = prevEntries[fileName];
+          fileStats[fileName] = currentStat;
+          return;
+        }
+        if (prevIgnored && prevIgnored.has(fileName)) {
+          ignoredFiles.push(fileName);
+          fileStats[fileName] = currentStat;
+          return;
+        }
+      }
+
       try {
         const raw = JSON.parse(await fsp.readFile(path.join(resolvedDir, fileName), "utf8"));
         const summary = extractSummary(raw, fileName);
@@ -196,8 +293,11 @@ export function createMetadataIndex({
       } catch {
         ignoredFiles.push(fileName);
       }
+      if (currentStat) {
+        fileStats[fileName] = currentStat;
+      }
     });
-    return buildIndexPayload(entries, ignoredFiles);
+    return buildIndexPayload(entries, fileStats, ignoredFiles);
   }
 
   async function list(dir, { liveOverrides = null } = {}) {
@@ -212,10 +312,21 @@ export function createMetadataIndex({
 
     const candidateFiles = dirEntries.filter(isRecordJsonFile);
     const existing = await loadCachedOrDiskIndex(resolvedDir);
-    if (existing && isIndexInSync(existing, candidateFiles)) {
+    if (candidateFiles.length === 0) {
+      if (!existing) {
+        cache.delete(resolvedDir);
+        return [];
+      }
+      if (existing.fileCount === 0) {
+        return [];
+      }
+    }
+
+    const statsByFile = collectCandidateStats(resolvedDir, candidateFiles);
+    if (existing && isIndexInSync(existing, statsByFile, liveOverrides)) {
       return Object.values(existing.entries);
     }
-    if (candidateFiles.length === 0 && !existing) {
+    if (statsByFile.size === 0 && !existing) {
       cache.delete(resolvedDir);
       return [];
     }
@@ -230,15 +341,20 @@ export function createMetadataIndex({
       }
       const latestCandidates = latestDirEntries.filter(isRecordJsonFile);
       const current = await loadCachedOrDiskIndex(resolvedDir);
-      if (current && isIndexInSync(current, latestCandidates)) {
-        return Object.values(current.entries);
-      }
       if (latestCandidates.length === 0 && !current) {
         cache.delete(resolvedDir);
         return [];
       }
+      const latestStats = collectCandidateStats(resolvedDir, latestCandidates);
+      if (current && isIndexInSync(current, latestStats, liveOverrides)) {
+        return Object.values(current.entries);
+      }
+      if (latestStats.size === 0 && !current) {
+        cache.delete(resolvedDir);
+        return [];
+      }
 
-      const rebuilt = await scanFilesToIndex(resolvedDir, latestCandidates, liveOverrides);
+      const rebuilt = await scanFilesToIndex(resolvedDir, latestStats, liveOverrides, current);
       try {
         await persistIndex(resolvedDir, rebuilt);
       } catch {
@@ -253,13 +369,29 @@ export function createMetadataIndex({
     const resolvedDir = path.resolve(dir);
     return enqueueDirMutation(resolvedDir, async () => {
       try {
+        let fileStat = null;
+        try {
+          const st = await fsp.stat(path.join(resolvedDir, fileName));
+          if (st.isFile()) {
+            fileStat = toFileStatTuple(st);
+          }
+        } catch {
+          // Record file may have been removed before upsert executed
+        }
+
         const current = await loadCachedOrDiskIndex(resolvedDir);
         if (current) {
           const nextEntries = { ...current.entries, [fileName]: summary };
+          const nextFileStats = { ...current.fileStats };
+          if (fileStat) {
+            nextFileStats[fileName] = fileStat;
+          } else {
+            delete nextFileStats[fileName];
+          }
           const nextIgnored = Array.isArray(current.ignoredFiles)
             ? current.ignoredFiles.filter((n) => n !== fileName)
             : [];
-          const nextData = buildIndexPayload(nextEntries, nextIgnored);
+          const nextData = buildIndexPayload(nextEntries, nextFileStats, nextIgnored);
           await persistIndex(resolvedDir, nextData);
           return;
         }
@@ -275,8 +407,12 @@ export function createMetadataIndex({
         if (!candidates.includes(fileName)) {
           candidates.push(fileName);
         }
+        const statsByFile = collectCandidateStats(resolvedDir, candidates);
+        if (fileStat && !statsByFile.has(fileName)) {
+          statsByFile.set(fileName, fileStat);
+        }
         const overrides = new Map([[fileName, summary]]);
-        const rebuilt = await scanFilesToIndex(resolvedDir, candidates, overrides);
+        const rebuilt = await scanFilesToIndex(resolvedDir, statsByFile, overrides, null);
         await persistIndex(resolvedDir, rebuilt);
       } catch {
         // Non-fatal index update failure: evict cache so next list self-heals
@@ -296,10 +432,12 @@ export function createMetadataIndex({
         }
         const nextEntries = { ...current.entries };
         delete nextEntries[fileName];
+        const nextFileStats = { ...current.fileStats };
+        delete nextFileStats[fileName];
         const nextIgnored = Array.isArray(current.ignoredFiles)
           ? current.ignoredFiles.filter((n) => n !== fileName)
           : [];
-        const nextData = buildIndexPayload(nextEntries, nextIgnored);
+        const nextData = buildIndexPayload(nextEntries, nextFileStats, nextIgnored);
         await persistIndex(resolvedDir, nextData);
       } catch {
         cache.delete(resolvedDir);

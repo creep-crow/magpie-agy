@@ -14,7 +14,7 @@ import {
   createUsageAccumulator,
   extractNormalizedUsage,
   mergeStreamUsage,
-  normalizeChatUsage
+  normalizeChatUsage,
 } from "./usage-accounting.mjs";
 
 function readJsonBody(req) {
@@ -42,7 +42,7 @@ test("usage-accounting normalizes non-standard proxy usage keys and never fabric
     promptTokenCount: 1000,
     candidatesTokenCount: 250,
     cachedContentTokenCount: 600,
-    thoughtsTokenCount: 80
+    thoughtsTokenCount: 80,
   });
   assert.equal(geminiStyle.prompt_tokens, 1000);
   assert.equal(geminiStyle.completion_tokens, 250);
@@ -68,14 +68,14 @@ test("mergeStreamUsage preserves positive message_start fields when message_delt
     input_tokens: 512,
     cache_read_input_tokens: 2048,
     cache_creation_input_tokens: 128,
-    output_tokens: 1
+    output_tokens: 1,
   };
   const delta = {
     input_tokens: 0,
     cache_read_input_tokens: 0,
     cache_creation_input_tokens: 0,
     output_tokens: 95,
-    output_tokens_details: { thinking_tokens: 32 }
+    output_tokens_details: { thinking_tokens: 32 },
   };
   const merged = mergeStreamUsage(start, delta);
   assert.equal(merged.input_tokens, 512);
@@ -99,24 +99,24 @@ test("invokeAnthropicMessagesEndpoint preserves message_start input_tokens and c
               input_tokens: 320,
               cache_read_input_tokens: 1800,
               cache_creation_input_tokens: 240,
-              output_tokens: 2
-            }
-          }
-        })}\n\n`
+              output_tokens: 2,
+            },
+          },
+        })}\n\n`,
       );
       res.write(
         `event: content_block_start\ndata: ${JSON.stringify({
           type: "content_block_start",
           index: 0,
-          content_block: { type: "text", text: "" }
-        })}\n\n`
+          content_block: { type: "text", text: "" },
+        })}\n\n`,
       );
       res.write(
         `event: content_block_delta\ndata: ${JSON.stringify({
           type: "content_block_delta",
           index: 0,
-          delta: { type: "text_delta", text: "Hello from Claude" }
-        })}\n\n`
+          delta: { type: "text_delta", text: "Hello from Claude" },
+        })}\n\n`,
       );
       res.write(
         `event: message_delta\ndata: ${JSON.stringify({
@@ -127,9 +127,9 @@ test("invokeAnthropicMessagesEndpoint preserves message_start input_tokens and c
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
             output_tokens: 77,
-            output_tokens_details: { thinking_tokens: 19 }
-          }
-        })}\n\n`
+            output_tokens_details: { thinking_tokens: 19 },
+          },
+        })}\n\n`,
       );
       res.write(`event: message_stop\ndata: ${JSON.stringify({ type: "message_stop" })}\n\n`);
       res.end();
@@ -148,7 +148,7 @@ test("invokeAnthropicMessagesEndpoint preserves message_start input_tokens and c
       cfg: { baseUrl, apiKey: "test-key", timeoutMs: 5000, stream: true },
       modelId: "cpa/claude-opus-5-5",
       modelMeta: null,
-      messages: [{ role: "user", content: "hi" }]
+      messages: [{ role: "user", content: "hi" }],
     });
 
     assert.equal(res.content, "Hello from Claude");
@@ -187,9 +187,9 @@ test("streamChatCompletion retries without stream_options on HTTP 400 and normal
           input_tokens: 450,
           output_tokens: 65,
           prompt_cache_hit_tokens: 150,
-          reasoning_tokens: 20
-        }
-      })}\n\n`
+          reasoning_tokens: 20,
+        },
+      })}\n\n`,
     );
     res.end("data: [DONE]\n\n");
   });
@@ -200,7 +200,7 @@ test("streamChatCompletion retries without stream_options on HTTP 400 and normal
   try {
     const res = await streamChatCompletion(`http://127.0.0.1:${port}/v1/chat/completions`, {
       body: { model: "proxy/model-x", messages: [{ role: "user", content: "ping" }] },
-      timeoutMs: 5000
+      timeoutMs: 5000,
     });
 
     assert.equal(seenBodies.length, 2);
@@ -223,12 +223,12 @@ test("estimateUsageCostUsd applies service_tier pricing multipliers and invokeMa
   const pricing = {
     prompt: 0.00001,
     completion: 0.00002,
-    input_cache_read: 0.000002
+    input_cache_read: 0.000002,
   };
   const usage = {
     prompt_tokens: 1000,
     completion_tokens: 500,
-    prompt_tokens_details: { cached_tokens: 500, cache_write_tokens: 0 }
+    prompt_tokens_details: { cached_tokens: 500, cache_write_tokens: 0 },
   };
   // Base cost: 500 * 0.00001 + 500 * 0.000002 + 500 * 0.00002 = 0.005 + 0.001 + 0.010 = 0.016
   assert.equal(estimateUsageCostUsd(usage, pricing), 0.016);
@@ -238,9 +238,9 @@ test("estimateUsageCostUsd applies service_tier pricing multipliers and invokeMa
   assert.equal(
     estimateUsageCostUsd(usage, pricing, {
       serviceTier: "priority",
-      modelMeta: { service_tiers: [{ id: "priority", multiplier: 1.5 }] }
+      modelMeta: { service_tiers: [{ id: "priority", multiplier: 1.5 }] },
     }),
-    0.024
+    0.024,
   );
 
   const server = http.createServer(async (req, res) => {
@@ -252,17 +252,17 @@ test("estimateUsageCostUsd applies service_tier pricing multipliers and invokeMa
           type: "response.in_progress",
           response: {
             model: "codex/gpt-6.2-sol",
-            usage: { input_tokens: 1000, output_tokens: 50 }
-          }
-        })}\n\n`
+            usage: { input_tokens: 1000, output_tokens: 50 },
+          },
+        })}\n\n`,
       );
       res.write(
         `event: response.failed\ndata: ${JSON.stringify({
           type: "response.failed",
           response: {
-            error: { type: "rate_limit_error", message: "Rate limited" }
-          }
-        })}\n\n`
+            error: { type: "rate_limit_error", message: "Rate limited" },
+          },
+        })}\n\n`,
       );
       res.end();
       return;
@@ -279,10 +279,10 @@ test("estimateUsageCostUsd applies service_tier pricing multipliers and invokeMa
             input_tokens: 1000,
             output_tokens: 500,
             input_tokens_details: { cached_tokens: 500 },
-            output_tokens_details: { reasoning_tokens: 100 }
-          }
-        }
-      })}\n\n`
+            output_tokens_details: { reasoning_tokens: 100 },
+          },
+        },
+      })}\n\n`,
     );
     res.end();
   });
@@ -298,15 +298,15 @@ test("estimateUsageCostUsd applies service_tier pricing multipliers and invokeMa
         owned_by: "codex",
         native_endpoints: ["/v1/responses"],
         service_tiers: [{ id: "priority", multiplier: 2 }],
-        pricing
+        pricing,
       },
       {
         id: "auto/gpt-6.2-sol",
         owned_by: "auto",
         native_endpoints: ["/v1/responses"],
         service_tiers: [{ id: "priority", multiplier: 2 }],
-        pricing
-      }
+        pricing,
+      },
     ];
     const res = await invokeMagpieRaw({
       config: { baseUrl, apiKey: "test-key", timeoutMs: 5000, stream: true, tosBlockedProviders: ["agy"] },
@@ -315,7 +315,7 @@ test("estimateUsageCostUsd applies service_tier pricing multipliers and invokeMa
       modelMeta: allowedModels[0],
       messages: [{ role: "user", content: "hello" }],
       serviceTier: "priority",
-      endpoint: "responses"
+      endpoint: "responses",
     });
 
     assert.equal(res.model, "auto/gpt-6.2-sol");
@@ -340,8 +340,8 @@ test("magpie_agent_task structuredContent, persisted JSON files, and swarm snaps
       tool_call: true,
       native_endpoints: ["/v1/responses"],
       service_tiers: [{ id: "priority", multiplier: 2 }],
-      pricing: { prompt: 0.00001, completion: 0.00002, input_cache_read: 0.000002 }
-    }
+      pricing: { prompt: 0.00001, completion: 0.00002, input_cache_read: 0.000002 },
+    },
   ];
 
   let turnCounter = 0;
@@ -364,7 +364,7 @@ test("magpie_agent_task structuredContent, persisted JSON files, and swarm snaps
             input_tokens: 1000,
             output_tokens: 200,
             input_tokens_details: { cached_tokens: 400 },
-            output_tokens_details: { reasoning_tokens: 50 }
+            output_tokens_details: { reasoning_tokens: 50 },
           };
 
     res.write(
@@ -374,9 +374,9 @@ test("magpie_agent_task structuredContent, persisted JSON files, and swarm snaps
           model: "codex/gpt-6.2-sol",
           status: "completed",
           output: [{ type: "message", role: "assistant", content: [{ type: "output_text", text: "Done." }] }],
-          ...(usage ? { usage } : {})
-        }
-      })}\n\n`
+          ...(usage ? { usage } : {}),
+        },
+      })}\n\n`,
     );
     res.end();
   });
@@ -391,7 +391,7 @@ test("magpie_agent_task structuredContent, persisted JSON files, and swarm snaps
     MAGPIE_BASE_URL: process.env.MAGPIE_BASE_URL,
     MAGPIE_API_KEY: process.env.MAGPIE_API_KEY,
     PLUGIN_DATA: process.env.PLUGIN_DATA,
-    MAGPIE_BRIDGE_DATA_DIR: process.env.MAGPIE_BRIDGE_DATA_DIR
+    MAGPIE_BRIDGE_DATA_DIR: process.env.MAGPIE_BRIDGE_DATA_DIR,
   };
 
   process.env.MAGPIE_BASE_URL = baseUrl;
@@ -407,7 +407,7 @@ test("magpie_agent_task structuredContent, persisted JSON files, and swarm snaps
       model: "codex/gpt-6.2-sol",
       workspaceRoot: tempRoot,
       serviceTier: "priority",
-      inheritWorkspaceRules: false
+      inheritWorkspaceRules: false,
     });
 
     const sc = mcpRes.structuredContent;
@@ -420,9 +420,7 @@ test("magpie_agent_task structuredContent, persisted JSON files, and swarm snaps
     // (600 * 0.00001 + 400 * 0.000002 + 200 * 0.00002) * 2 = (0.006 + 0.0008 + 0.004) * 2 = 0.0216
     assert.equal(sc.estimatedCostUsd, 0.0216);
 
-    const savedAgent = JSON.parse(
-      await fsp.readFile(path.join(dataDir, "agents", `${sc.agentId}.json`), "utf8")
-    );
+    const savedAgent = JSON.parse(await fsp.readFile(path.join(dataDir, "agents", `${sc.agentId}.json`), "utf8"));
     assert.equal(savedAgent.usage.cachedTokens, 400);
     assert.equal(savedAgent.estimatedCostUsd, 0.0216);
 
@@ -431,12 +429,12 @@ test("magpie_agent_task structuredContent, persisted JSON files, and swarm snaps
       {
         prompt: "Session turn without usage",
         model: "codex/gpt-6.2-sol",
-        sessionId: "sess-missing-usage"
+        sessionId: "sess-missing-usage",
       },
-      process.env
+      process.env,
     );
     const savedSession = JSON.parse(
-      await fsp.readFile(path.join(dataDir, "sessions", "sess-missing-usage.json"), "utf8")
+      await fsp.readFile(path.join(dataDir, "sessions", "sess-missing-usage.json"), "utf8"),
     );
     assert.equal(savedSession.usage.missingUsageCalls, 1);
     assert.equal(savedSession.usage.reportedUsageCalls, 0);
@@ -455,11 +453,11 @@ test("magpie_agent_task structuredContent, persisted JSON files, and swarm snaps
             role: "researcher",
             model: "codex/gpt-6.2-sol",
             serviceTier: "priority",
-            task: "Inspect"
-          }
-        ]
+            task: "Inspect",
+          },
+        ],
       },
-      process.env
+      process.env,
     );
     assert.equal(snapshot.workers[0].tokens.prompt, 1000);
     assert.equal(snapshot.workers[0].tokens.completion, 200);
@@ -469,9 +467,7 @@ test("magpie_agent_task structuredContent, persisted JSON files, and swarm snaps
     assert.equal(snapshot.usage.cachedTokens, 400);
     assert.equal(snapshot.estimatedCostUsd, 0.0216);
 
-    const savedSwarm = JSON.parse(
-      await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8")
-    );
+    const savedSwarm = JSON.parse(await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8"));
     assert.equal(savedSwarm.usage.reasoningTokens, 50);
     assert.equal(savedSwarm.estimatedCostUsd, 0.0216);
   } finally {
@@ -536,11 +532,11 @@ test("concurrent askMagpieModel requests on the same sessionId accumulate usage 
               pricing: {
                 prompt: 0.00001,
                 completion: 0.00002,
-                input_cache_read: 0.000002
-              }
-            }
-          ]
-        })
+                input_cache_read: 0.000002,
+              },
+            },
+          ],
+        }),
       );
       return;
     }
@@ -563,14 +559,14 @@ test("concurrent askMagpieModel requests on the same sessionId accumulate usage 
           output_tokens: 200,
           total_tokens: 1200,
           input_tokens_details: { cached_tokens: 400 },
-          output_tokens_details: { reasoning_tokens: 50 }
+          output_tokens_details: { reasoning_tokens: 50 },
         }
       : {
           input_tokens: 500,
           output_tokens: 100,
           total_tokens: 600,
           input_tokens_details: { cached_tokens: 100 },
-          output_tokens_details: { reasoning_tokens: 20 }
+          output_tokens_details: { reasoning_tokens: 20 },
         };
 
     res.writeHead(200, { "content-type": "text/event-stream" });
@@ -584,12 +580,12 @@ test("concurrent askMagpieModel requests on the same sessionId accumulate usage 
             {
               type: "message",
               role: "assistant",
-              content: [{ type: "output_text", text: isReqA ? "reply-A" : "reply-B" }]
-            }
+              content: [{ type: "output_text", text: isReqA ? "reply-A" : "reply-B" }],
+            },
           ],
-          usage
-        }
-      })}\n\n`
+          usage,
+        },
+      })}\n\n`,
     );
     res.end();
   });
@@ -604,7 +600,7 @@ test("concurrent askMagpieModel requests on the same sessionId accumulate usage 
     MAGPIE_BASE_URL: baseUrl,
     MAGPIE_API_KEY: "test-key",
     PLUGIN_DATA: dataDir,
-    MAGPIE_BRIDGE_DATA_DIR: dataDir
+    MAGPIE_BRIDGE_DATA_DIR: dataDir,
   };
 
   try {
@@ -615,9 +611,9 @@ test("concurrent askMagpieModel requests on the same sessionId accumulate usage 
           model: "codex/gpt-6.2-sol",
           endpoint: "responses",
           serviceTier: "priority",
-          sessionId: "sess-concurrent"
+          sessionId: "sess-concurrent",
         },
-        testEnv
+        testEnv,
       ),
       askMagpieModel(
         {
@@ -625,15 +621,13 @@ test("concurrent askMagpieModel requests on the same sessionId accumulate usage 
           model: "codex/gpt-6.2-sol",
           endpoint: "responses",
           serviceTier: "priority",
-          sessionId: "sess-concurrent"
+          sessionId: "sess-concurrent",
         },
-        testEnv
-      )
+        testEnv,
+      ),
     ]);
 
-    const saved = JSON.parse(
-      await fsp.readFile(path.join(dataDir, "sessions", "sess-concurrent.json"), "utf8")
-    );
+    const saved = JSON.parse(await fsp.readFile(path.join(dataDir, "sessions", "sess-concurrent.json"), "utf8"));
     assert.equal(saved.messages.length, 4);
     const contents = saved.messages.map((m) => m.content);
     assert.ok(contents.includes("concurrent-prompt-A"));
@@ -659,4 +653,3 @@ test("concurrent askMagpieModel requests on the same sessionId accumulate usage 
     await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => {});
   }
 });
-

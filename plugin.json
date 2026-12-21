@@ -17,16 +17,5 @@
   "homepage": "https://github.com/creep-crow/magpie-agy",
   "repository": "https://github.com/creep-crow/magpie-agy",
   "license": "MIT",
-  "keywords": [
-    "magpie",
-    "gateway",
-    "multi-model",
-    "swarm",
-    "mcp-app",
-    "worktree",
-    "codex",
-    "claude",
-    "council",
-    "mcp"
-  ]
+  "keywords": ["magpie", "gateway", "multi-model", "swarm", "mcp-app", "worktree", "codex", "claude", "council", "mcp"]
 }

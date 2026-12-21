@@ -50,15 +50,15 @@ function buildToolCallResponse(toolName, argsObj, callId = "call_1") {
               type: "function",
               function: {
                 name: toolName,
-                arguments: JSON.stringify(argsObj)
-              }
-            }
-          ]
+                arguments: JSON.stringify(argsObj),
+              },
+            },
+          ],
         },
-        finish_reason: "tool_calls"
-      }
+        finish_reason: "tool_calls",
+      },
     ],
-    usage: { prompt_tokens: 10, completion_tokens: 5 }
+    usage: { prompt_tokens: 10, completion_tokens: 5 },
   };
 }
 
@@ -72,12 +72,12 @@ function buildTextResponse(text, id = "chatcmpl-text") {
         index: 0,
         message: {
           role: "assistant",
-          content: text
+          content: text,
         },
-        finish_reason: "stop"
-      }
+        finish_reason: "stop",
+      },
     ],
-    usage: { prompt_tokens: 10, completion_tokens: 5 }
+    usage: { prompt_tokens: 10, completion_tokens: 5 },
   };
 }
 
@@ -96,8 +96,8 @@ async function createDeterministicSwarmGateway(handler) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
-          data: [{ id: "mock/test-model", tool_call: true }]
-        })
+          data: [{ id: "mock/test-model", tool_call: true }],
+        }),
       );
       return;
     }
@@ -133,7 +133,7 @@ async function createDeterministicSwarmGateway(handler) {
       new Promise((resolve) => {
         server.close(resolve);
         server.closeAllConnections?.();
-      })
+      }),
   };
 }
 
@@ -159,9 +159,9 @@ function createUnitRuntime({ tmpDir, env, workers, board = [] }) {
         from: "coordinator",
         to: ["@all"],
         kind: "brief",
-        text: "Initial brief"
+        text: "Initial brief",
       },
-      ...board
+      ...board,
     ],
     workers,
     workerMap: new Map(workers.map((w) => [w.name, w])),
@@ -181,7 +181,7 @@ function createUnitRuntime({ tmpDir, env, workers, board = [] }) {
     _persistInFlight: null,
     _persistTimer: null,
     _lastPersistAtMs: 0,
-    _lastIndexedSummary: null
+    _lastIndexedSummary: null,
   };
 }
 
@@ -214,7 +214,7 @@ function makeUnitWorker(overrides) {
     inbox: [],
     isRunningTurn: false,
     queuedInScheduler: false,
-    ...overrides
+    ...overrides,
   };
 }
 
@@ -229,13 +229,13 @@ test("failed rework peer fails waiting verifier, skips deployer with zero calls,
       if (lastMsg?.role !== "tool") authorTurnStarts++;
       if (authorTurnStarts === 1) {
         return {
-          body: buildToolCallResponse("finish_task", { summary: "Initial draft ready." }, "call_author_1")
+          body: buildToolCallResponse("finish_task", { summary: "Initial draft ready." }, "call_author_1"),
         };
       }
       // Rework turn fails with HTTP 500
       return {
         statusCode: 500,
-        body: { error: { message: "Simulated upstream gateway 500 during rework" } }
+        body: { error: { message: "Simulated upstream gateway 500 during rework" } },
       };
     }
 
@@ -248,15 +248,15 @@ test("failed rework peer fails waiting verifier, skips deployer with zero calls,
         body: buildToolCallResponse(
           "board_post",
           { to: ["@author"], kind: "fix_request", text: "Please fix edge case before deployment." },
-          `call_verifier_fix_${verifierTurnStarts}`
-        )
+          `call_verifier_fix_${verifierTurnStarts}`,
+        ),
       };
     }
 
     if (workerName === "deployer") {
       deployerCalls++;
       return {
-        body: buildToolCallResponse("finish_task", { summary: "Deployed." }, "call_deployer_1")
+        body: buildToolCallResponse("finish_task", { summary: "Deployed." }, "call_deployer_1"),
       };
     }
 
@@ -268,7 +268,7 @@ test("failed rework peer fails waiting verifier, skips deployer with zero calls,
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const { swarmId, snapshot } = await startMagpieSwarm(
@@ -282,10 +282,10 @@ test("failed rework peer fails waiting verifier, skips deployer with zero calls,
         workers: [
           { name: "author", role: "author", task: "Implement feature", isolatedWorktree: true },
           { name: "verifier", role: "verifier", task: "Verify feature", dependsOn: ["author"] },
-          { name: "deployer", role: "author", task: "Deploy verified feature", dependsOn: ["verifier"] }
-        ]
+          { name: "deployer", role: "author", task: "Deploy verified feature", dependsOn: ["verifier"] },
+        ],
       },
-      env
+      env,
     );
 
     const byName = Object.fromEntries(snapshot.workers.map((w) => [w.name, w]));
@@ -302,7 +302,7 @@ test("failed rework peer fails waiting verifier, skips deployer with zero calls,
     const systemNotices = snapshot.board.filter((m) => m.kind === "system");
     assert.ok(
       systemNotices.some((m) => m.text.includes("Worker @verifier failed:") && m.text.includes("@author")),
-      `Expected system board notice for @verifier failure, got: ${JSON.stringify(systemNotices)}`
+      `Expected system board notice for @verifier failure, got: ${JSON.stringify(systemNotices)}`,
     );
   } finally {
     await gateway.close().catch(() => {});
@@ -321,15 +321,15 @@ test("exhausted maxWakeups fails waiting verifier and skips deployer", async () 
       if (lastMsg?.role !== "tool") authorTurns++;
       if (authorTurns === 1) {
         return {
-          body: buildToolCallResponse("finish_task", { summary: "Initial draft." }, "call_author_1")
+          body: buildToolCallResponse("finish_task", { summary: "Initial draft." }, "call_author_1"),
         };
       }
       return {
         body: buildToolCallResponse(
           "finish_task",
           { summary: `Applied rework #${authorTurns - 1}.`, nextMention: "@verifier" },
-          `call_author_rework_${authorTurns}`
-        )
+          `call_author_rework_${authorTurns}`,
+        ),
       };
     }
 
@@ -343,15 +343,15 @@ test("exhausted maxWakeups fails waiting verifier and skips deployer", async () 
         body: buildToolCallResponse(
           "board_post",
           { to: ["@author"], kind: "fix_request", text: `Still failing check #${verifierTurns}.` },
-          `call_verifier_fix_${verifierTurns}`
-        )
+          `call_verifier_fix_${verifierTurns}`,
+        ),
       };
     }
 
     if (workerName === "deployer") {
       deployerCalls++;
       return {
-        body: buildToolCallResponse("finish_task", { summary: "Deployed." }, "call_deployer_1")
+        body: buildToolCallResponse("finish_task", { summary: "Deployed." }, "call_deployer_1"),
       };
     }
 
@@ -363,7 +363,7 @@ test("exhausted maxWakeups fails waiting verifier and skips deployer", async () 
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const { swarmId, snapshot } = await startMagpieSwarm(
@@ -375,10 +375,10 @@ test("exhausted maxWakeups fails waiting verifier and skips deployer", async () 
         workers: [
           { name: "author", role: "author", task: "Implement feature", maxWakeups: 4 },
           { name: "verifier", role: "verifier", task: "Verify feature", dependsOn: ["author"], maxWakeups: 1 },
-          { name: "deployer", role: "author", task: "Deploy verified feature", dependsOn: ["verifier"] }
-        ]
+          { name: "deployer", role: "author", task: "Deploy verified feature", dependsOn: ["verifier"] },
+        ],
       },
-      env
+      env,
     );
 
     const byName = Object.fromEntries(snapshot.workers.map((w) => [w.name, w]));
@@ -395,7 +395,7 @@ test("exhausted maxWakeups fails waiting verifier and skips deployer", async () 
     const systemNotices = snapshot.board.filter((m) => m.kind === "system");
     assert.ok(
       systemNotices.some((m) => m.text.includes("Worker @verifier failed:") && m.text.includes("maxWakeups")),
-      `Expected system board notice for @verifier maxWakeups exhaustion, got: ${JSON.stringify(systemNotices)}`
+      `Expected system board notice for @verifier maxWakeups exhaustion, got: ${JSON.stringify(systemNotices)}`,
     );
   } finally {
     await gateway.close().catch(() => {});
@@ -414,15 +414,15 @@ test("healthy rework peer still reawakens waiting verifier and completes downstr
       if (lastMsg?.role !== "tool") authorTurns++;
       if (authorTurns === 1) {
         return {
-          body: buildToolCallResponse("finish_task", { summary: "Initial draft." }, "call_author_1")
+          body: buildToolCallResponse("finish_task", { summary: "Initial draft." }, "call_author_1"),
         };
       }
       return {
         body: buildToolCallResponse(
           "finish_task",
           { summary: "Applied requested fix.", nextMention: "@verifier" },
-          "call_author_2"
-        )
+          "call_author_2",
+        ),
       };
     }
 
@@ -436,19 +436,19 @@ test("healthy rework peer still reawakens waiting verifier and completes downstr
           body: buildToolCallResponse(
             "board_post",
             { to: ["@author"], kind: "fix_request", text: "Fix minor lint issue." },
-            "call_verifier_fix_1"
-          )
+            "call_verifier_fix_1",
+          ),
         };
       }
       return {
-        body: buildToolCallResponse("finish_task", { summary: "Re-verified and approved." }, "call_verifier_done")
+        body: buildToolCallResponse("finish_task", { summary: "Re-verified and approved." }, "call_verifier_done"),
       };
     }
 
     if (workerName === "deployer") {
       deployerCalls++;
       return {
-        body: buildToolCallResponse("finish_task", { summary: "Deployed successfully." }, "call_deployer_1")
+        body: buildToolCallResponse("finish_task", { summary: "Deployed successfully." }, "call_deployer_1"),
       };
     }
 
@@ -460,7 +460,7 @@ test("healthy rework peer still reawakens waiting verifier and completes downstr
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const { snapshot } = await startMagpieSwarm(
@@ -472,10 +472,10 @@ test("healthy rework peer still reawakens waiting verifier and completes downstr
         workers: [
           { name: "author", role: "author", task: "Implement feature" },
           { name: "verifier", role: "verifier", task: "Verify feature", dependsOn: ["author"] },
-          { name: "deployer", role: "author", task: "Deploy verified feature", dependsOn: ["verifier"] }
-        ]
+          { name: "deployer", role: "author", task: "Deploy verified feature", dependsOn: ["verifier"] },
+        ],
       },
-      env
+      env,
     );
 
     const byName = Object.fromEntries(snapshot.workers.map((w) => [w.name, w]));
@@ -504,13 +504,13 @@ test("finalizeSwarmIfIdle records distinct failure reasons for missing peer, unk
     const wDownstream = makeUnitWorker({
       name: "w_downstream",
       status: "pending",
-      dependsOn: ["w_stopped"]
+      dependsOn: ["w_stopped"],
     });
 
     const rt1 = createUnitRuntime({
       tmpDir,
       env,
-      workers: [stoppedPeer, wMissing, wUnknown, wStopped, wDownstream]
+      workers: [stoppedPeer, wMissing, wUnknown, wStopped, wDownstream],
     });
     await finalizeSwarmIfIdle(rt1);
 
@@ -545,7 +545,7 @@ test("finalizeSwarmIfIdle records distinct failure reasons for missing peer, unk
     const rt2 = createUnitRuntime({
       tmpDir,
       env,
-      workers: [wA, wB, wAfter]
+      workers: [wA, wB, wAfter],
     });
     await finalizeSwarmIfIdle(rt2);
 

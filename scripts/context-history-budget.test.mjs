@@ -4,27 +4,10 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import {
-  compactMessagesIfNeeded,
-  createMagpieAgentActor,
-  loadSavedAgent,
-  runMagpieAgentTask
-} from "./agent-loop.mjs";
-import {
-  loadContextFiles,
-  preloadContextSpecs,
-  preloadRawContextSpecs
-} from "./context-loader.mjs";
-import {
-  enforcePersistedHistoryBudget,
-  serializedPrettyJsonBytes
-} from "./history-budget.mjs";
-import {
-  appendSessionTurn,
-  askMagpieModel,
-  loadSessionHistory,
-  saveSessionHistory
-} from "./magpie-client.mjs";
+import { compactMessagesIfNeeded, createMagpieAgentActor, loadSavedAgent, runMagpieAgentTask } from "./agent-loop.mjs";
+import { loadContextFiles, preloadContextSpecs, preloadRawContextSpecs } from "./context-loader.mjs";
+import { enforcePersistedHistoryBudget, serializedPrettyJsonBytes } from "./history-budget.mjs";
+import { appendSessionTurn, askMagpieModel, loadSessionHistory, saveSessionHistory } from "./magpie-client.mjs";
 import { buildInitialWorkerPrompt } from "./swarm-engine.mjs";
 
 function assertValidToolCallPairing(messages) {
@@ -39,12 +22,12 @@ function assertValidToolCallPairing(messages) {
     if (m.role === "tool") {
       assert.ok(
         i > 0 && (messages[i - 1].role === "assistant" || messages[i - 1].role === "tool"),
-        `Orphaned tool message at index ${i} (prev role=${messages[i - 1]?.role})`
+        `Orphaned tool message at index ${i} (prev role=${messages[i - 1]?.role})`,
       );
       if (m.tool_call_id) {
         assert.ok(
           seenAssistantCallIds.has(m.tool_call_id),
-          `Tool result "${m.tool_call_id}" has no preceding assistant tool_call`
+          `Tool result "${m.tool_call_id}" has no preceding assistant tool_call`,
         );
       }
     }
@@ -54,7 +37,7 @@ function assertValidToolCallPairing(messages) {
 async function createMockGatewayServer(handler) {
   const capturedRequests = [];
   const server = http.createServer((req, res) => {
-    if (req.url && req.url.endsWith("/models")) {
+    if (req.url?.endsWith("/models")) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -63,10 +46,10 @@ async function createMockGatewayServer(handler) {
               id: "openai/gpt-test",
               owned_by: "openai",
               tool_call: true,
-              reasoning: false
-            }
-          ]
-        })
+              reasoning: false,
+            },
+          ],
+        }),
       );
       return;
     }
@@ -93,7 +76,7 @@ async function createMockGatewayServer(handler) {
     async close() {
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
-    }
+    },
   };
 }
 
@@ -101,11 +84,7 @@ test("preloadContextSpecs and preloadRawContextSpecs deduplicate repeated paths 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-dedupe-spec-"));
   try {
     await fsp.mkdir(path.join(tmpDir, "sub"), { recursive: true });
-    await fsp.writeFile(
-      path.join(tmpDir, "alpha.txt"),
-      "line1\nline2\nline3\nline4\nline5\n",
-      "utf8"
-    );
+    await fsp.writeFile(path.join(tmpDir, "alpha.txt"), "line1\nline2\nline3\nline4\nline5\n", "utf8");
     await fsp.writeFile(path.join(tmpDir, "beta.txt"), "beta-content\n", "utf8");
 
     assert.equal(preloadContextSpecs, preloadRawContextSpecs);
@@ -118,9 +97,9 @@ test("preloadContextSpecs and preloadRawContextSpecs deduplicate repeated paths 
         "alpha.txt:1-2",
         "beta.txt:1-1",
         "./beta.txt#L1-L1",
-        "beta.txt:1-1"
+        "beta.txt:1-1",
       ],
-      tmpDir
+      tmpDir,
     );
 
     // alpha.txt full file appears once (and absorbs alpha.txt:1-2); beta.txt:1-1 appears once
@@ -131,10 +110,9 @@ test("preloadContextSpecs and preloadRawContextSpecs deduplicate repeated paths 
     assert.equal(loaded[1].spec.filePath, path.join(tmpDir, "beta.txt"));
 
     // Distinct line ranges of the same file are both preserved
-    const distinctRanges = await loadContextFiles(
-      ["alpha.txt:1-2", "alpha.txt:4-5", "./alpha.txt#L1-L2"],
-      { cwd: tmpDir }
-    );
+    const distinctRanges = await loadContextFiles(["alpha.txt:1-2", "alpha.txt:4-5", "./alpha.txt#L1-L2"], {
+      cwd: tmpDir,
+    });
     assert.equal(distinctRanges.textBlocks.length, 2);
     assert.equal(distinctRanges.textEntries.length, 2);
   } finally {
@@ -160,10 +138,10 @@ test("actor.runTurn and resumed runMagpieAgentTask track seed file hashes and in
       {
         index: 0,
         message: { role: "assistant", content: `Reply #${callNum}` },
-        finish_reason: "stop"
-      }
+        finish_reason: "stop",
+      },
     ],
-    usage: { prompt_tokens: 10, completion_tokens: 5 }
+    usage: { prompt_tokens: 10, completion_tokens: 5 },
   }));
 
   try {
@@ -176,9 +154,9 @@ test("actor.runTurn and resumed runMagpieAgentTask track seed file hashes and in
         endpoint: "chat",
         workspaceRoot: wsDir,
         seedFiles: ["seed-a.txt", "./seed-a.txt"],
-        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false }
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false },
       },
-      env
+      env,
     );
 
     await actor.runTurn("Turn 1 prompt");
@@ -188,7 +166,7 @@ test("actor.runTurn and resumed runMagpieAgentTask track seed file hashes and in
     assert.equal(
       turn1UserMsgs[0].content.split("SEED_A_V1_UNIQUE_TOKEN").length - 1,
       1,
-      "Duplicate seed path must only appear once on turn 1"
+      "Duplicate seed path must only appear once on turn 1",
     );
 
     // Turn 2 with unchanged seed file -> zero Additional Seed Files
@@ -215,9 +193,9 @@ test("actor.runTurn and resumed runMagpieAgentTask track seed file hashes and in
         workspaceRoot: wsDir,
         task: "Initial persisted task",
         seedFiles: ["seed-a.txt"],
-        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false }
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false },
       },
-      env
+      env,
     );
     const saved1 = await loadSavedAgent(run1.agentId, env);
     assert.ok(saved1.injectedSeedFiles && Object.keys(saved1.injectedSeedFiles).length === 1);
@@ -231,9 +209,9 @@ test("actor.runTurn and resumed runMagpieAgentTask track seed file hashes and in
         workspaceRoot: wsDir,
         task: "Resumed turn unchanged",
         seedFiles: ["seed-a.txt"],
-        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false }
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false },
       },
-      env
+      env,
     );
     const resumedReqUnchanged = gateway.capturedRequests[gateway.capturedRequests.length - 1].body.messages;
     const lastUserUnchanged = resumedReqUnchanged.filter((m) => m.role === "user").at(-1);
@@ -248,9 +226,9 @@ test("actor.runTurn and resumed runMagpieAgentTask track seed file hashes and in
         workspaceRoot: wsDir,
         task: "Resumed turn with new seed",
         seedFiles: ["seed-a.txt", "seed-b.txt"],
-        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false }
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false },
       },
-      env
+      env,
     );
     const resumedReqNewSeed = gateway.capturedRequests[gateway.capturedRequests.length - 1].body.messages;
     const lastUserNewSeed = resumedReqNewSeed.filter((m) => m.role === "user").at(-1);
@@ -271,10 +249,10 @@ test("actor.runTurn and resumed runMagpieAgentTask track seed file hashes and in
         messages: [
           { role: "system", content: "sys" },
           { role: "user", content: "old task" },
-          { role: "assistant", content: "old reply" }
-        ]
+          { role: "assistant", content: "old reply" },
+        ],
       }),
-      "utf8"
+      "utf8",
     );
     await runMagpieAgentTask(
       {
@@ -284,9 +262,9 @@ test("actor.runTurn and resumed runMagpieAgentTask track seed file hashes and in
         workspaceRoot: wsDir,
         task: "Legacy resume",
         seedFiles: ["seed-b.txt"],
-        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false }
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false },
       },
-      env
+      env,
     );
     const legacyReq = gateway.capturedRequests[gateway.capturedRequests.length - 1].body.messages;
     const legacyLastUser = legacyReq.filter((m) => m.role === "user").at(-1);
@@ -307,7 +285,7 @@ test("buildInitialWorkerPrompt includes each completed upstream summary once and
     filesModified: ["src/app.mjs"],
     verifyResult: { command: "npm test", exitCode: 0 },
     worktreePath: null,
-    lastSummary: "AUTHOR_UNIQUE_SUMMARY_XYZ"
+    lastSummary: "AUTHOR_UNIQUE_SUMMARY_XYZ",
   };
   const peerB = {
     name: "researcher",
@@ -318,7 +296,7 @@ test("buildInitialWorkerPrompt includes each completed upstream summary once and
     filesModified: [],
     verifyResult: null,
     worktreePath: null,
-    lastSummary: "RESEARCHER_SUMMARY_ABC"
+    lastSummary: "RESEARCHER_SUMMARY_ABC",
   };
   const downstream = {
     name: "verifier",
@@ -326,14 +304,14 @@ test("buildInitialWorkerPrompt includes each completed upstream summary once and
     phase: 2,
     status: "pending",
     dependsOn: ["author"],
-    task: "Verify author changes."
+    task: "Verify author changes.",
   };
 
   const runtime = {
     workerMap: new Map([
       ["author", upstreamA],
       ["researcher", peerB],
-      ["verifier", downstream]
+      ["verifier", downstream],
     ]),
     board: [
       {
@@ -342,7 +320,7 @@ test("buildInitialWorkerPrompt includes each completed upstream summary once and
         from: "author",
         to: ["@all"],
         kind: "message",
-        text: "AUTHOR_PROGRESS_NOTE_KEEP"
+        text: "AUTHOR_PROGRESS_NOTE_KEEP",
       },
       {
         seq: 2,
@@ -350,7 +328,7 @@ test("buildInitialWorkerPrompt includes each completed upstream summary once and
         from: "author",
         to: ["@coordinator"],
         kind: "done",
-        text: "[done] AUTHOR_UNIQUE_SUMMARY_XYZ"
+        text: "[done] AUTHOR_UNIQUE_SUMMARY_XYZ",
       },
       {
         seq: 3,
@@ -358,24 +336,24 @@ test("buildInitialWorkerPrompt includes each completed upstream summary once and
         from: "researcher",
         to: ["@coordinator"],
         kind: "done",
-        text: "[done] RESEARCHER_SUMMARY_ABC"
-      }
-    ]
+        text: "[done] RESEARCHER_SUMMARY_ABC",
+      },
+    ],
   };
 
   const prompt = buildInitialWorkerPrompt(runtime, downstream);
   assert.equal(
     prompt.split("AUTHOR_UNIQUE_SUMMARY_XYZ").length - 1,
     1,
-    "Upstream dependency summary must appear exactly once"
+    "Upstream dependency summary must appear exactly once",
   );
   assert.ok(
     prompt.includes("AUTHOR_PROGRESS_NOTE_KEEP"),
-    "Non-done board messages from upstream dependencies must be preserved"
+    "Non-done board messages from upstream dependencies must be preserved",
   );
   assert.ok(
     prompt.includes("RESEARCHER_SUMMARY_ABC"),
-    "Done board messages from non-dependency workers must be preserved"
+    "Done board messages from non-dependency workers must be preserved",
   );
 });
 
@@ -383,11 +361,11 @@ test("compactMessagesIfNeeded compacts user/assistant/tool messages without in-p
   // 1. Pure user/assistant history (0 tool messages) triggers checkpoint when over byte budget
   const chatOnly = [
     { role: "system", content: "System prompt" },
-    { role: "user", content: "USER_OLD_1 " + "u".repeat(3000) },
-    { role: "assistant", content: "ASST_OLD_1 " + "a".repeat(3000) },
-    { role: "user", content: "USER_OLD_2 " + "u".repeat(3000) },
-    { role: "assistant", content: "ASST_OLD_2 " + "a".repeat(3000) },
-    { role: "user", content: "USER_RECENT" }
+    { role: "user", content: `USER_OLD_1 ${"u".repeat(3000)}` },
+    { role: "assistant", content: `ASST_OLD_1 ${"a".repeat(3000)}` },
+    { role: "user", content: `USER_OLD_2 ${"u".repeat(3000)}` },
+    { role: "assistant", content: `ASST_OLD_2 ${"a".repeat(3000)}` },
+    { role: "user", content: "USER_RECENT" },
   ];
   const oldUserRef = chatOnly[1];
   const oldUserOrig = oldUserRef.content;
@@ -408,12 +386,12 @@ test("compactMessagesIfNeeded compacts user/assistant/tool messages without in-p
     const asst = {
       role: "assistant",
       content: `Calling tool ${i}`,
-      tool_calls: [{ id: `call_${i}`, type: "function", function: { name: "read_file", arguments: "{}" } }]
+      tool_calls: [{ id: `call_${i}`, type: "function", function: { name: "read_file", arguments: "{}" } }],
     };
     const tool = {
       role: "tool",
       tool_call_id: `call_${i}`,
-      content: `TOOL_RES_${i}: ` + "T".repeat(2500)
+      content: `TOOL_RES_${i}: ${"T".repeat(2500)}`,
     };
     toolRefs.push({ ref: tool, orig: tool.content });
     withTools.push(asst, tool);
@@ -451,14 +429,14 @@ test("post-loop step-budget wrap-up runs compaction before calling invokeMagpieR
                 {
                   id: "call_read_big",
                   type: "function",
-                  function: { name: "read_file", arguments: JSON.stringify({ path: "big.txt" }) }
-                }
-              ]
+                  function: { name: "read_file", arguments: JSON.stringify({ path: "big.txt" }) },
+                },
+              ],
             },
-            finish_reason: "tool_calls"
-          }
+            finish_reason: "tool_calls",
+          },
         ],
-        usage: { prompt_tokens: 10, completion_tokens: 5 }
+        usage: { prompt_tokens: 10, completion_tokens: 5 },
       };
     }
     // Call 2: post-loop wrap-up call
@@ -469,10 +447,10 @@ test("post-loop step-budget wrap-up runs compaction before calling invokeMagpieR
         {
           index: 0,
           message: { role: "assistant", content: "Wrapped up cleanly." },
-          finish_reason: "stop"
-        }
+          finish_reason: "stop",
+        },
       ],
-      usage: { prompt_tokens: 10, completion_tokens: 5 }
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
     };
   });
 
@@ -486,9 +464,9 @@ test("post-loop step-budget wrap-up runs compaction before calling invokeMagpieR
         task: "Inspect big.txt",
         maxSteps: 1,
         maxContextBytes: 3500,
-        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false }
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false },
       },
-      env
+      env,
     );
 
     assert.equal(res.exhaustedSteps, true);
@@ -500,7 +478,7 @@ test("post-loop step-budget wrap-up runs compaction before calling invokeMagpieR
     assert.ok(wrapBytes <= 3500, `Expected wrap-up request <= 3500 bytes, got ${wrapBytes}`);
     assert.ok(
       wrapMessages.some((m) => m.role === "user" && String(m.content).startsWith("[Context Checkpoint:")),
-      "Expected wrap-up request to include compacted checkpoint message"
+      "Expected wrap-up request to include compacted checkpoint message",
     );
     assertValidToolCallPairing(wrapMessages);
   } finally {
@@ -521,24 +499,24 @@ test("saveSessionHistory and runMagpieAgentTask enforce configured total byte li
   const sessionMessages = [];
   for (let i = 0; i < 8; i++) {
     sessionMessages.push(
-      { role: "user", content: `Prompt ${i}: ` + "P".repeat(1200) },
+      { role: "user", content: `Prompt ${i}: ${"P".repeat(1200)}` },
       {
         role: "assistant",
         content: `Calling tool ${i}`,
-        tool_calls: [{ id: `sess_tc_${i}`, type: "function", function: { name: "search_text", arguments: "{}" } }]
+        tool_calls: [{ id: `sess_tc_${i}`, type: "function", function: { name: "search_text", arguments: "{}" } }],
       },
-      { role: "tool", tool_call_id: `sess_tc_${i}`, content: `Result ${i}: ` + "R".repeat(1200) },
-      { role: "assistant", content: `Final ${i}: ` + "F".repeat(800) }
+      { role: "tool", tool_call_id: `sess_tc_${i}`, content: `Result ${i}: ${"R".repeat(1200)}` },
+      { role: "assistant", content: `Final ${i}: ${"F".repeat(800)}` },
     );
   }
   await saveSessionHistory("budget-sess", "openai/gpt-test", sessionMessages, env, {
-    maxBytes: sessionBudget
+    maxBytes: sessionBudget,
   });
   const sessFilePath = path.join(dataDir, "sessions", "budget-sess.json");
   const sessStat = await fsp.stat(sessFilePath);
   assert.ok(
     sessStat.size <= sessionBudget,
-    `Expected sessions/budget-sess.json <= ${sessionBudget} bytes, got ${sessStat.size}`
+    `Expected sessions/budget-sess.json <= ${sessionBudget} bytes, got ${sessStat.size}`,
   );
   const loadedSess = await loadSessionHistory("budget-sess", env);
   assertValidToolCallPairing(loadedSess.messages);
@@ -548,11 +526,11 @@ test("saveSessionHistory and runMagpieAgentTask enforce configured total byte li
     "giant-sess",
     "openai/gpt-test",
     [
-      { role: "user", content: "GIANT_USER_" + "X".repeat(20_000) },
-      { role: "assistant", content: "GIANT_ASST_" + "Y".repeat(20_000) }
+      { role: "user", content: `GIANT_USER_${"X".repeat(20_000)}` },
+      { role: "assistant", content: `GIANT_ASST_${"Y".repeat(20_000)}` },
     ],
     env,
-    { maxBytes: 2048 }
+    { maxBytes: 2048 },
   );
   const giantStat = await fsp.stat(path.join(dataDir, "sessions", "giant-sess.json"));
   assert.ok(giantStat.size <= 2048, `Expected giant-sess.json <= 2048 bytes, got ${giantStat.size}`);
@@ -565,11 +543,11 @@ test("saveSessionHistory and runMagpieAgentTask enforce configured total byte li
     choices: [
       {
         index: 0,
-        message: { role: "assistant", content: `Large reply ${callNum}: ` + "Z".repeat(2500) },
-        finish_reason: "stop"
-      }
+        message: { role: "assistant", content: `Large reply ${callNum}: ${"Z".repeat(2500)}` },
+        finish_reason: "stop",
+      },
     ],
-    usage: { prompt_tokens: 10, completion_tokens: 5 }
+    usage: { prompt_tokens: 10, completion_tokens: 5 },
   }));
 
   try {
@@ -578,11 +556,11 @@ test("saveSessionHistory and runMagpieAgentTask enforce configured total byte li
         model: "openai/gpt-test",
         endpoint: "chat",
         workspaceRoot: wsDir,
-        task: "Turn 1 " + "Q".repeat(2500),
+        task: `Turn 1 ${"Q".repeat(2500)}`,
         maxHistoryBytes: agentBudget,
-        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false }
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false },
       },
-      env
+      env,
     );
     for (let turn = 2; turn <= 4; turn++) {
       await runMagpieAgentTask(
@@ -591,17 +569,17 @@ test("saveSessionHistory and runMagpieAgentTask enforce configured total byte li
           model: "openai/gpt-test",
           endpoint: "chat",
           workspaceRoot: wsDir,
-          task: `Turn ${turn} ` + "Q".repeat(2500),
+          task: `Turn ${turn} ${"Q".repeat(2500)}`,
           maxHistoryBytes: agentBudget,
-          configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false }
+          configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false },
         },
-        env
+        env,
       );
       const agentPath = path.join(dataDir, "agents", `${first.agentId}.json`);
       const agentStat = await fsp.stat(agentPath);
       assert.ok(
         agentStat.size <= agentBudget,
-        `Expected agents/${first.agentId}.json <= ${agentBudget} bytes after turn ${turn}, got ${agentStat.size}`
+        `Expected agents/${first.agentId}.json <= ${agentBudget} bytes after turn ${turn}, got ${agentStat.size}`,
       );
       const saved = await loadSavedAgent(first.agentId, env);
       assertValidToolCallPairing(saved.messages);
@@ -621,12 +599,12 @@ test("enforcePersistedHistoryBudget trims multi-byte optional summaries first, t
     endpoint: "chat",
     workspaceRoot: "/tmp/ws",
     lastSummary: "中".repeat(1200),
-    messages: [{ role: "user", content: "hi" }]
+    messages: [{ role: "user", content: "hi" }],
   };
   const res1 = enforcePersistedHistoryBudget(payloadWithCjkSummary, 1024);
   assert.ok(
     res1.totalBytes <= 1024,
-    `Expected totalBytes <= 1024 after trimming multi-byte lastSummary, got ${res1.totalBytes}`
+    `Expected totalBytes <= 1024 after trimming multi-byte lastSummary, got ${res1.totalBytes}`,
   );
   assert.equal(serializedPrettyJsonBytes(payloadWithCjkSummary), res1.totalBytes);
   assert.equal(res1.droppedGroups, 0, "Short message must not be dropped when trimming optional summary suffices");
@@ -634,7 +612,10 @@ test("enforcePersistedHistoryBudget trims multi-byte optional summaries first, t
   assert.ok(res1.trimmedFields.includes("lastSummary"));
   assert.deepEqual(payloadWithCjkSummary.messages, [{ role: "user", content: "hi" }]);
   assert.ok(payloadWithCjkSummary.lastSummary.length > 0 && payloadWithCjkSummary.lastSummary.length < 1200);
-  assert.ok(!payloadWithCjkSummary.lastSummary.includes("\uFFFD"), "Truncated UTF-8 summary must not contain replacement chars");
+  assert.ok(
+    !payloadWithCjkSummary.lastSummary.includes("\uFFFD"),
+    "Truncated UTF-8 summary must not contain replacement chars",
+  );
 
   // 2. Oversized optional metadata fields (filesRead, injectedSeedFiles) are trimmed to satisfy budget
   const payloadWithLargeMetadata = {
@@ -643,26 +624,26 @@ test("enforcePersistedHistoryBudget trims multi-byte optional summaries first, t
     workspaceRoot: "/tmp/ws",
     filesRead: Array.from({ length: 60 }, (_, i) => `src/module-${i}/implementation-file-${i}.mjs`),
     injectedSeedFiles: Object.fromEntries(
-      Array.from({ length: 20 }, (_, i) => [`/tmp/ws/seed-${i}.txt`, "a".repeat(64)])
+      Array.from({ length: 20 }, (_, i) => [`/tmp/ws/seed-${i}.txt`, "a".repeat(64)]),
     ),
     lastSummary: "ok",
-    messages: [{ role: "user", content: "hi" }]
+    messages: [{ role: "user", content: "hi" }],
   };
   const res2 = enforcePersistedHistoryBudget(payloadWithLargeMetadata, 1024);
   assert.ok(res2.totalBytes <= 1024, `Expected totalBytes <= 1024, got ${res2.totalBytes}`);
   assert.equal(serializedPrettyJsonBytes(payloadWithLargeMetadata), res2.totalBytes);
   assert.ok(
     res2.trimmedFields.includes("filesRead") || res2.trimmedFields.includes("injectedSeedFiles"),
-    `Expected optional metadata fields to be trimmed, got ${JSON.stringify(res2.trimmedFields)}`
+    `Expected optional metadata fields to be trimmed, got ${JSON.stringify(res2.trimmedFields)}`,
   );
 
   // 3. Required fields alone exceeding budget throw an explicit RangeError instead of silently exceeding maxBytes
   const impossiblePayload = {
     agentId: "agent_impossible",
     model: "openai/gpt-test",
-    workspaceRoot: "/" + "segment/".repeat(200),
+    workspaceRoot: `/${"segment/".repeat(200)}`,
     lastSummary: "中".repeat(200),
-    messages: [{ role: "user", content: "hi" }]
+    messages: [{ role: "user", content: "hi" }],
   };
   assert.throws(
     () => enforcePersistedHistoryBudget(impossiblePayload, 1024),
@@ -672,7 +653,7 @@ test("enforcePersistedHistoryBudget trims multi-byte optional summaries first, t
       assert.equal(err.budget, 1024);
       assert.ok(err.totalBytes > 1024);
       return true;
-    }
+    },
   );
 });
 
@@ -691,10 +672,10 @@ test("runMagpieAgentTask enforces on-disk byte budget with 1200-char multi-byte 
       {
         index: 0,
         message: { role: "assistant", content: cjkAnswer },
-        finish_reason: "stop"
-      }
+        finish_reason: "stop",
+      },
     ],
-    usage: { prompt_tokens: 10, completion_tokens: 5 }
+    usage: { prompt_tokens: 10, completion_tokens: 5 },
   }));
 
   try {
@@ -706,16 +687,13 @@ test("runMagpieAgentTask enforces on-disk byte budget with 1200-char multi-byte 
         workspaceRoot: wsDir,
         task: "请输出简短中文总结",
         maxHistoryBytes: 1024,
-        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false }
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false },
       },
-      env
+      env,
     );
     const agentPath = path.join(dataDir, "agents", `${res.agentId}.json`);
     const stat = await fsp.stat(agentPath);
-    assert.ok(
-      stat.size <= 1024,
-      `Expected on-disk agents/${res.agentId}.json <= 1024 bytes, got ${stat.size}`
-    );
+    assert.ok(stat.size <= 1024, `Expected on-disk agents/${res.agentId}.json <= 1024 bytes, got ${stat.size}`);
     const saved = await loadSavedAgent(res.agentId, env);
     assert.ok(saved, "Saved agent JSON must parse cleanly");
     assert.ok(!String(saved.lastSummary || "").includes("\uFFFD"), "Saved lastSummary must be valid UTF-8");
@@ -724,7 +702,10 @@ test("runMagpieAgentTask enforces on-disk byte budget with 1200-char multi-byte 
     // 2. When required fields alone exceed budget, persistence fails explicitly without writing an over-budget file
     const deepSubDir = path.join(
       wsDir,
-      ...Array.from({ length: 18 }, (_, i) => `nested-directory-segment-${String(i).padStart(2, "0")}-abcdef0123456789`)
+      ...Array.from(
+        { length: 18 },
+        (_, i) => `nested-directory-segment-${String(i).padStart(2, "0")}-abcdef0123456789`,
+      ),
     );
     await fsp.mkdir(deepSubDir, { recursive: true });
     const agentsDir = path.join(dataDir, "agents");
@@ -738,11 +719,11 @@ test("runMagpieAgentTask enforces on-disk byte budget with 1200-char multi-byte 
             workspaceRoot: deepSubDir,
             task: "hi",
             maxHistoryBytes: 1024,
-            configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false }
+            configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false },
           },
-          env
+          env,
         ),
-      (err) => err instanceof RangeError && err.code === "ERR_HISTORY_BUDGET_EXCEEDED"
+      (err) => err instanceof RangeError && err.code === "ERR_HISTORY_BUDGET_EXCEEDED",
     );
     const filesAfter = await fsp.readdir(agentsDir);
     assert.deepEqual(filesAfter, filesBefore, "Over-budget agent payload must not be written to disk");
@@ -763,13 +744,13 @@ test("concurrent appendSessionTurn calls serialize under lock, enforce full-payl
     await Promise.all([
       appendSessionTurn("fit-sess", "openai/gpt-test", "fit-u1", "fit-a1", env, { maxBytes: 4096 }),
       appendSessionTurn("fit-sess", "openai/gpt-test", "fit-u2", "fit-a2", env, { maxBytes: 4096 }),
-      appendSessionTurn("fit-sess", "openai/gpt-test", "fit-u3", "fit-a3", env, { maxBytes: 4096 })
+      appendSessionTurn("fit-sess", "openai/gpt-test", "fit-u3", "fit-a3", env, { maxBytes: 4096 }),
     ]);
     const fitLoaded = await loadSessionHistory("fit-sess", env);
     assert.equal(fitLoaded.messages.length, 6, "All 3 concurrent turns must be preserved when within budget");
     assert.deepEqual(
       new Set(fitLoaded.messages.map((m) => m.content)),
-      new Set(["fit-u1", "fit-a1", "fit-u2", "fit-a2", "fit-u3", "fit-a3"])
+      new Set(["fit-u1", "fit-a1", "fit-u2", "fit-a2", "fit-u3", "fit-a3"]),
     );
 
     // 2. Seed a session with tool-call/tool-result history, then fire concurrent appends that exceed budget
@@ -778,17 +759,17 @@ test("concurrent appendSessionTurn calls serialize under lock, enforce full-payl
       "trim-sess",
       "openai/gpt-test",
       [
-        { role: "user", content: "seed-user: " + "S".repeat(300) },
+        { role: "user", content: `seed-user: ${"S".repeat(300)}` },
         {
           role: "assistant",
           content: "seed-call",
-          tool_calls: [{ id: "tc_seed_1", type: "function", function: { name: "read_file", arguments: "{}" } }]
+          tool_calls: [{ id: "tc_seed_1", type: "function", function: { name: "read_file", arguments: "{}" } }],
         },
-        { role: "tool", tool_call_id: "tc_seed_1", content: "seed-tool-result: " + "T".repeat(300) },
-        { role: "assistant", content: "seed-final: " + "F".repeat(200) }
+        { role: "tool", tool_call_id: "tc_seed_1", content: `seed-tool-result: ${"T".repeat(300)}` },
+        { role: "assistant", content: `seed-final: ${"F".repeat(200)}` },
       ],
       env,
-      { maxBytes: budget }
+      { maxBytes: budget },
     );
 
     const results = await Promise.all(
@@ -796,21 +777,18 @@ test("concurrent appendSessionTurn calls serialize under lock, enforce full-payl
         appendSessionTurn(
           "trim-sess",
           "openai/gpt-test",
-          `并发提问-${idx}-` + "问".repeat(120),
-          `并发回答-${idx}-` + "答".repeat(120),
+          `并发提问-${idx}-${"问".repeat(120)}`,
+          `并发回答-${idx}-${"答".repeat(120)}`,
           env,
-          { maxBytes: budget }
-        )
-      )
+          { maxBytes: budget },
+        ),
+      ),
     );
 
     for (const saved of results) {
       assert.equal(saved.backupRefreshed, true);
       assert.equal(saved.backupError, null);
-      assert.ok(
-        serializedPrettyJsonBytes(saved) <= budget,
-        `Each locked append result must fit <= ${budget} bytes`
-      );
+      assert.ok(serializedPrettyJsonBytes(saved) <= budget, `Each locked append result must fit <= ${budget} bytes`);
     }
 
     const primaryPath = path.join(sessionsDir, "trim-sess.json");
@@ -824,11 +802,11 @@ test("concurrent appendSessionTurn calls serialize under lock, enforce full-payl
     assert.ok(loaded.messages.length >= 2, "Latest turn must remain after concurrent append + trimming");
     assert.ok(
       !loaded.messages.some((m) => String(m.content).includes("\uFFFD")),
-      "Trimmed UTF-8 messages must not contain replacement characters"
+      "Trimmed UTF-8 messages must not contain replacement characters",
     );
     assert.ok(
       loaded.messages.some((m) => String(m.content).includes("并发回答-")),
-      "Surviving history must contain committed concurrent turns"
+      "Surviving history must contain committed concurrent turns",
     );
 
     const dirEntries = await fsp.readdir(sessionsDir);
@@ -856,11 +834,11 @@ test("concurrent askMagpieModel calls with maxSessionHistoryBytes enforce byte b
       choices: [
         {
           index: 0,
-          message: { role: "assistant", content: `回复[${tag}]:` + "汉".repeat(160) },
-          finish_reason: "stop"
-        }
+          message: { role: "assistant", content: `回复[${tag}]:${"汉".repeat(160)}` },
+          finish_reason: "stop",
+        },
       ],
-      usage: { prompt_tokens: 10, completion_tokens: 5 }
+      usage: { prompt_tokens: 10, completion_tokens: 5 },
     };
   });
 
@@ -875,34 +853,34 @@ test("concurrent askMagpieModel calls with maxSessionHistoryBytes enforce byte b
           model: "openai/gpt-test",
           endpoint: "chat",
           sessionId: "ask-trim-sess",
-          prompt: "turn-A " + "A".repeat(220),
+          prompt: `turn-A ${"A".repeat(220)}`,
           maxSessionHistoryBytes: budget,
-          configOverrides
+          configOverrides,
         },
-        env
+        env,
       ),
       askMagpieModel(
         {
           model: "openai/gpt-test",
           endpoint: "chat",
           sessionId: "ask-trim-sess",
-          prompt: "turn-B " + "B".repeat(220),
+          prompt: `turn-B ${"B".repeat(220)}`,
           maxSessionHistoryBytes: budget,
-          configOverrides
+          configOverrides,
         },
-        env
+        env,
       ),
       askMagpieModel(
         {
           model: "openai/gpt-test",
           endpoint: "chat",
           sessionId: "ask-trim-sess",
-          prompt: "turn-C " + "C".repeat(220),
+          prompt: `turn-C ${"C".repeat(220)}`,
           maxSessionHistoryBytes: budget,
-          configOverrides
+          configOverrides,
         },
-        env
-      )
+        env,
+      ),
     ]);
 
     assert.ok(r1.content.includes("turn-A"));
@@ -913,7 +891,7 @@ test("concurrent askMagpieModel calls with maxSessionHistoryBytes enforce byte b
     const statAfterConcurrent = await fsp.stat(sessionPath);
     assert.ok(
       statAfterConcurrent.size <= budget,
-      `Expected ask-trim-sess.json <= ${budget} bytes after concurrent turns, got ${statAfterConcurrent.size}`
+      `Expected ask-trim-sess.json <= ${budget} bytes after concurrent turns, got ${statAfterConcurrent.size}`,
     );
 
     // 2. Post-commit .bak refresh EIO (Phase 3, after Phase 2 primary commit) during trimmed session append
@@ -939,29 +917,33 @@ test("concurrent askMagpieModel calls with maxSessionHistoryBytes enforce byte b
         model: "openai/gpt-test",
         endpoint: "chat",
         sessionId: "ask-trim-sess",
-        prompt: "turn-D-bak-eio " + "D".repeat(260),
+        prompt: `turn-D-bak-eio ${"D".repeat(260)}`,
         maxSessionHistoryBytes: budget,
-        configOverrides
+        configOverrides,
       },
-      env
+      env,
     );
 
     assert.equal(bakFailures, 1);
     assert.ok(r4.content.includes("turn-D-bak-eio"));
     assert.ok(
-      r4.notes.some((n) => n.includes('Session "ask-trim-sess" saved, but backup refresh failed') && n.includes("simulated backup refresh EIO")),
-      `Expected backup refresh failure note, got: ${JSON.stringify(r4.notes)}`
+      r4.notes.some(
+        (n) =>
+          n.includes('Session "ask-trim-sess" saved, but backup refresh failed') &&
+          n.includes("simulated backup refresh EIO"),
+      ),
+      `Expected backup refresh failure note, got: ${JSON.stringify(r4.notes)}`,
     );
 
     const statAfterBakEio = await fsp.stat(sessionPath);
     assert.ok(
       statAfterBakEio.size <= budget,
-      `Expected primary session <= ${budget} bytes after .bak EIO turn, got ${statAfterBakEio.size}`
+      `Expected primary session <= ${budget} bytes after .bak EIO turn, got ${statAfterBakEio.size}`,
     );
     const loaded = await loadSessionHistory("ask-trim-sess", env);
     assert.ok(
       loaded.messages.some((m) => String(m.content).includes("turn-D-bak-eio")),
-      "Primary session file must contain the committed turn even when post-commit .bak refresh failed"
+      "Primary session file must contain the committed turn even when post-commit .bak refresh failed",
     );
     assertValidToolCallPairing(loaded.messages);
 

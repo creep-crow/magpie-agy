@@ -3,12 +3,7 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
-import {
-  assertOptionalBoolean,
-  createMagpieAgentActor,
-  listSavedAgents,
-  runMagpieAgentTask
-} from "./agent-loop.mjs";
+import { assertOptionalBoolean, createMagpieAgentActor, listSavedAgents, runMagpieAgentTask } from "./agent-loop.mjs";
 import { MagpieMcpServer } from "./mcp-server.mjs";
 import { listMagpieSwarms, startMagpieSwarm } from "./swarm-engine.mjs";
 
@@ -20,12 +15,10 @@ const INVALID_BOOLEANS = [
   { label: "number 0", value: 0 },
   { label: "null", value: null },
   { label: "plain object", value: {} },
-  { label: "array", value: [] }
+  { label: "array", value: [] },
 ];
 
-const PRELOADED_MODELS = [
-  { id: "openai/gpt-5", owned_by: "openai", tool_call: true }
-];
+const PRELOADED_MODELS = [{ id: "openai/gpt-5", owned_by: "openai", tool_call: true }];
 
 async function withIsolatedDataDir(fn) {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-perm-val-"));
@@ -33,7 +26,7 @@ async function withIsolatedDataDir(fn) {
     ...process.env,
     PLUGIN_DATA: tmpDir,
     // Deliberately unreachable gateway so any accidental network/task execution fails loudly
-    MAGPIE_BASE_URL: "http://127.0.0.1:1/v1"
+    MAGPIE_BASE_URL: "http://127.0.0.1:1/v1",
   };
   try {
     return await fn({ tmpDir, env });
@@ -51,12 +44,12 @@ test("assertOptionalBoolean accepts undefined and real booleans, rejects non-boo
     assert.throws(
       () => assertOptionalBoolean(value, "allowShell"),
       (err) => err instanceof Error && /'allowShell' must be a boolean/i.test(err.message),
-      `Expected assertOptionalBoolean to reject ${label}`
+      `Expected assertOptionalBoolean to reject ${label}`,
     );
     assert.throws(
       () => assertOptionalBoolean(value, "allowWrite", 'Worker "w1"'),
       (err) => err instanceof Error && /Worker "w1": 'allowWrite' must be a boolean/i.test(err.message),
-      `Expected assertOptionalBoolean with worker context to reject ${label}`
+      `Expected assertOptionalBoolean with worker context to reject ${label}`,
     );
   }
 });
@@ -74,12 +67,12 @@ test("createMagpieAgentActor and runMagpieAgentTask reject non-boolean allowShel
                 verifyCommand: field === "allowShell" ? "echo should-not-run" : undefined,
                 preloadedModels: PRELOADED_MODELS,
                 preloadedRules: null,
-                prelistedFiles: []
+                prelistedFiles: [],
               },
-              env
+              env,
             ),
           (err) => err instanceof Error && new RegExp(`'${field}' must be a boolean`, "i").test(err.message),
-          `createMagpieAgentActor must reject ${field}=${label}`
+          `createMagpieAgentActor must reject ${field}=${label}`,
         );
 
         // Also test resume path (priorSession / resumeAgentId)
@@ -92,12 +85,12 @@ test("createMagpieAgentActor and runMagpieAgentTask reject non-boolean allowShel
                 [field]: value,
                 preloadedModels: PRELOADED_MODELS,
                 preloadedRules: null,
-                prelistedFiles: []
+                prelistedFiles: [],
               },
-              env
+              env,
             ),
           (err) => err instanceof Error && new RegExp(`'${field}' must be a boolean`, "i").test(err.message),
-          `createMagpieAgentActor (resume) must reject ${field}=${label}`
+          `createMagpieAgentActor (resume) must reject ${field}=${label}`,
         );
 
         await assert.rejects(
@@ -107,12 +100,12 @@ test("createMagpieAgentActor and runMagpieAgentTask reject non-boolean allowShel
                 task: "Inspect workspace",
                 resumeAgentId: "nonexistent-agent-id",
                 workspaceRoot: tmpDir,
-                [field]: value
+                [field]: value,
               },
-              env
+              env,
             ),
           (err) => err instanceof Error && new RegExp(`'${field}' must be a boolean`, "i").test(err.message),
-          `runMagpieAgentTask (resume) must reject ${field}=${label} before loading session`
+          `runMagpieAgentTask (resume) must reject ${field}=${label} before loading session`,
         );
       }
     }
@@ -127,7 +120,7 @@ test("createMagpieAgentActor preserves default and priorSession inheritance when
       workspaceRoot: tmpDir,
       preloadedModels: PRELOADED_MODELS,
       preloadedRules: null,
-      prelistedFiles: []
+      prelistedFiles: [],
     };
 
     // Fresh actor with omitted permissions defaults to false
@@ -140,9 +133,9 @@ test("createMagpieAgentActor preserves default and priorSession inheritance when
       {
         ...baseParams,
         priorSession: { allowWrite: true, allowShell: true, workspaceRoot: tmpDir, messages: [] },
-        verifyCommand: "echo ok"
+        verifyCommand: "echo ok",
       },
-      env
+      env,
     );
     assert.strictEqual(inheritedTrueActor.allowWrite, true);
     assert.strictEqual(inheritedTrueActor.allowShell, true);
@@ -154,11 +147,11 @@ test("createMagpieAgentActor preserves default and priorSession inheritance when
           {
             ...baseParams,
             priorSession: { allowWrite: false, allowShell: false, workspaceRoot: tmpDir, messages: [] },
-            verifyCommand: "echo nope"
+            verifyCommand: "echo nope",
           },
-          env
+          env,
         ),
-      /'verifyCommand' requires 'allowShell: true'/i
+      /'verifyCommand' requires 'allowShell: true'/i,
     );
 
     // Resumed actor with explicit boolean overrides priorSession
@@ -167,9 +160,9 @@ test("createMagpieAgentActor preserves default and priorSession inheritance when
         ...baseParams,
         priorSession: { allowWrite: true, allowShell: true, workspaceRoot: tmpDir, messages: [] },
         allowWrite: false,
-        allowShell: false
+        allowShell: false,
       },
-      env
+      env,
     );
     assert.strictEqual(downgradedActor.allowWrite, false);
     assert.strictEqual(downgradedActor.allowShell, false);
@@ -178,9 +171,9 @@ test("createMagpieAgentActor preserves default and priorSession inheritance when
     const corruptedPriorActor = await createMagpieAgentActor(
       {
         ...baseParams,
-        priorSession: { allowWrite: "false", allowShell: "false", workspaceRoot: tmpDir, messages: [] }
+        priorSession: { allowWrite: "false", allowShell: "false", workspaceRoot: tmpDir, messages: [] },
       },
-      env
+      env,
     );
     assert.strictEqual(corruptedPriorActor.allowWrite, false);
     assert.strictEqual(corruptedPriorActor.allowShell, false);
@@ -199,12 +192,12 @@ test("startMagpieSwarm rejects non-boolean top-level and worker allowShell/allow
                 workspaceRoot: tmpDir,
                 [field]: value,
                 verifyCommand: field === "allowShell" ? "echo should-not-run" : undefined,
-                workers: [{ name: "w1", task: "Check repo" }]
+                workers: [{ name: "w1", task: "Check repo" }],
               },
-              env
+              env,
             ),
           (err) => err instanceof Error && new RegExp(`'${field}' must be a boolean`, "i").test(err.message),
-          `startMagpieSwarm must reject top-level ${field}=${label}`
+          `startMagpieSwarm must reject top-level ${field}=${label}`,
         );
 
         // Worker-level invalid permission
@@ -220,17 +213,17 @@ test("startMagpieSwarm rejects non-boolean top-level and worker allowShell/allow
                     name: "worker-alpha",
                     task: "Check repo",
                     [field]: value,
-                    verifyCommand: field === "allowShell" ? "echo should-not-run" : undefined
-                  }
-                ]
+                    verifyCommand: field === "allowShell" ? "echo should-not-run" : undefined,
+                  },
+                ],
               },
-              env
+              env,
             ),
           (err) =>
             err instanceof Error &&
             /Worker "worker-alpha"/i.test(err.message) &&
             new RegExp(`'${field}' must be a boolean`, "i").test(err.message),
-          `startMagpieSwarm must reject worker-level ${field}=${label}`
+          `startMagpieSwarm must reject worker-level ${field}=${label}`,
         );
       }
     }
@@ -258,10 +251,10 @@ test("MCP entry points reject non-boolean allowShell/allowWrite at top-level, wo
                 task: "Inspect files",
                 workspaceRoot: tmpDir,
                 [field]: value,
-                verifyCommand: field === "allowShell" ? "echo nope" : undefined
+                verifyCommand: field === "allowShell" ? "echo nope" : undefined,
               }),
             (err) => err instanceof Error && new RegExp(`'${field}' must be a boolean`, "i").test(err.message),
-            `magpie_agent_task must reject ${field}=${label}`
+            `magpie_agent_task must reject ${field}=${label}`,
           );
 
           // 2. magpie_agent_task (resume)
@@ -270,10 +263,10 @@ test("MCP entry points reject non-boolean allowShell/allowWrite at top-level, wo
               server.handleToolCall("magpie_agent_task", {
                 task: "Resume inspection",
                 resumeAgentId: "missing-session",
-                [field]: value
+                [field]: value,
               }),
             (err) => err instanceof Error && new RegExp(`'${field}' must be a boolean`, "i").test(err.message),
-            `magpie_agent_task (resume) must reject ${field}=${label}`
+            `magpie_agent_task (resume) must reject ${field}=${label}`,
           );
 
           // 3. magpie_swarm (top-level)
@@ -283,10 +276,10 @@ test("MCP entry points reject non-boolean allowShell/allowWrite at top-level, wo
                 workspaceRoot: tmpDir,
                 [field]: value,
                 verifyCommand: field === "allowShell" ? "echo nope" : undefined,
-                workers: [{ name: "w1", task: "Inspect" }]
+                workers: [{ name: "w1", task: "Inspect" }],
               }),
             (err) => err instanceof Error && new RegExp(`'${field}' must be a boolean`, "i").test(err.message),
-            `magpie_swarm must reject top-level ${field}=${label}`
+            `magpie_swarm must reject top-level ${field}=${label}`,
           );
 
           // 4. magpie_swarm (worker-level)
@@ -301,15 +294,15 @@ test("MCP entry points reject non-boolean allowShell/allowWrite at top-level, wo
                     name: "worker-beta",
                     task: "Inspect",
                     [field]: value,
-                    verifyCommand: field === "allowShell" ? "echo nope" : undefined
-                  }
-                ]
+                    verifyCommand: field === "allowShell" ? "echo nope" : undefined,
+                  },
+                ],
               }),
             (err) =>
               err instanceof Error &&
               /Worker "worker-beta"/i.test(err.message) &&
               new RegExp(`'${field}' must be a boolean`, "i").test(err.message),
-            `magpie_swarm must reject worker-level ${field}=${label}`
+            `magpie_swarm must reject worker-level ${field}=${label}`,
           );
 
           // 5. magpie_ui_start_swarm (top-level)
@@ -318,10 +311,10 @@ test("MCP entry points reject non-boolean allowShell/allowWrite at top-level, wo
               server.handleToolCall("magpie_ui_start_swarm", {
                 workspaceRoot: tmpDir,
                 [field]: value,
-                workers: [{ name: "w1", task: "Inspect" }]
+                workers: [{ name: "w1", task: "Inspect" }],
               }),
             (err) => err instanceof Error && new RegExp(`'${field}' must be a boolean`, "i").test(err.message),
-            `magpie_ui_start_swarm must reject top-level ${field}=${label}`
+            `magpie_ui_start_swarm must reject top-level ${field}=${label}`,
           );
 
           // 6. magpie_ui_start_swarm (worker-level)
@@ -329,13 +322,13 @@ test("MCP entry points reject non-boolean allowShell/allowWrite at top-level, wo
             () =>
               server.handleToolCall("magpie_ui_start_swarm", {
                 workspaceRoot: tmpDir,
-                workers: [{ name: "worker-gamma", task: "Inspect", [field]: value }]
+                workers: [{ name: "worker-gamma", task: "Inspect", [field]: value }],
               }),
             (err) =>
               err instanceof Error &&
               /Worker "worker-gamma"/i.test(err.message) &&
               new RegExp(`'${field}' must be a boolean`, "i").test(err.message),
-            `magpie_ui_start_swarm must reject worker-level ${field}=${label}`
+            `magpie_ui_start_swarm must reject worker-level ${field}=${label}`,
           );
         }
       }
@@ -359,11 +352,11 @@ test("startMagpieSwarm preserves worker permission inheritance when omitted and 
         startMagpieSwarm(
           {
             workspaceRoot: tmpDir,
-            workers: [{ name: "w-inherit-default", task: "Inspect", verifyCommand: "echo nope" }]
+            workers: [{ name: "w-inherit-default", task: "Inspect", verifyCommand: "echo nope" }],
           },
-          env
+          env,
         ),
-      /Worker "w-inherit-default" specifies 'verifyCommand' but 'allowShell' is false/i
+      /Worker "w-inherit-default" specifies 'verifyCommand' but 'allowShell' is false/i,
     );
 
     // Explicit worker.allowShell=false overrides top-level allowShell=true -> rejects worker verifyCommand
@@ -373,11 +366,11 @@ test("startMagpieSwarm preserves worker permission inheritance when omitted and 
           {
             workspaceRoot: tmpDir,
             allowShell: true,
-            workers: [{ name: "w-override-false", task: "Inspect", allowShell: false, verifyCommand: "echo nope" }]
+            workers: [{ name: "w-override-false", task: "Inspect", allowShell: false, verifyCommand: "echo nope" }],
           },
-          env
+          env,
         ),
-      /Worker "w-override-false" specifies 'verifyCommand' but 'allowShell' is false/i
+      /Worker "w-override-false" specifies 'verifyCommand' but 'allowShell' is false/i,
     );
 
     // Top-level verifyCommand with omitted allowShell defaults to allowShell=false -> rejects
@@ -387,14 +380,13 @@ test("startMagpieSwarm preserves worker permission inheritance when omitted and 
           {
             workspaceRoot: tmpDir,
             verifyCommand: "echo nope",
-            workers: [{ name: "w1", task: "Inspect" }]
+            workers: [{ name: "w1", task: "Inspect" }],
           },
-          env
+          env,
         ),
-      /'verifyCommand' requires 'allowShell: true'/i
+      /'verifyCommand' requires 'allowShell: true'/i,
     );
 
     assert.deepEqual(await listMagpieSwarms(env), [], "No swarms should be created on validation failure");
   });
 });
-

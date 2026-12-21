@@ -4,11 +4,11 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import {
-  IGNORED_DIRS,
-  SENSITIVE_BASENAME_RE,
   canonicalizeExistingPath,
+  IGNORED_DIRS,
   isSensitiveRelPath,
-  resolveConfinedPath
+  resolveConfinedPath,
+  SENSITIVE_BASENAME_RE,
 } from "./workspace-paths.mjs";
 import { compileGlobMatcher, splitGlobPatterns } from "./workspace-rules.mjs";
 
@@ -61,7 +61,7 @@ function execFileAsync(cmd, args, options = {}) {
         timeout: options.timeoutMs || 10_000,
         maxBuffer: options.maxBuffer || SUBPROCESS_MAX_BUFFER,
         encoding: "utf8",
-        env: options.env || process.env
+        env: options.env || process.env,
       },
       (err, stdout, stderr) => {
         if (!err) {
@@ -70,7 +70,7 @@ function execFileAsync(cmd, args, options = {}) {
             spawnError: null,
             timedOut: false,
             stdout: stdout || "",
-            stderr: stderr || ""
+            stderr: stderr || "",
           });
           return;
         }
@@ -81,9 +81,9 @@ function execFileAsync(cmd, args, options = {}) {
           spawnError: isSpawnMissing ? err : typeof err.code === "string" ? err : null,
           timedOut,
           stdout: stdout || "",
-          stderr: stderr || err.message || ""
+          stderr: stderr || err.message || "",
         });
-      }
+      },
     );
     // Close piped stdin immediately so CLI tools like `rg` never block waiting on stdin in non-TTY/MCP mode
     child.stdin?.end();
@@ -97,22 +97,18 @@ function execFileAsync(cmd, args, options = {}) {
 async function isRgAvailable() {
   if (!cachedRgAvailablePromise) {
     cachedRgAvailablePromise = execFileAsync("rg", ["--version"], { timeoutMs: 2500 }).then(
-      (res) => res.exitCode === 0 && !res.spawnError
+      (res) => res.exitCode === 0 && !res.spawnError,
     );
   }
   return cachedRgAvailablePromise;
 }
 
 async function isInsideGitWorkTree(cwd) {
-  const res = await execFileAsync(
-    "git",
-    ["rev-parse", "--is-inside-work-tree"],
-    {
-      cwd,
-      timeoutMs: 3000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" }
-    }
-  );
+  const res = await execFileAsync("git", ["rev-parse", "--is-inside-work-tree"], {
+    cwd,
+    timeoutMs: 3000,
+    env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
+  });
   return res.exitCode === 0 && res.stdout.trim() === "true";
 }
 
@@ -180,9 +176,7 @@ function formatSearchHits(hits, truncated, query, maxMatches) {
   if (hits.length === 0) {
     return `No matches for "${query}".`;
   }
-  const suffix = truncated
-    ? `\n... [showing first ${maxMatches} matches — narrow query, subDir, or fileGlob]`
-    : "";
+  const suffix = truncated ? `\n... [showing first ${maxMatches} matches — narrow query, subDir, or fileGlob]` : "";
   return `${hits.join("\n")}${suffix}`;
 }
 
@@ -194,13 +188,13 @@ export async function searchWorkspaceText({
   caseSensitive = false,
   fileGlob,
   maxMatches = 60,
-  _forceEngine = null
+  _forceEngine = null,
 } = {}) {
   const absWorkspace = canonicalizeExistingPath(workspaceRoot || process.cwd());
   const targetAbs = resolveConfinedPath(subDir || ".", absWorkspace, {
     stripLineSpec: true,
     checkAllSegments: true,
-    rejectEmpty: true
+    rejectEmpty: true,
   });
   const queryStr = String(query ?? "");
   const cap = Math.max(1, Math.min(200, Number(maxMatches) || 60));
@@ -230,12 +224,12 @@ export async function searchWorkspaceText({
         .replace(/\\/g, "/")
         .replace(/^(?:\.\/)+/, "")
         .replace(/^\/+/, "")
-        .replace(/\/+$/, "").length > 0
+        .replace(/\/+$/, "").length > 0,
   );
   const fileGlobMatch = hasEffectiveGlob
     ? compileGlobMatcher(globsList, {
         caseInsensitive: process.platform === "win32",
-        matchBasename: true
+        matchBasename: true,
       })
     : null;
 
@@ -257,7 +251,7 @@ export async function searchWorkspaceText({
       "--glob",
       "!.env",
       "--glob",
-      "!.env.*"
+      "!.env.*",
     ];
     if (!isRegex) rgArgs.push("--fixed-strings");
     rgArgs.push(caseSensitive ? "--case-sensitive" : "--ignore-case");
@@ -272,7 +266,7 @@ export async function searchWorkspaceText({
       return {
         engine: "rg",
         formatted: formatSearchHits(hits, truncated, queryStr, cap),
-        matchCount: hits.length
+        matchCount: hits.length,
       };
     }
   }
@@ -289,7 +283,7 @@ export async function searchWorkspaceText({
       "-I",
       "--untracked",
       "--no-color",
-      isRegex ? "-E" : "-F"
+      isRegex ? "-E" : "-F",
     ];
     if (!caseSensitive) gitArgs.push("-i");
     gitArgs.push("-e", queryStr, "--");
@@ -298,14 +292,14 @@ export async function searchWorkspaceText({
     const res = await execFileAsync("git", gitArgs, {
       cwd: absWorkspace,
       timeoutMs: 10_000,
-      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" }
+      env: { ...process.env, GIT_TERMINAL_PROMPT: "0", GIT_OPTIONAL_LOCKS: "0" },
     });
     if (!res.spawnError && !res.timedOut && (res.exitCode === 0 || res.exitCode === 1)) {
       const { hits, truncated } = parseColonSearchLines(res.stdout, cap, fileGlobMatch);
       return {
         engine: "git-grep",
         formatted: formatSearchHits(hits, truncated, queryStr, cap),
-        matchCount: hits.length
+        matchCount: hits.length,
       };
     }
   }
@@ -348,9 +342,7 @@ export async function searchWorkspaceText({
           for (let i = 0; i < lines.length; i++) {
             if (testLine(lines[i])) {
               const preview =
-                lines[i].length > MAX_SEARCH_LINE_CHARS
-                  ? `${lines[i].slice(0, MAX_SEARCH_LINE_CHARS)}...`
-                  : lines[i];
+                lines[i].length > MAX_SEARCH_LINE_CHARS ? `${lines[i].slice(0, MAX_SEARCH_LINE_CHARS)}...` : lines[i];
               fileHits.push(`${rel}:${i + 1}: ${preview}`);
               if (fileHits.length >= 40) break;
             }
@@ -359,7 +351,7 @@ export async function searchWorkspaceText({
         } catch {
           return [];
         }
-      })
+      }),
     );
 
     for (const fileHits of batchResults) {
@@ -377,7 +369,7 @@ export async function searchWorkspaceText({
   return {
     engine: "js",
     formatted: formatSearchHits(hits, truncated, queryStr, cap),
-    matchCount: hits.length
+    matchCount: hits.length,
   };
 }
 
@@ -543,11 +535,7 @@ function analyzeBraceStructuredLines(lines, langMode = "js") {
       }
 
       // Same-line JS/TS regex literal `/.../`
-      if (
-        ch === "/" &&
-        allowRegexLiterals &&
-        (prevSigChar === "" || /[=([{,;:!&|?+\-~^%*]/.test(prevSigChar))
-      ) {
+      if (ch === "/" && allowRegexLiterals && (prevSigChar === "" || /[=([{,;:!&|?+\-~^%*]/.test(prevSigChar))) {
         let j = i + 1;
         let inCharClass = false;
         let foundEnd = -1;
@@ -570,7 +558,7 @@ function analyzeBraceStructuredLines(lines, langMode = "js") {
           while (endWithFlags < raw.length && /[a-z]/i.test(raw[endWithFlags])) {
             endWithFlags++;
           }
-          clean += "/" + " ".repeat(endWithFlags - i - 1);
+          clean += `/${" ".repeat(endWithFlags - i - 1)}`;
           prevSigChar = "/";
           i = endWithFlags;
           continue;
@@ -629,7 +617,7 @@ function analyzeBraceStructuredLines(lines, langMode = "js") {
     cleanLines,
     lineStartDepth,
     startedInCommentOrString,
-    findDeclarationEndLine
+    findDeclarationEndLine,
   };
 }
 
@@ -657,13 +645,15 @@ const JS_CONTROL_KEYWORDS = new Set([
   "await",
   "yield",
   "super",
-  "import"
+  "import",
 ]);
 
 function outlineJsTsLines(lines, lineOffset = 0) {
   const items = [];
-  const { cleanLines, lineStartDepth, startedInCommentOrString, findDeclarationEndLine } =
-    analyzeBraceStructuredLines(lines, "js");
+  const { cleanLines, lineStartDepth, startedInCommentOrString, findDeclarationEndLine } = analyzeBraceStructuredLines(
+    lines,
+    "js",
+  );
 
   let importFirstLine = 0;
   let importLastLine = 0;
@@ -710,15 +700,13 @@ function outlineJsTsLines(lines, lineOffset = 0) {
     if (inClass) {
       const methodMatch =
         /^(?:(?:public|private|protected|static|readonly|override|abstract|async|get|set)\s+)*(\*?\s*[A-Za-z_$#][A-Za-z0-9_$]*|\[[^\]]+\])\s*(?:<[^>]*>)?\s*\(/.exec(
-          clean
+          clean,
         );
       if (methodMatch) {
         const mName = methodMatch[1].replace(/\s+/g, "");
         if (!JS_CONTROL_KEYWORDS.has(mName)) {
           const endLocal = findDeclarationEndLine(i);
-          items.push(
-            `  ${formatLineSpan(lineNo, endLocal + lineOffset)}  .${compactSignature(rawTrimmed, 84)}`
-          );
+          items.push(`  ${formatLineSpan(lineNo, endLocal + lineOffset)}  .${compactSignature(rawTrimmed, 84)}`);
         }
       }
       continue;
@@ -734,9 +722,8 @@ function outlineJsTsLines(lines, lineOffset = 0) {
     }
 
     // Class declaration
-    const classMatch = /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(
-      clean
-    );
+    const classMatch =
+      /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:abstract\s+)?class\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(clean);
     if (classMatch) {
       const endLocal = findDeclarationEndLine(i);
       items.push(`${formatLineSpan(lineNo, endLocal + lineOffset)}  ${compactSignature(rawTrimmed)}`);
@@ -747,7 +734,7 @@ function outlineJsTsLines(lines, lineOffset = 0) {
     // Interface / Enum / Namespace declaration (TS)
     const tsBlockMatch =
       /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:const\s+)?(interface|enum|namespace|module)\s+([A-Za-z_$][A-Za-z0-9_$]*)/.exec(
-        clean
+        clean,
       );
     if (tsBlockMatch) {
       const endLocal = findDeclarationEndLine(i);
@@ -766,7 +753,7 @@ function outlineJsTsLines(lines, lineOffset = 0) {
     // Function declaration
     const fnMatch =
       /^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][A-Za-z0-9_$]*)?\s*(?:<|\()/.exec(
-        clean
+        clean,
       );
     if (fnMatch) {
       const endLocal = findDeclarationEndLine(i);
@@ -775,9 +762,8 @@ function outlineJsTsLines(lines, lineOffset = 0) {
     }
 
     // Top-level const/let/var arrow functions, function expressions, or exported constants
-    const varMatch = /^(export\s+)?(?:declare\s+)?(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(.*)$/.exec(
-      clean
-    );
+    const varMatch =
+      /^(export\s+)?(?:declare\s+)?(const|let|var)\s+([A-Za-z_$][A-Za-z0-9_$]*)\s*(?::[^=]+)?=\s*(.*)$/.exec(clean);
     if (varMatch) {
       const isExported = Boolean(varMatch[1]);
       const rhs = varMatch[4];
@@ -902,7 +888,7 @@ function outlinePythonLines(lines) {
         indent,
         kind: m[1],
         name: m[2],
-        sig: compactSignature(trimmed.replace(/:\s*(?:#.*)?$/, ""), 88)
+        sig: compactSignature(trimmed.replace(/:\s*(?:#.*)?$/, ""), 88),
       });
     }
   }
@@ -955,8 +941,10 @@ function outlinePythonLines(lines) {
 
 function outlineGoLines(lines) {
   const items = [];
-  const { cleanLines, lineStartDepth, startedInCommentOrString, findDeclarationEndLine } =
-    analyzeBraceStructuredLines(lines, "go");
+  const { cleanLines, lineStartDepth, startedInCommentOrString, findDeclarationEndLine } = analyzeBraceStructuredLines(
+    lines,
+    "go",
+  );
 
   for (let i = 0; i < lines.length; i++) {
     if (startedInCommentOrString[i] || lineStartDepth[i] !== 0) continue;
@@ -1001,8 +989,10 @@ function outlineGoLines(lines) {
 
 function outlineRustLines(lines) {
   const items = [];
-  const { cleanLines, lineStartDepth, startedInCommentOrString, findDeclarationEndLine } =
-    analyzeBraceStructuredLines(lines, "rust");
+  const { cleanLines, lineStartDepth, startedInCommentOrString, findDeclarationEndLine } = analyzeBraceStructuredLines(
+    lines,
+    "rust",
+  );
 
   for (let i = 0; i < lines.length; i++) {
     if (startedInCommentOrString[i]) continue;
@@ -1013,7 +1003,11 @@ function outlineRustLines(lines) {
     if (!clean || clean.startsWith("#")) continue;
 
     if (depth === 1) {
-      if (/^(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+[A-Za-z_][A-Za-z0-9_]*/.test(clean)) {
+      if (
+        /^(?:pub(?:\([^)]*\))?\s+)?(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?fn\s+[A-Za-z_][A-Za-z0-9_]*/.test(
+          clean,
+        )
+      ) {
         const endLine = findDeclarationEndLine(i);
         items.push(`  ${formatLineSpan(i + 1, endLine)}  ${compactSignature(rawTrimmed, 84)}`);
       }
@@ -1022,7 +1016,7 @@ function outlineRustLines(lines) {
 
     if (
       /^(?:pub(?:\([^)]*\))?\s+)?(?:(?:async|unsafe|const)\s+)*(?:fn|struct|enum|trait|impl|mod|type|const|static)\b/.test(
-        clean
+        clean,
       ) ||
       /^macro_rules!\s+[A-Za-z_][A-Za-z0-9_]*/.test(clean)
     ) {
@@ -1036,8 +1030,10 @@ function outlineRustLines(lines) {
 function outlineJavaOrCppLines(lines, ext) {
   const items = [];
   const isCpp = ext !== ".java";
-  const { cleanLines, lineStartDepth, startedInCommentOrString, findDeclarationEndLine } =
-    analyzeBraceStructuredLines(lines, isCpp ? "c" : "java");
+  const { cleanLines, lineStartDepth, startedInCommentOrString, findDeclarationEndLine } = analyzeBraceStructuredLines(
+    lines,
+    isCpp ? "c" : "java",
+  );
 
   let firstInc = 0;
   let lastInc = 0;
@@ -1061,7 +1057,11 @@ function outlineJavaOrCppLines(lines, ext) {
       continue;
     }
 
-    if (/^(?:template\s*<[^>]*>\s*)?(?:(?:public|protected|private|abstract|final|static|sealed|non-sealed)\s+)*(?:class|struct|interface|enum|record|namespace)\s+[A-Za-z_][A-Za-z0-9_]*/.test(clean)) {
+    if (
+      /^(?:template\s*<[^>]*>\s*)?(?:(?:public|protected|private|abstract|final|static|sealed|non-sealed)\s+)*(?:class|struct|interface|enum|record|namespace)\s+[A-Za-z_][A-Za-z0-9_]*/.test(
+        clean,
+      )
+    ) {
       const endLine = findDeclarationEndLine(i);
       const pad = depth > 0 ? "  " : "";
       items.push(`${pad}${formatLineSpan(i + 1, endLine)}  ${compactSignature(rawTrimmed)}`);
@@ -1080,7 +1080,7 @@ function outlineJavaOrCppLines(lines, ext) {
       !clean.startsWith("@") &&
       !/^(?:if|for|while|switch|catch|return|else|do|case|public:|private:|protected:)\b/.test(clean) &&
       /[A-Za-z_~][A-Za-z0-9_:~]*\s*\([^;]*\)\s*(?:const|noexcept|override|final|throws\s+[^{;]+)?\s*(?:\{|;|$)/.test(
-        clean
+        clean,
       ) &&
       !/=/.test(clean.split("(")[0])
     ) {
@@ -1102,8 +1102,10 @@ function outlineJavaOrCppLines(lines, ext) {
 
 function outlineCssLines(lines, lineOffset = 0) {
   const items = [];
-  const { cleanLines, lineStartDepth, startedInCommentOrString, findDeclarationEndLine } =
-    analyzeBraceStructuredLines(lines, "css");
+  const { cleanLines, lineStartDepth, startedInCommentOrString, findDeclarationEndLine } = analyzeBraceStructuredLines(
+    lines,
+    "css",
+  );
 
   for (let i = 0; i < lines.length; i++) {
     if (startedInCommentOrString[i]) continue;
@@ -1122,7 +1124,7 @@ function outlineCssLines(lines, lineOffset = 0) {
       const endLocal = findDeclarationEndLine(i, 4);
       const pad = depth === 1 ? "  " : "";
       items.push(
-        `${pad}${formatLineSpan(i + 1 + lineOffset, endLocal + lineOffset)}  ${compactSignature(rawTrimmed, 84)}`
+        `${pad}${formatLineSpan(i + 1 + lineOffset, endLocal + lineOffset)}  ${compactSignature(rawTrimmed, 84)}`,
       );
       if (depth === 0 && !/^@(?:media|supports|layer|container)\b/.test(clean)) {
         i = Math.max(i, endLocal - 1);
@@ -1194,7 +1196,7 @@ function outlineMarkdownLines(lines) {
         level: hMatch[1].length,
         hashes: hMatch[1],
         title: hMatch[2].trim(),
-        startLine: i + 1
+        startLine: i + 1,
       });
     }
   }
@@ -1240,7 +1242,6 @@ function outlineJsonContent(rawText, totalLines) {
   let depth = 0;
   let lineNo = 1;
   let rootKind = null;
-  let arrayCount = 0;
   const pendingKeyStack = []; // Track top-level key spans
 
   let i = 0;
@@ -1279,7 +1280,7 @@ function outlineJsonContent(rawText, totalLines) {
           key: strVal,
           startLine: keyStartLine,
           endLine: keyStartLine,
-          valPreview
+          valPreview,
         });
         i = k + 1;
         continue;
@@ -1290,7 +1291,6 @@ function outlineJsonContent(rawText, totalLines) {
 
     if (ch === "{" || ch === "[") {
       if (depth === 0) rootKind = ch === "{" ? "object" : "array";
-      if (depth === 1 && rootKind === "array") arrayCount++;
       depth++;
     } else if (ch === "}" || ch === "]") {
       depth = Math.max(0, depth - 1);
@@ -1300,14 +1300,12 @@ function outlineJsonContent(rawText, totalLines) {
       if (depth === 0 && pendingKeyStack.length > 0) {
         pendingKeyStack[pendingKeyStack.length - 1].endLine = Math.max(
           pendingKeyStack[pendingKeyStack.length - 1].startLine,
-          pendingKeyStack[pendingKeyStack.length - 1].endLine
+          pendingKeyStack[pendingKeyStack.length - 1].endLine,
         );
       }
     } else if (ch === "," && depth === 1) {
       if (rootKind === "object" && pendingKeyStack.length > 0) {
         pendingKeyStack[pendingKeyStack.length - 1].endLine = lineNo;
-      } else if (rootKind === "array") {
-        arrayCount++;
       }
     }
     i++;
@@ -1390,7 +1388,7 @@ export async function outlineWorkspaceFiles({ workspaceRoot, paths = [], maxFile
     const abs = resolveConfinedPath(rawPath, absWorkspace, {
       stripLineSpec: true,
       checkAllSegments: true,
-      rejectEmpty: true
+      rejectEmpty: true,
     });
     const rel = toPosixRel(absWorkspace, abs);
     return { rawPath, abs, rel };
@@ -1435,7 +1433,7 @@ export async function outlineWorkspaceFiles({ workspaceRoot, paths = [], maxFile
             (items.length > 120 ? `\n... [${items.length - 120} more symbols omitted]` : "")
           : "(no top-level symbols detected)";
       sections[idx] = `${header}\n${body}`;
-    })
+    }),
   );
 
   // Keep filesOutlined in deterministic request order
@@ -1445,15 +1443,11 @@ export async function outlineWorkspaceFiles({ workspaceRoot, paths = [], maxFile
     .filter((rel, idx, arr) => outlinedSet.has(rel) && arr.indexOf(rel) === idx);
 
   const combined = sections.filter(Boolean).join("\n\n");
-  const formatted = truncateUtf8OnLineBoundary(
-    combined,
-    MAX_OUTLINE_TOTAL_BYTES,
-    "\n... [outline capped at 16 KiB]"
-  );
+  const formatted = truncateUtf8OnLineBoundary(combined, MAX_OUTLINE_TOTAL_BYTES, "\n... [outline capped at 16 KiB]");
 
   return {
     formatted,
-    filesOutlined: orderedOutlined
+    filesOutlined: orderedOutlined,
   };
 }
 
@@ -1467,7 +1461,10 @@ function filterSensitiveStatusLines(statusOut) {
     .split(/\r?\n/)
     .filter((line) => {
       if (!line.trim()) return false;
-      const filePart = line.slice(3).trim().replace(/^"(.*)"$/, "$1");
+      const filePart = line
+        .slice(3)
+        .trim()
+        .replace(/^"(.*)"$/, "$1");
       return !isSensitiveRelPath(filePart);
     })
     .join("\n");
@@ -1486,12 +1483,7 @@ function filterSensitiveDiffBlocks(diffOut) {
     .trimEnd();
 }
 
-export async function getWorkspaceGitDiff({
-  workspaceRoot,
-  paths = [],
-  staged = false,
-  statOnly = false
-} = {}) {
+export async function getWorkspaceGitDiff({ workspaceRoot, paths = [], staged = false, statOnly = false } = {}) {
   const absWorkspace = canonicalizeExistingPath(workspaceRoot || process.cwd());
   const rawPaths = Array.isArray(paths) ? paths : [];
 
@@ -1500,7 +1492,7 @@ export async function getWorkspaceGitDiff({
     const abs = resolveConfinedPath(p, absWorkspace, {
       stripLineSpec: true,
       checkAllSegments: true,
-      rejectEmpty: true
+      rejectEmpty: true,
     });
     return toPosixRel(absWorkspace, abs);
   });
@@ -1508,7 +1500,7 @@ export async function getWorkspaceGitDiff({
   if (!(await isInsideGitWorkTree(absWorkspace))) {
     return {
       isGitRepo: false,
-      formatted: "Workspace is not inside a Git repository."
+      formatted: "Workspace is not inside a Git repository.",
     };
   }
 
@@ -1516,42 +1508,27 @@ export async function getWorkspaceGitDiff({
     ...process.env,
     GIT_TERMINAL_PROMPT: "0",
     GCM_INTERACTIVE: "never",
-    GIT_OPTIONAL_LOCKS: "0"
+    GIT_OPTIONAL_LOCKS: "0",
   };
 
   const pathArgs = confinedRelPaths.length > 0 ? confinedRelPaths : ["."];
 
-  const statusArgs = [
-    "--no-pager",
-    "-c",
-    "core.quotepath=false",
-    "status",
-    "--short",
-    "--",
-    ...pathArgs
-  ];
+  const statusArgs = ["--no-pager", "-c", "core.quotepath=false", "status", "--short", "--", ...pathArgs];
 
-  const diffArgs = [
-    "--no-pager",
-    "-c",
-    "core.quotepath=false",
-    "diff",
-    "--no-color",
-    "--no-ext-diff"
-  ];
+  const diffArgs = ["--no-pager", "-c", "core.quotepath=false", "diff", "--no-color", "--no-ext-diff"];
   if (staged) diffArgs.push("--cached");
   if (statOnly) diffArgs.push("--stat");
   diffArgs.push("--", ...pathArgs);
 
   const [statusRes, diffRes] = await Promise.all([
     execFileAsync("git", statusArgs, { cwd: absWorkspace, timeoutMs: 10_000, env: gitEnv }),
-    execFileAsync("git", diffArgs, { cwd: absWorkspace, timeoutMs: 10_000, env: gitEnv })
+    execFileAsync("git", diffArgs, { cwd: absWorkspace, timeoutMs: 10_000, env: gitEnv }),
   ]);
 
   if (statusRes.timedOut || diffRes.timedOut) {
     return {
       isGitRepo: true,
-      formatted: "Error: git diff timed out after 10s."
+      formatted: "Error: git diff timed out after 10s.",
     };
   }
 
@@ -1564,16 +1541,12 @@ export async function getWorkspaceGitDiff({
     cleanStatus || "(clean working tree)",
     "",
     `### Git Diff (${modeLabel})`,
-    cleanDiff || `(no ${staged ? "staged" : "unstaged"} changes)`
+    cleanDiff || `(no ${staged ? "staged" : "unstaged"} changes)`,
   ].join("\n");
 
   return {
     isGitRepo: true,
-    formatted: truncateUtf8OnLineBoundary(
-      combined,
-      MAX_GIT_DIFF_BYTES,
-      "\n... [git diff truncated at 20 KiB]"
-    )
+    formatted: truncateUtf8OnLineBoundary(combined, MAX_GIT_DIFF_BYTES, "\n... [git diff truncated at 20 KiB]"),
   };
 }
 
@@ -1588,14 +1561,9 @@ async function resolvePythonCommand() {
       for (const bin of candidates) {
         const res = await execFileAsync(bin, ["-B", "-c", "pass"], {
           timeoutMs: 1200,
-          env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" }
+          env: { ...process.env, PYTHONDONTWRITEBYTECODE: "1" },
         });
-        if (
-          res.exitCode === 0 &&
-          !res.spawnError &&
-          !res.timedOut &&
-          !/Microsoft Store/i.test(res.stderr)
-        ) {
+        if (res.exitCode === 0 && !res.spawnError && !res.timedOut && !/Microsoft Store/i.test(res.stderr)) {
           return bin;
         }
       }
@@ -1797,7 +1765,7 @@ export async function runPostEditSyntaxCheck(absFilePath) {
 
   if (ext === ".js" || ext === ".mjs" || ext === ".cjs") {
     const res = await execFileAsync(process.execPath, ["--check", resolvedFile], {
-      timeoutMs: SYNTAX_CHECK_TIMEOUT_MS
+      timeoutMs: SYNTAX_CHECK_TIMEOUT_MS,
     });
     if (res.spawnError || res.timedOut) {
       return { checked: false, ok: true, diagnostic: "" };
@@ -1808,7 +1776,7 @@ export async function runPostEditSyntaxCheck(absFilePath) {
     return {
       checked: true,
       ok: false,
-      diagnostic: cleanSubprocessDiagnostic(res.stderr || res.stdout || "JavaScript syntax error.")
+      diagnostic: cleanSubprocessDiagnostic(res.stderr || res.stdout || "JavaScript syntax error."),
     };
   }
 
@@ -1826,7 +1794,7 @@ export async function runPostEditSyntaxCheck(absFilePath) {
       return {
         checked: true,
         ok: false,
-        diagnostic: formatJsonSyntaxError(rawText, err)
+        diagnostic: formatJsonSyntaxError(rawText, err),
       };
     }
   }
@@ -1843,8 +1811,8 @@ export async function runPostEditSyntaxCheck(absFilePath) {
       env: {
         ...process.env,
         PYTHONDONTWRITEBYTECODE: "1",
-        PYTHONPYCACHEPREFIX: pyCacheDir
-      }
+        PYTHONPYCACHEPREFIX: pyCacheDir,
+      },
     });
     if (res.spawnError || res.timedOut) {
       return { checked: false, ok: true, diagnostic: "" };
@@ -1855,7 +1823,7 @@ export async function runPostEditSyntaxCheck(absFilePath) {
     return {
       checked: true,
       ok: false,
-      diagnostic: cleanSubprocessDiagnostic(res.stderr || res.stdout || "Python syntax error.")
+      diagnostic: cleanSubprocessDiagnostic(res.stderr || res.stdout || "Python syntax error."),
     };
   }
 

@@ -1,15 +1,15 @@
-import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   MAX_STRUCTURED_SNAPSHOT_BYTES,
+  trimDeltaForPayload,
   trimSnapshotForPayload,
   trimSnapshotForPayloadWithMeta,
-  trimDeltaForPayload
 } from "./mcp-server.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -24,10 +24,10 @@ function buildInitializeFrame() {
       params: {
         protocolVersion: "2024-11-05",
         capabilities: {},
-        clientInfo: { name: "test", version: "1.0.0" }
-      }
+        clientInfo: { name: "test", version: "1.0.0" },
+      },
     }),
-    "utf8"
+    "utf8",
   );
   return Buffer.concat([Buffer.from(`Content-Length: ${body.length}\r\n\r\n`, "utf8"), body]);
 }
@@ -47,7 +47,7 @@ test("mcp-server.mjs starts CLI and stdio MCP server through symlinked directory
     for (const entryPath of [dirLinkedEntry, fileLink]) {
       const cliRes = spawnSync(process.execPath, [entryPath, "--cli", "help"], {
         encoding: "utf8",
-        timeout: 5000
+        timeout: 5000,
       });
       assert.equal(cliRes.status, 0);
       assert.match(cliRes.stdout, /magpie-bridge CLI v/);
@@ -55,7 +55,7 @@ test("mcp-server.mjs starts CLI and stdio MCP server through symlinked directory
       const mcpRes = spawnSync(process.execPath, [entryPath], {
         input: frame,
         encoding: "utf8",
-        timeout: 5000
+        timeout: 5000,
       });
       assert.equal(mcpRes.status, 0);
       assert.match(mcpRes.stdout, /"serverInfo":\{"name":"magpie-bridge"/);
@@ -72,12 +72,12 @@ test("mcp-server.mjs skips startup when imported programmatically without a scri
     [
       "--input-type=module",
       "-e",
-      `import { MagpieMcpServer } from ${JSON.stringify(entryUrl)}; console.log(typeof MagpieMcpServer);`
+      `import { MagpieMcpServer } from ${JSON.stringify(entryUrl)}; console.log(typeof MagpieMcpServer);`,
     ],
     {
       encoding: "utf8",
-      timeout: 5000
-    }
+      timeout: 5000,
+    },
   );
   assert.equal(res.status, 0);
   assert.equal(res.stdout.trim(), "function");
@@ -91,13 +91,13 @@ function buildTrimPayload(
     summaryLen = 200,
     verifyLen = 200,
     filesReadCount = 15,
-    includeCleanupErrors = true
-  } = {}
+    includeCleanupErrors = true,
+  } = {},
 ) {
   const messages = Array.from({ length: messageCount }, (_, idx) => ({
     seq: idx + 1,
     from: "worker-a",
-    text: `msg-${idx + 1}-${"M".repeat(msgLen)}`
+    text: `msg-${idx + 1}-${"M".repeat(msgLen)}`,
   }));
   const payload = {
     swarmId: "swarm_trim_test",
@@ -114,12 +114,12 @@ function buildTrimPayload(
           exitCode: 1,
           stdout: `out-${"O".repeat(verifyLen)}`,
           stderr: `err-${"E".repeat(verifyLen)}`,
-          output: `all-${"A".repeat(verifyLen)}`
+          output: `all-${"A".repeat(verifyLen)}`,
         },
         lastSummary: `sum-${"S".repeat(summaryLen)}`,
-        error: `err-${"X".repeat(summaryLen)}`
-      }
-    ]
+        error: `err-${"X".repeat(summaryLen)}`,
+      },
+    ],
   };
   if (includeCleanupErrors) {
     payload.worktreeCleanupErrors = [`cleanup-${"C".repeat(summaryLen)}`];
@@ -148,14 +148,14 @@ test("payload trimming guards non-object inputs and fast-paths under-budget payl
     msgLen: 20,
     summaryLen: 20,
     verifyLen: 20,
-    filesReadCount: 3
+    filesReadCount: 3,
   });
   const smallDelta = buildTrimPayload("boardDelta", {
     messageCount: 3,
     msgLen: 20,
     summaryLen: 20,
     verifyLen: 20,
-    filesReadCount: 3
+    filesReadCount: 3,
   });
 
   const snapRes = trimSnapshotForPayloadWithMeta(smallSnap);
@@ -176,7 +176,7 @@ test("payload trimming truncates fields across stages with snapshot and delta pa
     summaryLen: 2000,
     verifyLen: 1000,
     filesReadCount: 60,
-    includeCleanupErrors: true
+    includeCleanupErrors: true,
   };
   const snapPayload = buildTrimPayload("board", opts);
   const deltaPayload = buildTrimPayload("boardDelta", opts);
@@ -210,10 +210,7 @@ test("payload trimming truncates fields across stages with snapshot and delta pa
   assert.ok(worker.error.endsWith("... [truncated]"));
   assert.ok(snapRes.trimmed.worktreeCleanupErrors[0].endsWith("... [truncated]"));
 
-  assert.deepEqual(
-    normalizeBoardKey(snapRes.trimmed, "board"),
-    normalizeBoardKey(deltaRes.trimmed, "boardDelta")
-  );
+  assert.deepEqual(normalizeBoardKey(snapRes.trimmed, "board"), normalizeBoardKey(deltaRes.trimmed, "boardDelta"));
   assert.deepEqual(trimSnapshotForPayload(snapPayload, stage3Budget), snapRes.trimmed);
 });
 
@@ -224,7 +221,7 @@ test("payload trimming keeps boardTrimmed false when messages fit and omits abse
     summaryLen: 5000,
     verifyLen: 2000,
     filesReadCount: 15,
-    includeCleanupErrors: false
+    includeCleanupErrors: false,
   };
   const snapPayload = buildTrimPayload("board", opts);
   const deltaPayload = buildTrimPayload("boardDelta", opts);
@@ -241,10 +238,7 @@ test("payload trimming keeps boardTrimmed false when messages fit and omits abse
   assert.equal(deltaRes.trimmed.boardDelta.length, 5);
   assert.equal("worktreeCleanupErrors" in snapRes.trimmed, false);
   assert.equal("worktreeCleanupErrors" in deltaRes.trimmed, false);
-  assert.deepEqual(
-    normalizeBoardKey(snapRes.trimmed, "board"),
-    normalizeBoardKey(deltaRes.trimmed, "boardDelta")
-  );
+  assert.deepEqual(normalizeBoardKey(snapRes.trimmed, "board"), normalizeBoardKey(deltaRes.trimmed, "boardDelta"));
 });
 
 test("payload trimming reports fitsBudget false when even stage 4 exceeds budget", () => {
@@ -254,7 +248,7 @@ test("payload trimming reports fitsBudget false when even stage 4 exceeds budget
     summaryLen: 1000,
     verifyLen: 500,
     filesReadCount: 25,
-    includeCleanupErrors: true
+    includeCleanupErrors: true,
   };
   const snapPayload = buildTrimPayload("board", opts);
   const deltaPayload = buildTrimPayload("boardDelta", opts);
@@ -272,8 +266,5 @@ test("payload trimming reports fitsBudget false when even stage 4 exceeds budget
   assert.equal(snapRes.trimmed.workers[0].filesRead.length, 10);
   assert.ok(snapRes.trimmed.workers[0].task.length <= 300);
   assert.ok(snapRes.trimmed.workers[0].verifyResult.stdout.length <= 120);
-  assert.deepEqual(
-    normalizeBoardKey(snapRes.trimmed, "board"),
-    normalizeBoardKey(deltaRes.trimmed, "boardDelta")
-  );
+  assert.deepEqual(normalizeBoardKey(snapRes.trimmed, "board"), normalizeBoardKey(deltaRes.trimmed, "boardDelta"));
 });

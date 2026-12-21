@@ -2,27 +2,16 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import {
-  SENSITIVE_BASENAME_RE,
-  canonicalizeExistingPath,
-  isSameOrInside
-} from "./workspace-paths.mjs";
+import { canonicalizeExistingPath, isSameOrInside, SENSITIVE_BASENAME_RE } from "./workspace-paths.mjs";
 
 const DEFAULT_MAX_FILE_BYTES = 24 * 1024; // 24 KiB per rule file
 const DEFAULT_MAX_TOTAL_STATIC_BYTES = 48 * 1024; // 48 KiB total static rules
-const RULE_DIR_CANDIDATES = [
-  ".agents/rules",
-  ".agent/rules",
-  "_agents/rules",
-  "_agent/rules"
-];
+const RULE_DIR_CANDIDATES = [".agents/rules", ".agent/rules", "_agents/rules", "_agent/rules"];
 const ROOT_RULE_FILENAMES = ["GEMINI.md", "AGENTS.md"];
 const VALID_TRIGGERS = new Set(["always_on", "glob", "model_decision", "manual"]);
 
 function normalizeRealKey(realPath) {
-  return process.platform === "win32" || process.platform === "darwin"
-    ? realPath.toLowerCase()
-    : realPath;
+  return process.platform === "win32" || process.platform === "darwin" ? realPath.toLowerCase() : realPath;
 }
 
 function normalizePosixRelPath(rawPath, workspaceRoot = null) {
@@ -336,7 +325,7 @@ export function parseRuleFrontmatter(rawMarkdown) {
       trigger: "always_on",
       globs: [],
       description: "",
-      body: cleanText.trim()
+      body: cleanText.trim(),
     };
   }
 
@@ -393,7 +382,7 @@ export function parseRuleFrontmatter(rawMarkdown) {
       trigger: "always_on",
       globs: [],
       description: "",
-      body: cleanText.trim()
+      body: cleanText.trim(),
     };
   }
 
@@ -421,7 +410,7 @@ export function parseRuleFrontmatter(rawMarkdown) {
     trigger,
     globs,
     description,
-    body: restBody.trim()
+    body: restBody.trim(),
   };
 }
 
@@ -494,10 +483,7 @@ export async function loadWorkspaceRules(workspaceRoot, options = {}) {
   const rawWorkspace = path.resolve(workspaceRoot || process.cwd());
   const realWorkspace = canonicalizeExistingPath(rawWorkspace);
   const maxFileBytes = Math.max(1024, Number(options.maxFileBytes) || DEFAULT_MAX_FILE_BYTES);
-  const maxTotalStaticBytes = Math.max(
-    2048,
-    Number(options.maxTotalStaticBytes) || DEFAULT_MAX_TOTAL_STATIC_BYTES
-  );
+  const maxTotalStaticBytes = Math.max(2048, Number(options.maxTotalStaticBytes) || DEFAULT_MAX_TOTAL_STATIC_BYTES);
 
   // Skip our own plugin's internal `rules/AGENTS.md` ONLY if `workspaceRoot` is inside
   // `~/.gemini/config/plugins/magpie-bridge`
@@ -506,7 +492,7 @@ export async function loadWorkspaceRules(workspaceRoot, options = {}) {
     installedPluginDir &&
       (isSameOrInside(rawWorkspace, installedPluginDir) ||
         (fs.existsSync(installedPluginDir) &&
-          isSameOrInside(realWorkspace, canonicalizeExistingPath(installedPluginDir))))
+          isSameOrInside(realWorkspace, canonicalizeExistingPath(installedPluginDir)))),
   );
   const internalPluginAgentsKey =
     workspaceInsideInstalledPlugin && installedPluginDir
@@ -528,12 +514,12 @@ export async function loadWorkspaceRules(workspaceRoot, options = {}) {
       const match = rootEntries.find(
         (e) =>
           (e.isFile() || e.isSymbolicLink()) &&
-          (e.name === targetName || e.name.toLowerCase() === targetName.toLowerCase())
+          (e.name === targetName || e.name.toLowerCase() === targetName.toLowerCase()),
       );
       if (match) {
         candidateFiles.push({
           absPath: path.join(realWorkspace, match.name),
-          isRootDoc: true
+          isRootDoc: true,
         });
       }
     }
@@ -616,12 +602,12 @@ export async function loadWorkspaceRules(workspaceRoot, options = {}) {
         relPath,
         globs: parsed.globs,
         description: parsed.description,
-        body: cappedBody
+        body: cappedBody,
       };
       globRules.push(ruleObj);
       compiledGlobMatchers.push({
         rule: ruleObj,
-        matches: compileGlobMatcher(parsed.globs)
+        matches: compileGlobMatcher(parsed.globs),
       });
       continue;
     }
@@ -640,7 +626,7 @@ export async function loadWorkspaceRules(workspaceRoot, options = {}) {
       const fittedBody = truncateUtf8OnLineBoundary(
         cappedBody,
         remainingBudget,
-        "\n... [static rules capped at 48 KiB]"
+        "\n... [static rules capped at 48 KiB]",
       );
       if (!fittedBody) break;
 
@@ -651,8 +637,7 @@ export async function loadWorkspaceRules(workspaceRoot, options = {}) {
     }
   }
 
-  const staticRulesText =
-    staticBlocks.length > 0 ? `${headerLine}${staticBlocks.join("\n\n")}` : "";
+  const staticRulesText = staticBlocks.length > 0 ? `${headerLine}${staticBlocks.join("\n\n")}` : "";
 
   function matchGlobRules(targetRelPath, activatedSet = new Set()) {
     const normalizedTarget = normalizePosixRelPath(targetRelPath, realWorkspace);
@@ -661,12 +646,12 @@ export async function loadWorkspaceRules(workspaceRoot, options = {}) {
     const newlyMatched = [];
     for (const entry of compiledGlobMatchers) {
       const { rule, matches } = entry;
-      if (activatedSet && activatedSet.has(rule.relPath)) continue;
+      if (activatedSet?.has(rule.relPath)) continue;
       if (matches(normalizedTarget)) {
         if (activatedSet) activatedSet.add(rule.relPath);
         newlyMatched.push({
           relPath: rule.relPath,
-          body: rule.body
+          body: rule.body,
         });
       }
     }
@@ -677,6 +662,6 @@ export async function loadWorkspaceRules(workspaceRoot, options = {}) {
     staticRulesText,
     staticRuleFiles,
     globRules,
-    matchGlobRules
+    matchGlobRules,
   };
 }

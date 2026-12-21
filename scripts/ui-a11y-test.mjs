@@ -95,7 +95,7 @@ function splitTopLevel(input, delimiter) {
 }
 
 function matchesCompoundSelector(el, compound) {
-  if (!el || el.nodeType !== 1) return false;
+  if (el?.nodeType !== 1) return false;
   let i = 0;
   const len = compound.length;
   while (i < len) {
@@ -295,7 +295,7 @@ class MiniNode {
     }
     for (const target of chain) {
       ev.currentTarget = target;
-      const set = target._listeners && target._listeners.get(ev.type);
+      const set = target._listeners?.get(ev.type);
       if (set) {
         for (const fn of Array.from(set)) {
           fn.call(target, ev);
@@ -604,8 +604,7 @@ class MiniElement extends MiniNode {
 
 function parseAttributes(rawAttrs, el) {
   const attrRe = /([a-zA-Z0-9_:@-]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
-  let m;
-  while ((m = attrRe.exec(rawAttrs)) !== null) {
+  for (const m of rawAttrs.matchAll(attrRe)) {
     const name = m[1];
     const val = m[2] ?? m[3] ?? m[4] ?? "";
     el.setAttribute(name, decodeEntities(val));
@@ -614,9 +613,9 @@ function parseAttributes(rawAttrs, el) {
 
 function parseHtmlInto(doc, root, html) {
   const stack = [root];
-  const tokenRe = /<!--[\s\S]*?-->|<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>|<([a-zA-Z][a-zA-Z0-9-]*)(\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*(\/?)>|([^<]+)/g;
-  let m;
-  while ((m = tokenRe.exec(html)) !== null) {
+  const tokenRe =
+    /<!--[\s\S]*?-->|<\/([a-zA-Z][a-zA-Z0-9-]*)\s*>|<([a-zA-Z][a-zA-Z0-9-]*)(\s+(?:[^>"']|"[^"]*"|'[^']*')*)?\s*(\/?)>|([^<]+)/g;
+  for (const m of html.matchAll(tokenRe)) {
     if (m[0].startsWith("<!--")) continue;
     const parent = stack[stack.length - 1];
     if (m[1]) {
@@ -953,9 +952,7 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     pushToolResult(makeSwarmPayload({ workers: initialWorkers }));
     await flushMicrotasks();
 
-    const authorSummaryBtn = document.querySelector(
-      '.worker-summary[data-worker="author"]'
-    );
+    const authorSummaryBtn = document.querySelector('.worker-summary[data-worker="author"]');
     assert.ok(authorSummaryBtn, "Expected .worker-summary button for @author");
     assert.equal(authorSummaryBtn.tagName, "BUTTON", ".worker-summary must be a native <button>");
     assert.equal(authorSummaryBtn.getAttribute("type"), "button");
@@ -970,17 +967,17 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     assert.equal(
       authorSummaryBtn.getAttribute("aria-expanded"),
       "true",
-      "Activating .worker-summary must set aria-expanded='true'"
+      "Activating .worker-summary must set aria-expanded='true'",
     );
     assert.equal(
       authorSummaryBtn.classList.contains("clamped"),
       false,
-      "Expanded .worker-summary must remove .clamped class"
+      "Expanded .worker-summary must remove .clamped class",
     );
     assert.equal(
       document.activeElement,
       authorSummaryBtn,
-      "Focus must remain on .worker-summary after toggling expansion"
+      "Focus must remain on .worker-summary after toggling expansion",
     );
 
     // Polling update 1: reorder workers within Phase 0 AND move @author to Phase 1
@@ -1024,7 +1021,7 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     await triggerPollTick(makeSwarmPayload({ workers: reorderedWorkers }));
 
     const pollToolCalls = hostCalls.filter(
-      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_get_swarm"
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_get_swarm",
     );
     assert.ok(pollToolCalls.length >= 1, "Polling tick must invoke magpie_ui_get_swarm");
 
@@ -1036,31 +1033,29 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     assert.deepEqual(
       phase1Workers,
       ["verifier", "author"],
-      "Expected @verifier then @author in Phase 1 after cross-phase reorder"
+      "Expected @verifier then @author in Phase 1 after cross-phase reorder",
     );
 
-    const authorSummaryAfterReorder = document.querySelector(
-      '.worker-summary[data-worker="author"]'
-    );
+    const authorSummaryAfterReorder = document.querySelector('.worker-summary[data-worker="author"]');
     assert.strictEqual(
       authorSummaryAfterReorder,
       authorSummaryBtn,
-      "Reordering members during polling must reuse the same .worker-summary DOM node"
+      "Reordering members during polling must reuse the same .worker-summary DOM node",
     );
     assert.strictEqual(
       document.activeElement,
       authorSummaryBtn,
-      "Focus must stay on @author .worker-summary after polling reorders members across phases"
+      "Focus must stay on @author .worker-summary after polling reorders members across phases",
     );
     assert.equal(
       authorSummaryBtn.getAttribute("aria-expanded"),
       "true",
-      "Expanded aria-expanded state must survive polling reorder"
+      "Expanded aria-expanded state must survive polling reorder",
     );
     assert.equal(
       authorSummaryBtn.classList.contains("clamped"),
       false,
-      "Expanded visual state must survive polling reorder"
+      "Expanded visual state must survive polling reorder",
     );
 
     // Polling update 2: reorder workers within Phase 1 (author before verifier)
@@ -1073,17 +1068,17 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     assert.deepEqual(
       phase1WorkersAfterSwap,
       ["author", "verifier"],
-      "Expected @author before @verifier after within-phase reorder"
+      "Expected @author before @verifier after within-phase reorder",
     );
     assert.strictEqual(
       document.activeElement,
       authorSummaryBtn,
-      "Focus must stay on @author .worker-summary after within-phase reorder"
+      "Focus must stay on @author .worker-summary after within-phase reorder",
     );
     assert.equal(
       authorSummaryBtn.getAttribute("aria-expanded"),
       "true",
-      "Expanded state must survive within-phase reorder"
+      "Expanded state must survive within-phase reorder",
     );
 
     // -------------------------------------------------------------------------
@@ -1095,28 +1090,28 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     assert.equal(
       authorSummaryBtn.isConnected,
       false,
-      "Removed worker's .worker-summary button must be detached from the DOM"
+      "Removed worker's .worker-summary button must be detached from the DOM",
     );
     const dagLanes = document.getElementById("dag-lanes");
     assert.notStrictEqual(
       document.activeElement,
       document.body,
-      "Focus must not fall back to document.body when a focused member is removed"
+      "Focus must not fall back to document.body when a focused member is removed",
     );
     assert.equal(
       document.activeElement.isConnected,
       true,
-      "Fallback focused element must be connected to the document"
+      "Fallback focused element must be connected to the document",
     );
     assert.equal(
       dagLanes.contains(document.activeElement),
       true,
-      "Fallback focus must land on a remaining focusable control inside #dag-lanes"
+      "Fallback focus must land on a remaining focusable control inside #dag-lanes",
     );
     assert.equal(
       document.activeElement.tagName,
       "BUTTON",
-      "Fallback focus inside #dag-lanes should land on an interactive button"
+      "Fallback focus inside #dag-lanes should land on an interactive button",
     );
 
     // Removing ALL remaining workers must fall back cleanly to #swarm-select
@@ -1126,7 +1121,7 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     assert.strictEqual(
       document.activeElement,
       swarmSelect,
-      "When all workers are removed while focus is in #dag-lanes, focus must fall back to #swarm-select"
+      "When all workers are removed while focus is in #dag-lanes, focus must fall back to #swarm-select",
     );
 
     // -------------------------------------------------------------------------
@@ -1150,17 +1145,14 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     assert.equal(
       drawer.classList.contains("hidden"),
       false,
-      "#launcher-drawer must become visible when #btn-new-swarm is activated"
+      "#launcher-drawer must become visible when #btn-new-swarm is activated",
     );
     assert.equal(newSwarmBtn.getAttribute("aria-expanded"), "true");
-    assert.ok(
-      drawer.querySelector("#launcher-drawer-title"),
-      "Open drawer must render #launcher-drawer-title heading"
-    );
+    assert.ok(drawer.querySelector("#launcher-drawer-title"), "Open drawer must render #launcher-drawer-title heading");
     assert.equal(
       drawer.contains(document.activeElement),
       true,
-      "Opening #launcher-drawer must move focus inside the drawer"
+      "Opening #launcher-drawer must move focus inside the drawer",
     );
 
     // Press Escape on document -> drawer closes and focus returns to #btn-new-swarm
@@ -1172,20 +1164,16 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     document.dispatchEvent(escEvent);
 
     assert.equal(escEvent.defaultPrevented, true, "Escape handler should call preventDefault()");
-    assert.equal(
-      drawer.classList.contains("hidden"),
-      true,
-      "Pressing Escape must hide #launcher-drawer"
-    );
+    assert.equal(drawer.classList.contains("hidden"), true, "Pressing Escape must hide #launcher-drawer");
     assert.equal(
       newSwarmBtn.getAttribute("aria-expanded"),
       "false",
-      "Closing drawer via Escape must reset aria-expanded='false' on #btn-new-swarm"
+      "Closing drawer via Escape must reset aria-expanded='false' on #btn-new-swarm",
     );
     assert.strictEqual(
       document.activeElement,
       newSwarmBtn,
-      "Closing #launcher-drawer with Escape must return focus to #btn-new-swarm"
+      "Closing #launcher-drawer with Escape must return focus to #btn-new-swarm",
     );
 
     // -------------------------------------------------------------------------
@@ -1197,7 +1185,7 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     assert.equal(
       drawer.classList.contains("hidden"),
       false,
-      "#launcher-drawer should reopen for preset-undo regression test"
+      "#launcher-drawer should reopen for preset-undo regression test",
     );
 
     const drawerForm = drawer.querySelector(".launch-form");
@@ -1225,17 +1213,10 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     presetSingleBtn.click();
     draftRows = drawerForm.querySelectorAll(".worker-draft-row");
     assert.equal(draftRows.length, 1, "preset-single should replace draft with 1 worker");
-    assert.equal(
-      draftRows[0].querySelector('[data-field="task"]').value,
-      "",
-      "preset-single must leave task empty"
-    );
+    assert.equal(draftRows[0].querySelector('[data-field="task"]').value, "", "preset-single must leave task empty");
     let undoBanner = drawerForm.querySelector(".preset-undo-banner");
     assert.ok(undoBanner, "Undo banner must appear after replacing non-empty custom draft");
-    assert.ok(
-      undoBanner.textContent.includes("单 Worker"),
-      "Undo banner should mention Preset A label"
-    );
+    assert.ok(undoBanner.textContent.includes("单 Worker"), "Undo banner should mention Preset A label");
 
     // Switch to Preset B (parallel blank workers) without clicking dismiss -> must keep original snapshot
     presetParallelBtn.click();
@@ -1244,21 +1225,18 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     assert.equal(
       draftRows[0].querySelector('[data-field="task"]').value,
       "",
-      "preset-parallel worker 1 must leave task empty"
+      "preset-parallel worker 1 must leave task empty",
     );
     assert.equal(
       draftRows[1].querySelector('[data-field="task"]').value,
       "",
-      "preset-parallel worker 2 must leave task empty"
+      "preset-parallel worker 2 must leave task empty",
     );
     undoBanner = drawerForm.querySelector(".preset-undo-banner");
-    assert.ok(
-      undoBanner,
-      "Undo banner must remain available after switching consecutively to another blank preset"
-    );
+    assert.ok(undoBanner, "Undo banner must remain available after switching consecutively to another blank preset");
     assert.ok(
       undoBanner.textContent.includes("并行调研"),
-      "Undo banner should update label to Preset B while keeping original snapshot"
+      "Undo banner should update label to Preset B while keeping original snapshot",
     );
 
     // Click Undo -> original custom names, roles, dependencies, and tasks must all be restored
@@ -1271,21 +1249,15 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     assert.equal(draftRows[0].querySelector('[data-field="name"]').value, "lead");
     assert.equal(draftRows[0].querySelector('[data-field="role"]').value, "researcher");
     assert.equal(draftRows[0].querySelector('[data-field="dependsOn"]').value, "");
-    assert.equal(
-      draftRows[0].querySelector('[data-field="task"]').value,
-      "调研鉴权链路并输出改动方案"
-    );
+    assert.equal(draftRows[0].querySelector('[data-field="task"]').value, "调研鉴权链路并输出改动方案");
     assert.equal(draftRows[1].querySelector('[data-field="name"]').value, "auditor");
     assert.equal(draftRows[1].querySelector('[data-field="role"]').value, "verifier");
     assert.equal(draftRows[1].querySelector('[data-field="dependsOn"]').value, "lead");
-    assert.equal(
-      draftRows[1].querySelector('[data-field="task"]').value,
-      "核对 @lead 的方案并补充边界用例"
-    );
+    assert.equal(draftRows[1].querySelector('[data-field="task"]').value, "核对 @lead 的方案并补充边界用例");
     assert.equal(
       drawerForm.querySelector(".preset-undo-banner"),
       null,
-      "Undo banner must clear after restoring the original draft"
+      "Undo banner must clear after restoring the original draft",
     );
 
     // Dismissing the banner explicitly should prevent later blank preset switches from resurrecting it
@@ -1293,16 +1265,12 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
     const dismissBtn = drawerForm.querySelector('[data-action="dismiss-preset-undo"]');
     assert.ok(dismissBtn, "Expected dismiss-preset-undo button after switching preset");
     dismissBtn.click();
-    assert.equal(
-      drawerForm.querySelector(".preset-undo-banner"),
-      null,
-      "Dismissing undo banner must hide it"
-    );
+    assert.equal(drawerForm.querySelector(".preset-undo-banner"), null, "Dismissing undo banner must hide it");
     presetParallelBtn.click();
     assert.equal(
       drawerForm.querySelector(".preset-undo-banner"),
       null,
-      "Switching between blank presets after explicit dismiss must not resurrect undo banner"
+      "Switching between blank presets after explicit dismiss must not resurrect undo banner",
     );
   } finally {
     for (const id of timers) clearTimeout(id);
@@ -1561,16 +1529,16 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     assert.equal(
       writeCheck.checked,
       expectedAllowWrite,
-      `[${label}] Cloned allowWrite checkbox should be ${expectedAllowWrite}`
+      `[${label}] Cloned allowWrite checkbox should be ${expectedAllowWrite}`,
     );
     assert.equal(
       shellCheck.checked,
       expectedAllowShell,
-      `[${label}] Cloned allowShell checkbox should be ${expectedAllowShell}`
+      `[${label}] Cloned allowShell checkbox should be ${expectedAllowShell}`,
     );
 
     const beforeLaunchCount = hostCalls.filter(
-      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm"
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm",
     ).length;
 
     const launchBtn = form.querySelector('[data-action="submit-launch"]');
@@ -1580,23 +1548,23 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     await flushMicrotasks();
 
     const launchCalls = hostCalls.filter(
-      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm"
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm",
     );
     assert.equal(
       launchCalls.length,
       beforeLaunchCount + 1,
-      `[${label}] Submitting cloned draft must invoke magpie_ui_start_swarm`
+      `[${label}] Submitting cloned draft must invoke magpie_ui_start_swarm`,
     );
     const launchArgs = launchCalls[launchCalls.length - 1].params.arguments;
     assert.equal(
       launchArgs.allowWrite,
       expectedAllowWrite,
-      `[${label}] Launch payload allowWrite must be ${expectedAllowWrite} (no permission escalation)`
+      `[${label}] Launch payload allowWrite must be ${expectedAllowWrite} (no permission escalation)`,
     );
     assert.equal(
       launchArgs.allowShell,
       expectedAllowShell,
-      `[${label}] Launch payload allowShell must be ${expectedAllowShell} (no permission escalation)`
+      `[${label}] Launch payload allowShell must be ${expectedAllowShell} (no permission escalation)`,
     );
     const verifyInputs = Array.from(form.querySelectorAll('[data-field="verifyCommand"]'));
     if (!expectedAllowShell) {
@@ -1604,14 +1572,14 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
         assert.equal(
           vInput.value,
           "",
-          `[${label}] Cloned verifyCommand input must be cleared when allowShell is false`
+          `[${label}] Cloned verifyCommand input must be cleared when allowShell is false`,
         );
       }
       for (const w of launchArgs.workers || []) {
         assert.equal(
           w.verifyCommand,
           undefined,
-          `[${label}] Launch payload worker must omit verifyCommand when allowShell is false`
+          `[${label}] Launch payload worker must omit verifyCommand when allowShell is false`,
         );
       }
     }
@@ -1686,7 +1654,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     assert.equal(
       rwShellClone.launchArgs.workers[0].verifyCommand,
       "npm test",
-      "[explicit uniform rw + shell] verifyCommand should be preserved when allowShell is true"
+      "[explicit uniform rw + shell] verifyCommand should be preserved when allowShell is true",
     );
 
     // 4. Explicit uniform read-write without shell (even with historical verifyResult)
@@ -1768,7 +1736,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     });
 
     // 7. Legacy snapshot missing permission fields (with author, filesModified, verifyCommand, verifyResult)
-    const legacyClone = await cloneAndVerifyLaunch({
+    await cloneAndVerifyLaunch({
       label: "legacy snapshot missing permissions",
       swarmId: "sw_clone_legacy",
       presetDraftChecks: { allowWrite: true, allowShell: true },
@@ -1802,13 +1770,13 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     manualShellCheck.checked = false;
     manualVerifyInput.value = "npm test";
     const beforeManualCount = hostCalls.filter(
-      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm"
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm",
     ).length;
     manualLaunchBtn.click();
     await flushMicrotasks();
     await flushMicrotasks();
     const manualCalls = hostCalls.filter(
-      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm"
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm",
     );
     assert.equal(manualCalls.length, beforeManualCount + 1);
     const manualArgs = manualCalls[manualCalls.length - 1].params.arguments;
@@ -1816,7 +1784,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     assert.equal(
       manualArgs.workers[0].verifyCommand,
       undefined,
-      "Launch serialization must omit verifyCommand when allowShell is false"
+      "Launch serialization must omit verifyCommand when allowShell is false",
     );
 
     // 9. Failed swarm retry controls (live vs disk-only), amber delivery warning toast, and clone visibility
@@ -1837,27 +1805,77 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       updatedAt: "2026-01-01T00:01:00.000Z",
       wallTimeMs: 60000,
       board: [
-        { seq: 1, timestamp: "2026-01-01T00:00:10.000Z", from: "api", to: ["@all"], kind: "error", text: "Compile failed" }
+        {
+          seq: 1,
+          timestamp: "2026-01-01T00:00:10.000Z",
+          from: "api",
+          to: ["@all"],
+          kind: "error",
+          text: "Compile failed",
+        },
       ],
       workers: [
-        { name: "schema", role: "author", phase: 0, status: "done", dependsOn: [], stepsExecuted: 2, wakeups: 1, tokens: { prompt: 100, completion: 50 } },
-        { name: "api", role: "author", phase: 1, status: "failed", dependsOn: ["schema"], error: "Compile failed", stepsExecuted: 2, wakeups: 1, tokens: { prompt: 120, completion: 60 } },
-        { name: "tests", role: "verifier", phase: 1, status: "failed", dependsOn: ["api"], error: "Upstream @api failed", stepsExecuted: 0, wakeups: 0, tokens: { prompt: 0, completion: 0 } }
-      ]
+        {
+          name: "schema",
+          role: "author",
+          phase: 0,
+          status: "done",
+          dependsOn: [],
+          stepsExecuted: 2,
+          wakeups: 1,
+          tokens: { prompt: 100, completion: 50 },
+        },
+        {
+          name: "api",
+          role: "author",
+          phase: 1,
+          status: "failed",
+          dependsOn: ["schema"],
+          error: "Compile failed",
+          stepsExecuted: 2,
+          wakeups: 1,
+          tokens: { prompt: 120, completion: 60 },
+        },
+        {
+          name: "tests",
+          role: "verifier",
+          phase: 1,
+          status: "failed",
+          dependsOn: ["api"],
+          error: "Upstream @api failed",
+          stepsExecuted: 0,
+          wakeups: 0,
+          tokens: { prompt: 0, completion: 0 },
+        },
+      ],
     };
 
     pushToolResult({
       swarm: liveFailedSwarm,
-      swarms: [{ swarmId: liveFailedSwarm.swarmId, title: liveFailedSwarm.title, status: "failed", workerCount: 3, doneCount: 1 }],
-      gateway: { baseUrl: "http://127.0.0.1:3425", online: true, modelCount: 1, models: [] }
+      swarms: [
+        {
+          swarmId: liveFailedSwarm.swarmId,
+          title: liveFailedSwarm.title,
+          status: "failed",
+          workerCount: 3,
+          doneCount: 1,
+        },
+      ],
+      gateway: { baseUrl: "http://127.0.0.1:3425", online: true, modelCount: 1, models: [] },
     });
     await flushMicrotasks();
 
     const retryTopBtn = document.getElementById("btn-retry-swarm");
     const cloneComposerBtn = document.getElementById("btn-clone-swarm");
-    assert.ok(retryTopBtn && !retryTopBtn.classList.contains("hidden"), "Topbar retry button must be visible on failed swarm");
+    assert.ok(
+      retryTopBtn && !retryTopBtn.classList.contains("hidden"),
+      "Topbar retry button must be visible on failed swarm",
+    );
     assert.equal(retryTopBtn.disabled, false, "Topbar retry button must be enabled on live failed swarm");
-    assert.ok(cloneComposerBtn && !cloneComposerBtn.classList.contains("hidden"), "#btn-clone-swarm must be visible on failed swarm");
+    assert.ok(
+      cloneComposerBtn && !cloneComposerBtn.classList.contains("hidden"),
+      "#btn-clone-swarm must be visible on failed swarm",
+    );
 
     const apiRetryBtn = document.querySelector('.worker-retry-btn[data-worker="api"]');
     const testsRetryBtn = document.querySelector('.worker-retry-btn[data-worker="tests"]');
@@ -1878,20 +1896,29 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     nextToolStructuredContent = {
       swarm: liveFailedSwarm,
       deliveryWarning: true,
-      deliveryWarningMessage: "Broadcast @all does not wake workers on a failed swarm; use Retry to recover failed workers."
+      deliveryWarningMessage:
+        "Broadcast @all does not wake workers on a failed swarm; use Retry to recover failed workers.",
     };
     composerForm.dispatchEvent(new MiniEvent("submit", { cancelable: true }));
     await flushMicrotasks();
     await flushMicrotasks();
     const toastEl = document.getElementById("toast");
     assert.ok(toastEl && !toastEl.classList.contains("hidden"), "Warning toast must be visible");
-    assert.equal(toastEl.classList.contains("t-warning"), true, "Failed @all broadcast must show amber .t-warning toast");
-    assert.equal(toastEl.classList.contains("t-success"), false, "Failed @all broadcast must not show .t-success toast");
+    assert.equal(
+      toastEl.classList.contains("t-warning"),
+      true,
+      "Failed @all broadcast must show amber .t-warning toast",
+    );
+    assert.equal(
+      toastEl.classList.contains("t-success"),
+      false,
+      "Failed @all broadcast must not show .t-success toast",
+    );
     assert.ok(toastEl.textContent.includes("@all"), "Warning toast must include server non-delivery reason");
 
     // Clicking @api inline retry invokes magpie_ui_retry_swarm and transitions swarm to running
     const beforeRetryCalls = hostCalls.filter(
-      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_retry_swarm"
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_retry_swarm",
     ).length;
     nextToolStructuredContent = {
       swarm: {
@@ -1902,42 +1929,53 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
         workers: [
           liveFailedSwarm.workers[0],
           { ...liveFailedSwarm.workers[1], status: "working", error: null },
-          { ...liveFailedSwarm.workers[2], status: "pending", error: null }
-        ]
-      }
+          { ...liveFailedSwarm.workers[2], status: "pending", error: null },
+        ],
+      },
     };
     apiRetryBtn.click();
     await flushMicrotasks();
     await flushMicrotasks();
     const retryCalls = hostCalls.filter(
-      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_retry_swarm"
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_retry_swarm",
     );
     assert.equal(retryCalls.length, beforeRetryCalls + 1, "Clicking card retry must invoke magpie_ui_retry_swarm");
-    assert.deepEqual(
-      JSON.parse(JSON.stringify(retryCalls[retryCalls.length - 1].params.arguments)),
-      {
-        swarmId: "sw_retry_ui_live",
-        workers: ["api"]
-      }
-    );
+    assert.deepEqual(JSON.parse(JSON.stringify(retryCalls[retryCalls.length - 1].params.arguments)), {
+      swarmId: "sw_retry_ui_live",
+      workers: ["api"],
+    });
     assert.equal(retryTopBtn.classList.contains("hidden"), true, "Topbar retry button must hide once swarm is running");
-    assert.equal(cloneComposerBtn.classList.contains("hidden"), true, "#btn-clone-swarm must hide while swarm is running");
+    assert.equal(
+      cloneComposerBtn.classList.contains("hidden"),
+      true,
+      "#btn-clone-swarm must hide while swarm is running",
+    );
 
     // Disk-only failed swarm must disable retry buttons with explanation while keeping clone button visible
     pushToolResult({
       swarm: {
         ...liveFailedSwarm,
         swarmId: "sw_retry_ui_disk",
-        canRetryLive: false
-      }
+        canRetryLive: false,
+      },
     });
     await flushMicrotasks();
     assert.equal(retryTopBtn.classList.contains("hidden"), false);
     assert.equal(retryTopBtn.disabled, true, "Disk-only failed swarm must disable topbar retry button");
-    assert.ok(retryTopBtn.getAttribute("title")?.includes("克隆"), "Disabled disk-only retry button must explain clone fallback");
+    assert.ok(
+      retryTopBtn.getAttribute("title")?.includes("克隆"),
+      "Disabled disk-only retry button must explain clone fallback",
+    );
     const diskApiRetryBtn = document.querySelector('.worker-retry-btn[data-worker="api"]');
-    assert.ok(diskApiRetryBtn && diskApiRetryBtn.disabled === true, "Disk-only failed swarm must disable card retry buttons");
-    assert.equal(cloneComposerBtn.classList.contains("hidden"), false, "#btn-clone-swarm must be visible on disk-only failed swarm");
+    assert.ok(
+      diskApiRetryBtn && diskApiRetryBtn.disabled === true,
+      "Disk-only failed swarm must disable card retry buttons",
+    );
+    assert.equal(
+      cloneComposerBtn.classList.contains("hidden"),
+      false,
+      "#btn-clone-swarm must be visible on disk-only failed swarm",
+    );
 
     // Completed swarm must also reveal #btn-clone-swarm and hide #btn-retry-swarm
     pushToolResult({
@@ -1946,8 +1984,8 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
         swarmId: "sw_retry_ui_done",
         status: "completed",
         canRetryLive: false,
-        workers: liveFailedSwarm.workers.map((w) => ({ ...w, status: "done", error: null }))
-      }
+        workers: liveFailedSwarm.workers.map((w) => ({ ...w, status: "done", error: null })),
+      },
     });
     await flushMicrotasks();
     assert.equal(retryTopBtn.classList.contains("hidden"), true, "Completed swarm must hide topbar retry button");
@@ -1971,7 +2009,7 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
   const hostCalls = [];
   const timers = new Set();
   const intervals = new Set();
-  let nextToolResponses = new Map();
+  const nextToolResponses = new Map();
 
   const mockParent = {
     postMessage(msg) {
@@ -1994,9 +2032,7 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
         const toolName = msg.params?.name;
         const handler = nextToolResponses.get(toolName);
         const result =
-          typeof handler === "function"
-            ? handler(msg.params?.arguments || {})
-            : { content: [], structuredContent: {} };
+          typeof handler === "function" ? handler(msg.params?.arguments || {}) : { content: [], structuredContent: {} };
         queueMicrotask(() => {
           dispatchWindowMessage({
             jsonrpc: "2.0",
@@ -2182,7 +2218,11 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
     });
     await flushMicrotasks();
     assert.equal(mergeBtn.classList.contains("hidden"), true, "Stopped swarm with 0 done workers must hide #btn-merge");
-    assert.equal(discardBtn.classList.contains("hidden"), false, "Stopped swarm with preserved worktrees must show #btn-discard-worktrees");
+    assert.equal(
+      discardBtn.classList.contains("hidden"),
+      false,
+      "Stopped swarm with preserved worktrees must show #btn-discard-worktrees",
+    );
 
     // 2. Failed swarm with zero done isolated workers: hide merge, show discard
     pushSwarmSnapshot({
@@ -2204,7 +2244,11 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
     });
     await flushMicrotasks();
     assert.equal(mergeBtn.classList.contains("hidden"), true, "Failed swarm with 0 done workers must hide #btn-merge");
-    assert.equal(discardBtn.classList.contains("hidden"), false, "Failed swarm with preserved worktrees must show #btn-discard-worktrees");
+    assert.equal(
+      discardBtn.classList.contains("hidden"),
+      false,
+      "Failed swarm with preserved worktrees must show #btn-discard-worktrees",
+    );
 
     // 3. Skipped merge summary (ok: false, conflicts: [], reason: ...) renders warning banner with reason and NO retry button
     const skippedReason = "No completed isolated workers eligible for merge; skipped: verifier (failed).";
@@ -2240,7 +2284,7 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
     assert.equal(
       alertsAssertiveEl.querySelector('[data-action="retry-merge"]'),
       null,
-      "Skipped merge with empty conflicts must NOT render a retry-merge button"
+      "Skipped merge with empty conflicts must NOT render a retry-merge button",
     );
 
     // 4. Failed swarm with >= 1 done isolated worker: show BOTH merge and discard
@@ -2271,8 +2315,16 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
     };
     pushSwarmSnapshot(failedMixedSwarm);
     await flushMicrotasks();
-    assert.equal(mergeBtn.classList.contains("hidden"), false, "Failed swarm with a done isolated worker must show #btn-merge");
-    assert.equal(discardBtn.classList.contains("hidden"), false, "Failed swarm with preserved worktrees must show #btn-discard-worktrees");
+    assert.equal(
+      mergeBtn.classList.contains("hidden"),
+      false,
+      "Failed swarm with a done isolated worker must show #btn-merge",
+    );
+    assert.equal(
+      discardBtn.classList.contains("hidden"),
+      false,
+      "Failed swarm with preserved worktrees must show #btn-discard-worktrees",
+    );
 
     // 4a. Clicking merge when backend returns skipped merge (ok: false, conflicts: [], reason) shows warning toast, NOT conflict toast
     nextToolResponses.set("magpie_ui_merge_worktrees", () => ({
@@ -2352,24 +2404,39 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
     assert.ok(toastEl.classList.contains("t-warning"), "Partial merge toast must use warning variant");
     assert.ok(toastEl.textContent.includes("部分合并"), "Partial merge toast must mention partial merge");
     const wtBadge = telemetryEl.querySelector(".badge-worktree");
-    assert.ok(wtBadge && wtBadge.textContent.includes("工作树部分合并"), "Telemetry badge must show 工作树部分合并");
+    assert.ok(wtBadge?.textContent.includes("工作树部分合并"), "Telemetry badge must show 工作树部分合并");
     const partialBanner = alertsAssertiveEl.querySelector(".banner-warning");
     assert.ok(partialBanner, "Partial merge must render a warning banner");
-    assert.ok(partialBanner.textContent.includes("@verifier"), "Partial merge banner must list skipped worker @verifier");
+    assert.ok(
+      partialBanner.textContent.includes("@verifier"),
+      "Partial merge banner must list skipped worker @verifier",
+    );
     assert.equal(
       alertsAssertiveEl.querySelector('[data-action="retry-merge"]'),
       null,
-      "Partial merge banner must not render retry-merge"
+      "Partial merge banner must not render retry-merge",
     );
     const inlineDiscardBtn = partialBanner.querySelector('[data-action="open-discard-confirm"]');
     assert.ok(inlineDiscardBtn, "Partial merge banner must provide inline discard action");
-    assert.equal(mergeBtn.classList.contains("hidden"), true, "Merge button must hide once all done workers are merged");
-    assert.equal(discardBtn.classList.contains("hidden"), false, "Discard button must stay visible for skipped worktrees");
+    assert.equal(
+      mergeBtn.classList.contains("hidden"),
+      true,
+      "Merge button must hide once all done workers are merged",
+    );
+    assert.equal(
+      discardBtn.classList.contains("hidden"),
+      false,
+      "Discard button must stay visible for skipped worktrees",
+    );
 
     // 6. Clicking inline discard opens confirmation panel and confirming calls magpie_ui_stop_swarm(cleanupWorktrees: true) while preserving failed status
     inlineDiscardBtn.click();
     await flushMicrotasks();
-    assert.equal(confirmPanel.classList.contains("hidden"), false, "Discard confirmation panel must open on failed swarm");
+    assert.equal(
+      confirmPanel.classList.contains("hidden"),
+      false,
+      "Discard confirmation panel must open on failed swarm",
+    );
     const confirmDiscardBtn = confirmPanel.querySelector('[data-action="confirm-discard-worktrees"]');
     assert.ok(confirmDiscardBtn, "Expected confirm-discard-worktrees button inside confirm panel");
 
@@ -2393,14 +2460,18 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
     await flushMicrotasks();
     await flushMicrotasks();
 
-    assert.equal(discardBtn.classList.contains("hidden"), true, "Discard button must hide after remaining worktrees are cleaned up");
+    assert.equal(
+      discardBtn.classList.contains("hidden"),
+      true,
+      "Discard button must hide after remaining worktrees are cleaned up",
+    );
     assert.ok(
       telemetryEl.querySelector(".badge-worktree")?.textContent.includes("工作树已清理"),
-      "Telemetry badge must update to 工作树已清理 after discard"
+      "Telemetry badge must update to 工作树已清理 after discard",
     );
     assert.ok(
       toastEl.textContent.includes("已丢弃并清理临时隔离工作树"),
-      "Discard toast on failed swarm must report worktree discard rather than stopping swarm"
+      "Discard toast on failed swarm must report worktree discard rather than stopping swarm",
     );
   } finally {
     for (const id of timers) clearTimeout(id);
@@ -2415,11 +2486,11 @@ if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
     .then(() => runSwarmUiMergeStateRegressionTest())
     .then(() => {
       console.log(
-        "[ui-a11y-test] OK: polling reorder focus/expansion, member removal focus fallback, Escape drawer focus return, preset undo, clone permission preservation, and merge state/banner alignment verified."
+        "[ui-a11y-test] OK: polling reorder focus/expansion, member removal focus fallback, Escape drawer focus return, preset undo, clone permission preservation, and merge state/banner alignment verified.",
       );
     })
     .catch((err) => {
-      console.error("[ui-a11y-test] FAILED:", err && err.stack ? err.stack : err);
+      console.error("[ui-a11y-test] FAILED:", err?.stack ? err.stack : err);
       process.exit(1);
     });
 }

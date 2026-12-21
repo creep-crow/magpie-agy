@@ -7,28 +7,10 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
-import {
-  clearSavedAgent,
-  listSavedAgents,
-  loadSavedAgent
-} from "./agent-loop.mjs";
-import {
-  clearStoredSession,
-  listStoredSessions,
-  loadSessionHistory,
-  saveSessionHistory
-} from "./magpie-client.mjs";
-import {
-  createMetadataIndex,
-  getMetadataIndexPath,
-  isRecordJsonFile
-} from "./metadata-index.mjs";
-import {
-  getMagpieSwarmSnapshot,
-  listMagpieSwarms,
-  postToMagpieSwarm,
-  stopMagpieSwarm
-} from "./swarm-engine.mjs";
+import { clearSavedAgent, listSavedAgents, loadSavedAgent } from "./agent-loop.mjs";
+import { clearStoredSession, listStoredSessions, loadSessionHistory, saveSessionHistory } from "./magpie-client.mjs";
+import { createMetadataIndex, getMetadataIndexPath, isRecordJsonFile } from "./metadata-index.mjs";
+import { getMagpieSwarmSnapshot, listMagpieSwarms, postToMagpieSwarm, stopMagpieSwarm } from "./swarm-engine.mjs";
 
 const execFileAsync = promisify(execFile);
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
@@ -102,7 +84,7 @@ describe("Atomic metadata index for list endpoints", () => {
       await Promise.all([
         fsp.mkdir(swarmsDir, { recursive: true }),
         fsp.mkdir(agentsDir, { recursive: true }),
-        fsp.mkdir(sessionsDir, { recursive: true })
+        fsp.mkdir(sessionsDir, { recursive: true }),
       ]);
 
       // Seed 2 swarms (including default-field edge cases)
@@ -113,12 +95,18 @@ describe("Atomic metadata index for list endpoints", () => {
         workspaceRoot: "/repo/a",
         createdAt: "2026-01-01T10:00:00.000Z",
         updatedAt: "2026-01-01T10:05:00.000Z",
-        board: [{ seq: 1, text: "hello" }, { seq: 2, text: "world" }],
-        workers: [{ name: "w1", status: "done" }, { name: "w2", status: "failed" }]
+        board: [
+          { seq: 1, text: "hello" },
+          { seq: 2, text: "world" },
+        ],
+        workers: [
+          { name: "w1", status: "done" },
+          { name: "w2", status: "failed" },
+        ],
       };
       const swarmNew = {
         swarmId: "swarm_new",
-        updatedAt: "2026-02-01T10:00:00.000Z"
+        updatedAt: "2026-02-01T10:00:00.000Z",
         // intentionally omit title, status, workers, board, createdAt, workspaceRoot
       };
       await fsp.writeFile(path.join(swarmsDir, "swarm_old.json"), JSON.stringify(swarmOld));
@@ -135,7 +123,7 @@ describe("Atomic metadata index for list endpoints", () => {
           boardCount: 0,
           createdAt: null,
           updatedAt: "2026-02-01T10:00:00.000Z",
-          workspaceRoot: ""
+          workspaceRoot: "",
         },
         {
           swarmId: "swarm_old",
@@ -146,8 +134,8 @@ describe("Atomic metadata index for list endpoints", () => {
           boardCount: 2,
           createdAt: "2026-01-01T10:00:00.000Z",
           updatedAt: "2026-01-01T10:05:00.000Z",
-          workspaceRoot: "/repo/a"
-        }
+          workspaceRoot: "/repo/a",
+        },
       ]);
 
       // Verify full snapshot still loads untouched
@@ -171,16 +159,19 @@ describe("Atomic metadata index for list endpoints", () => {
         allowWrite: true,
         allowShell: false,
         turnsExecuted: 3,
-        messages: [{ role: "user", content: "hi" }, { role: "assistant", content: "ok" }],
+        messages: [
+          { role: "user", content: "hi" },
+          { role: "assistant", content: "ok" },
+        ],
         filesRead: ["a.mjs", "b.mjs"],
         filesModified: ["a.mjs"],
         createdAt: "2026-01-01T00:00:00.000Z",
         updatedAt: "2026-01-02T00:00:00.000Z",
-        lastSummary: "Done"
+        lastSummary: "Done",
       };
       const agentNew = {
         createdAt: "2026-02-01T00:00:00.000Z",
-        messages: []
+        messages: [],
       };
       await fsp.writeFile(path.join(agentsDir, "ag_old.json"), JSON.stringify(agentOld));
       await fsp.writeFile(path.join(agentsDir, "ag_new.json"), JSON.stringify(agentNew));
@@ -200,7 +191,7 @@ describe("Atomic metadata index for list endpoints", () => {
           filesModifiedCount: 0,
           createdAt: "2026-02-01T00:00:00.000Z",
           updatedAt: null,
-          lastSummary: ""
+          lastSummary: "",
         },
         {
           agentId: "ag_old",
@@ -215,8 +206,8 @@ describe("Atomic metadata index for list endpoints", () => {
           filesModifiedCount: 1,
           createdAt: "2026-01-01T00:00:00.000Z",
           updatedAt: "2026-01-02T00:00:00.000Z",
-          lastSummary: "Done"
-        }
+          lastSummary: "Done",
+        },
       ]);
 
       const loadedAgent = await loadSavedAgent("ag_old", env);
@@ -234,9 +225,9 @@ describe("Atomic metadata index for list endpoints", () => {
         "openai/gpt-5.4",
         [
           { role: "user", content: "q1" },
-          { role: "assistant", content: "a1" }
+          { role: "assistant", content: "a1" },
         ],
-        env
+        env,
       );
       await new Promise((r) => setTimeout(r, 15));
       await saveSessionHistory(
@@ -246,9 +237,9 @@ describe("Atomic metadata index for list endpoints", () => {
           { role: "user", content: "q1" },
           { role: "assistant", content: "a1" },
           { role: "user", content: "q2" },
-          { role: "assistant", content: "a2" }
+          { role: "assistant", content: "a2" },
         ],
-        env
+        env,
       );
 
       const sessions = await listStoredSessions(env);
@@ -274,10 +265,7 @@ describe("Atomic metadata index for list endpoints", () => {
     await withTempEnv(async ({ tmpDir, env }) => {
       const swarmsDir = path.join(tmpDir, "swarms");
       const agentsDir = path.join(tmpDir, "agents");
-      await Promise.all([
-        fsp.mkdir(swarmsDir, { recursive: true }),
-        fsp.mkdir(agentsDir, { recursive: true })
-      ]);
+      await Promise.all([fsp.mkdir(swarmsDir, { recursive: true }), fsp.mkdir(agentsDir, { recursive: true })]);
 
       for (let i = 0; i < 5; i++) {
         await fsp.writeFile(
@@ -289,8 +277,8 @@ describe("Atomic metadata index for list endpoints", () => {
             createdAt: `2026-01-0${i + 1}T00:00:00.000Z`,
             updatedAt: `2026-01-0${i + 1}T00:00:00.000Z`,
             board: [],
-            workers: []
-          })
+            workers: [],
+          }),
         );
         await fsp.writeFile(
           path.join(agentsDir, `ag_${i}.json`),
@@ -298,17 +286,17 @@ describe("Atomic metadata index for list endpoints", () => {
             agentId: `ag_${i}`,
             model: "openai/gpt-5.4",
             updatedAt: `2026-01-0${i + 1}T00:00:00.000Z`,
-            messages: []
-          })
+            messages: [],
+          }),
         );
         await saveSessionHistory(
           `sess_${i}`,
           "openai/gpt-5.4",
           [
             { role: "user", content: "u" },
-            { role: "assistant", content: "a" }
+            { role: "assistant", content: "a" },
           ],
-          env
+          env,
         );
       }
 
@@ -341,9 +329,7 @@ describe("Atomic metadata index for list endpoints", () => {
       const coldSessions = await trackJsonReads(() => listStoredSessions(env));
       assert.deepEqual(coldSwarms.filesRead, [path.basename(getMetadataIndexPath(swarmsDir))]);
       assert.deepEqual(coldAgents.filesRead, [path.basename(getMetadataIndexPath(agentsDir))]);
-      assert.deepEqual(coldSessions.filesRead, [
-        path.basename(getMetadataIndexPath(path.join(tmpDir, "sessions")))
-      ]);
+      assert.deepEqual(coldSessions.filesRead, [path.basename(getMetadataIndexPath(path.join(tmpDir, "sessions")))]);
     });
   });
 
@@ -359,8 +345,8 @@ describe("Atomic metadata index for list endpoints", () => {
           status: "completed",
           createdAt: "2026-01-01T00:00:00.000Z",
           workers: [],
-          board: []
-        })
+          board: [],
+        }),
       );
 
       assert.equal((await listMagpieSwarms(env)).length, 1);
@@ -385,8 +371,8 @@ describe("Atomic metadata index for list endpoints", () => {
           status: "completed",
           createdAt: "2026-01-02T00:00:00.000Z",
           workers: [],
-          board: []
-        })
+          board: [],
+        }),
       );
       const afterAdd = await listMagpieSwarms(env);
       assert.equal(afterAdd.length, 2);
@@ -423,8 +409,8 @@ describe("Atomic metadata index for list endpoints", () => {
           createdAt: "2026-01-01T00:00:00.000Z",
           updatedAt: "2026-01-01T00:00:00.000Z",
           board: [],
-          workers: [{ name: "author", status: "working" }]
-        })
+          workers: [{ name: "author", status: "working" }],
+        }),
       );
       const afterInitialList = await listMagpieSwarms(env);
       assert.equal(afterInitialList[0].status, "stopped");
@@ -447,11 +433,11 @@ describe("Atomic metadata index for list endpoints", () => {
       await fsp.mkdir(agentsDir, { recursive: true });
       await fsp.writeFile(
         path.join(agentsDir, "ag_1.json"),
-        JSON.stringify({ agentId: "ag_1", updatedAt: "2026-01-01T00:00:00.000Z", messages: [] })
+        JSON.stringify({ agentId: "ag_1", updatedAt: "2026-01-01T00:00:00.000Z", messages: [] }),
       );
       await fsp.writeFile(
         path.join(agentsDir, "ag_2.json"),
-        JSON.stringify({ agentId: "ag_2", updatedAt: "2026-01-02T00:00:00.000Z", messages: [] })
+        JSON.stringify({ agentId: "ag_2", updatedAt: "2026-01-02T00:00:00.000Z", messages: [] }),
       );
       assert.equal((await listSavedAgents(env)).length, 2);
 
@@ -467,8 +453,24 @@ describe("Atomic metadata index for list endpoints", () => {
       assert.deepEqual(remainingAgentFiles, []);
 
       // Session single clear and wildcard clear
-      await saveSessionHistory("s1", "openai/gpt-5.4", [{ role: "user", content: "1" }, { role: "assistant", content: "2" }], env);
-      await saveSessionHistory("s2", "openai/gpt-5.4", [{ role: "user", content: "1" }, { role: "assistant", content: "2" }], env);
+      await saveSessionHistory(
+        "s1",
+        "openai/gpt-5.4",
+        [
+          { role: "user", content: "1" },
+          { role: "assistant", content: "2" },
+        ],
+        env,
+      );
+      await saveSessionHistory(
+        "s2",
+        "openai/gpt-5.4",
+        [
+          { role: "user", content: "1" },
+          { role: "assistant", content: "2" },
+        ],
+        env,
+      );
       assert.equal((await listStoredSessions(env)).length, 2);
 
       await clearStoredSession("s1", env);
@@ -491,11 +493,11 @@ describe("Atomic metadata index for list endpoints", () => {
             "openai/gpt-5.4",
             [
               { role: "user", content: `q${i}` },
-              { role: "assistant", content: `a${i}` }
+              { role: "assistant", content: `a${i}` },
             ],
-            env
-          )
-        )
+            env,
+          ),
+        ),
       );
       const sessions = await listStoredSessions(env);
       assert.equal(sessions.length, 20);
@@ -513,8 +515,8 @@ describe("Atomic metadata index for list endpoints", () => {
             status: "completed",
             createdAt: `2026-01-${String(i + 1).padStart(2, "0")}T00:00:00.000Z`,
             workers: [],
-            board: []
-          })
+            board: [],
+          }),
         );
       }
       const all = await listMagpieSwarms(env);
@@ -526,7 +528,7 @@ describe("Atomic metadata index for list endpoints", () => {
       assert.equal(top3.length, 3);
       assert.deepEqual(
         top3.map((s) => s.swarmId),
-        ["swarm_9", "swarm_8", "swarm_7"]
+        ["swarm_9", "swarm_8", "swarm_7"],
       );
     });
   });
@@ -538,7 +540,7 @@ describe("Atomic metadata index for list endpoints", () => {
       await fsp.writeFile(path.join(dir, "a.json"), JSON.stringify({ id: "a", label: "v1" }));
 
       const idx = createMetadataIndex({
-        extractSummary: (raw) => (raw?.id ? { id: raw.id, label: raw.label } : null)
+        extractSummary: (raw) => (raw?.id ? { id: raw.id, label: raw.label } : null),
       });
 
       const first = await idx.list(dir);
@@ -553,8 +555,8 @@ describe("Atomic metadata index for list endpoints", () => {
           version: 2,
           fileCount: 1,
           entries: { "a.json": { id: "a", label: "v2-updated-externally" } },
-          fileStats: { "a.json": [aStat.mtimeMs, aStat.size, aStat.ctimeMs, aStat.ino] }
-        })
+          fileStats: { "a.json": [aStat.mtimeMs, aStat.size, aStat.ctimeMs, aStat.ino] },
+        }),
       );
 
       const second = await idx.list(dir);
@@ -574,9 +576,9 @@ describe("Atomic metadata index for list endpoints", () => {
         "openai/gpt-5.4",
         [
           { role: "user", content: "hello normal" },
-          { role: "assistant", content: "hi normal" }
+          { role: "assistant", content: "hi normal" },
         ],
-        env
+        env,
       );
       await new Promise((r) => setTimeout(r, 15));
       await saveSessionHistory(
@@ -584,9 +586,9 @@ describe("Atomic metadata index for list endpoints", () => {
         "anthropic/claude-sonnet-4",
         [
           { role: "user", content: "hello index" },
-          { role: "assistant", content: "hi index" }
+          { role: "assistant", content: "hi index" },
         ],
-        env
+        env,
       );
 
       // Immediate reads must preserve both sessions intact
@@ -603,8 +605,8 @@ describe("Atomic metadata index for list endpoints", () => {
         listed.map((s) => ({ sessionId: s.sessionId, turns: s.turns, lastModel: s.lastModel })),
         [
           { sessionId: "index", turns: 1, lastModel: "anthropic/claude-sonnet-4" },
-          { sessionId: "normal", turns: 1, lastModel: "openai/gpt-5.4" }
-        ]
+          { sessionId: "normal", turns: 1, lastModel: "openai/gpt-5.4" },
+        ],
       );
 
       // Simulate a fresh process restart reading from the same PLUGIN_DATA
@@ -618,15 +620,15 @@ describe("Atomic metadata index for list endpoints", () => {
            const list = await listStoredSessions(process.env);
            const normal = await loadSessionHistory("normal", process.env);
            const idx = await loadSessionHistory("index", process.env);
-           console.log(JSON.stringify({ listIds: list.map(s => s.sessionId), normalLen: normal.messages.length, indexLen: idx.messages.length }));`
+           console.log(JSON.stringify({ listIds: list.map(s => s.sessionId), normalLen: normal.messages.length, indexLen: idx.messages.length }));`,
         ],
-        { cwd: SCRIPTS_DIR, env }
+        { cwd: SCRIPTS_DIR, env },
       );
       const restarted = JSON.parse(stdout.trim());
       assert.deepEqual(restarted, {
         listIds: ["index", "normal"],
         normalLen: 2,
-        indexLen: 2
+        indexLen: 2,
       });
 
       // Single delete of "index" removes only "index" and keeps "normal" intact
@@ -636,7 +638,7 @@ describe("Atomic metadata index for list endpoints", () => {
       const afterDeleteIndex = await listStoredSessions(env);
       assert.deepEqual(
         afterDeleteIndex.map((s) => s.sessionId),
-        ["normal"]
+        ["normal"],
       );
 
       // Wildcard delete removes remaining sessions and external index file
@@ -654,7 +656,7 @@ describe("Atomic metadata index for list endpoints", () => {
       await Promise.all([
         fsp.mkdir(sessionsDir, { recursive: true }),
         fsp.mkdir(agentsDir, { recursive: true }),
-        fsp.mkdir(swarmsDir, { recursive: true })
+        fsp.mkdir(swarmsDir, { recursive: true }),
       ]);
 
       // Pre-upgrade raw files named index.json (with no metadata index files yet)
@@ -666,9 +668,9 @@ describe("Atomic metadata index for list endpoints", () => {
           updatedAt: "2026-01-01T00:00:00.000Z",
           messages: [
             { role: "user", content: "legacy q" },
-            { role: "assistant", content: "legacy a" }
-          ]
-        })
+            { role: "assistant", content: "legacy a" },
+          ],
+        }),
       );
       await fsp.writeFile(
         path.join(agentsDir, "index.json"),
@@ -676,8 +678,8 @@ describe("Atomic metadata index for list endpoints", () => {
           agentId: "index",
           model: "openai/gpt-5.4",
           updatedAt: "2026-01-01T00:00:00.000Z",
-          messages: [{ role: "user", content: "legacy agent" }]
-        })
+          messages: [{ role: "user", content: "legacy agent" }],
+        }),
       );
       await fsp.writeFile(
         path.join(swarmsDir, "index.json"),
@@ -688,8 +690,8 @@ describe("Atomic metadata index for list endpoints", () => {
           createdAt: "2026-01-01T00:00:00.000Z",
           updatedAt: "2026-01-01T00:00:00.000Z",
           workers: [],
-          board: [{ seq: 1, text: "legacy board" }]
-        })
+          board: [{ seq: 1, text: "legacy board" }],
+        }),
       );
 
       // Saving a new session before listing must rebuild index without clobbering sessions/index.json
@@ -698,29 +700,26 @@ describe("Atomic metadata index for list endpoints", () => {
         "openai/gpt-5.4",
         [
           { role: "user", content: "new q" },
-          { role: "assistant", content: "new a" }
+          { role: "assistant", content: "new a" },
         ],
-        env
+        env,
       );
 
       const sessions = await listStoredSessions(env);
-      assert.deepEqual(
-        sessions.map((s) => s.sessionId).sort(),
-        ["after_upgrade", "index"]
-      );
+      assert.deepEqual(sessions.map((s) => s.sessionId).sort(), ["after_upgrade", "index"]);
       assert.equal((await loadSessionHistory("index", env)).messages.length, 2);
 
       const agents = await listSavedAgents(env);
       assert.deepEqual(
         agents.map((a) => a.agentId),
-        ["index"]
+        ["index"],
       );
       assert.equal((await loadSavedAgent("index", env)).messages.length, 1);
 
       const swarms = await listMagpieSwarms(env);
       assert.deepEqual(
         swarms.map((s) => s.swarmId),
-        ["index"]
+        ["index"],
       );
       assert.equal((await getMagpieSwarmSnapshot("index", env)).board.length, 1);
 
@@ -745,28 +744,25 @@ describe("Atomic metadata index for list endpoints", () => {
       const sessionsDir = path.join(tmpDir, "sessions");
       const agentsDir = path.join(tmpDir, "agents");
       const swarmsDir = path.join(tmpDir, "swarms");
-      await Promise.all([
-        fsp.mkdir(agentsDir, { recursive: true }),
-        fsp.mkdir(swarmsDir, { recursive: true })
-      ]);
+      await Promise.all([fsp.mkdir(agentsDir, { recursive: true }), fsp.mkdir(swarmsDir, { recursive: true })]);
 
       await saveSessionHistory(
         "sess.tmp.1",
         "openai/gpt-5.4",
         [
           { role: "user", content: "q" },
-          { role: "assistant", content: "a" }
+          { role: "assistant", content: "a" },
         ],
-        env
+        env,
       );
       await saveSessionHistory(
         "my.tmp",
         "openai/gpt-5.4",
         [
           { role: "user", content: "q2" },
-          { role: "assistant", content: "a2" }
+          { role: "assistant", content: "a2" },
         ],
-        env
+        env,
       );
 
       // Also drop a stray atomic .tmp file in sessionsDir to verify it is ignored
@@ -775,10 +771,7 @@ describe("Atomic metadata index for list endpoints", () => {
       // Delete index to force a full directory scan/rebuild
       await fsp.rm(getMetadataIndexPath(sessionsDir));
       const sessions = await listStoredSessions(env);
-      assert.deepEqual(
-        sessions.map((s) => s.sessionId).sort(),
-        ["my.tmp", "sess.tmp.1"]
-      );
+      assert.deepEqual(sessions.map((s) => s.sessionId).sort(), ["my.tmp", "sess.tmp.1"]);
       assert.equal((await loadSessionHistory("sess.tmp.1", env)).messages.length, 2);
       assert.equal((await loadSessionHistory("my.tmp", env)).messages.length, 2);
 
@@ -789,8 +782,8 @@ describe("Atomic metadata index for list endpoints", () => {
           agentId: "ag.tmp.1",
           model: "openai/gpt-5.4",
           updatedAt: "2026-01-01T00:00:00.000Z",
-          messages: [{ role: "user", content: "hi" }]
-        })
+          messages: [{ role: "user", content: "hi" }],
+        }),
       );
       await fsp.writeFile(
         path.join(swarmsDir, "swarm.tmp.1.json"),
@@ -800,24 +793,24 @@ describe("Atomic metadata index for list endpoints", () => {
           status: "completed",
           createdAt: "2026-01-01T00:00:00.000Z",
           workers: [],
-          board: []
-        })
+          board: [],
+        }),
       );
 
       assert.deepEqual(
         (await listSavedAgents(env)).map((a) => a.agentId),
-        ["ag.tmp.1"]
+        ["ag.tmp.1"],
       );
       assert.deepEqual(
         (await listMagpieSwarms(env)).map((s) => s.swarmId),
-        ["swarm.tmp.1"]
+        ["swarm.tmp.1"],
       );
 
       // Deleting .tmp IDs works cleanly
       await clearStoredSession("sess.tmp.1", env);
       assert.deepEqual(
         (await listStoredSessions(env)).map((s) => s.sessionId),
-        ["my.tmp"]
+        ["my.tmp"],
       );
       await clearSavedAgent("ag.tmp.1", env);
       assert.deepEqual(await listSavedAgents(env), []);
@@ -834,18 +827,18 @@ describe("Atomic metadata index for list endpoints", () => {
         "openai/gpt-5.4",
         [
           { role: "user", content: "stay untouched" },
-          { role: "assistant", content: "still untouched" }
+          { role: "assistant", content: "still untouched" },
         ],
-        env
+        env,
       );
       await saveSessionHistory(
         "shared_sess",
         "openai/gpt-5.4",
         [
           { role: "user", content: "turn 1 question" },
-          { role: "assistant", content: "turn 1 answer" }
+          { role: "assistant", content: "turn 1 answer" },
         ],
-        env
+        env,
       );
 
       // Warm list confirms initial state
@@ -865,8 +858,8 @@ describe("Atomic metadata index for list endpoints", () => {
           { role: "user", content: "turn 1 question" },
           { role: "assistant", content: "turn 1 answer" },
           { role: "user", content: "turn 2 question" },
-          { role: "assistant", content: "turn 2 answer" }
-        ]
+          { role: "assistant", content: "turn 2 answer" },
+        ],
       };
       await fsp.writeFile(targetPath, `${JSON.stringify(updatedPayload, null, 2)}\n`, "utf8");
 
@@ -899,8 +892,8 @@ describe("Atomic metadata index for list endpoints", () => {
           { role: "user", content: "restored q2" },
           { role: "assistant", content: "restored a2" },
           { role: "user", content: "restored q3" },
-          { role: "assistant", content: "restored a3" }
-        ]
+          { role: "assistant", content: "restored a3" },
+        ],
       };
       await fsp.writeFile(backupTmpPath, `${JSON.stringify(restoredPayload, null, 2)}\n`, "utf8");
       await fsp.utimes(backupTmpPath, originalStat.atime, originalStat.mtime);
@@ -926,18 +919,18 @@ describe("Atomic metadata index for list endpoints", () => {
         "openai/gpt-5.4",
         [
           { role: "user", content: "u0" },
-          { role: "assistant", content: "a0" }
+          { role: "assistant", content: "a0" },
         ],
-        env
+        env,
       );
       await saveSessionHistory(
         "resilient_sess",
         "openai/gpt-5.4",
         [
           { role: "user", content: "u1" },
-          { role: "assistant", content: "a1" }
+          { role: "assistant", content: "a1" },
         ],
-        env
+        env,
       );
 
       // Simulate index write failure during same-filename update to 2 turns and new model
@@ -961,9 +954,9 @@ describe("Atomic metadata index for list endpoints", () => {
             { role: "user", content: "u1" },
             { role: "assistant", content: "a1" },
             { role: "user", content: "u2" },
-            { role: "assistant", content: "a2" }
+            { role: "assistant", content: "a2" },
           ],
-          env
+          env,
         );
 
         // Even while index writes continue failing, listStoredSessions must return fresh metadata
@@ -1014,9 +1007,9 @@ describe("Atomic metadata index for list endpoints", () => {
              loadedMessages: loaded.messages.length,
              readLog1,
              readLog2
-           }));`
+           }));`,
         ],
-        { cwd: SCRIPTS_DIR, env }
+        { cwd: SCRIPTS_DIR, env },
       );
       const restarted = JSON.parse(stdout.trim());
       assert.equal(restarted.turns1, 2);
@@ -1039,14 +1032,11 @@ describe("Atomic metadata index for list endpoints", () => {
 
       const N = 8;
       for (let i = 0; i < N; i++) {
-        await fsp.writeFile(
-          path.join(dir, `rec_${i}.json`),
-          JSON.stringify({ id: `rec_${i}`, label: `v1-${i}` })
-        );
+        await fsp.writeFile(path.join(dir, `rec_${i}.json`), JSON.stringify({ id: `rec_${i}`, label: `v1-${i}` }));
       }
 
       const idx = createMetadataIndex({
-        extractSummary: (raw) => (raw?.id ? { id: raw.id, label: raw.label } : null)
+        extractSummary: (raw) => (raw?.id ? { id: raw.id, label: raw.label } : null),
       });
 
       const classifyStats = (paths) => {
@@ -1087,7 +1077,7 @@ describe("Atomic metadata index for list endpoints", () => {
       // 3. Uncontended stale single-file rebuild: 0 fs.statSync, exactly N candidate fsp.stat calls (not 2 * N)
       await fsp.writeFile(
         path.join(dir, "rec_0.json"),
-        JSON.stringify({ id: "rec_0", label: "v2-updated-externally" })
+        JSON.stringify({ id: "rec_0", label: "v2-updated-externally" }),
       );
       const stale = await trackStatCalls(() => idx.list(dir));
       assert.equal(stale.result.length, N);
@@ -1101,12 +1091,9 @@ describe("Atomic metadata index for list endpoints", () => {
 
       // 4. upsert() rebuild when index is missing: 0 fs.statSync, async fsp.stat only
       await fsp.rm(indexPath);
-      await fsp.writeFile(
-        path.join(dir, "rec_new.json"),
-        JSON.stringify({ id: "rec_new", label: "v1-new" })
-      );
+      await fsp.writeFile(path.join(dir, "rec_new.json"), JSON.stringify({ id: "rec_new", label: "v1-new" }));
       const upsertRebuild = await trackStatCalls(() =>
-        idx.upsert(dir, "rec_new.json", { id: "rec_new", label: "v1-new" })
+        idx.upsert(dir, "rec_new.json", { id: "rec_new", label: "v1-new" }),
       );
       assert.equal(upsertRebuild.syncPaths.length, 0);
       assert.ok(upsertRebuild.asyncPaths.length >= N + 1);
@@ -1128,7 +1115,7 @@ describe("Atomic metadata index for list endpoints", () => {
       await fsp.writeFile(path.join(dir, "b.json"), JSON.stringify({ id: "b", label: "v1" }));
 
       const idx = createMetadataIndex({
-        extractSummary: (raw) => (raw?.id ? { id: raw.id, label: raw.label } : null)
+        extractSummary: (raw) => (raw?.id ? { id: raw.id, label: raw.label } : null),
       });
 
       // Scenario A: Two overlapping upsert() mutations finish while list() is mid-pre-lock scan
@@ -1191,10 +1178,7 @@ describe("Atomic metadata index for list endpoints", () => {
       // 1 pre-lock readdir + 1 re-scan inside enqueueDirMutation due to mutation version change
       // (+ 1 readdir during first upsert's cold rebuild = 3 total)
       assert.ok(readdirCount >= 2, `Expected re-scan after overlapping mutations, got readdirCount=${readdirCount}`);
-      assert.deepEqual(
-        listResult.map((r) => r.id).sort(),
-        ["a", "b", "c", "d"]
-      );
+      assert.deepEqual(listResult.map((r) => r.id).sort(), ["a", "b", "c", "d"]);
       assert.equal(listResult.find((r) => r.id === "c").label, "from-upsert-1");
       assert.equal(listResult.find((r) => r.id === "d").label, "from-upsert-2");
 
@@ -1233,7 +1217,7 @@ describe("Atomic metadata index for list endpoints", () => {
 
         await fsp.writeFile(
           path.join(dir, "external.json"),
-          JSON.stringify({ id: "external", label: "added-externally" })
+          JSON.stringify({ id: "external", label: "added-externally" }),
         );
         const dirStat = await origStat.call(fsp, resolvedDir);
         const bumped = new Date(dirStat.mtimeMs + 2000);
@@ -1247,10 +1231,7 @@ describe("Atomic metadata index for list endpoints", () => {
       }
 
       assert.equal(externalReaddirCount, 2);
-      assert.deepEqual(
-        afterExternal.map((r) => r.id).sort(),
-        ["a", "b", "c", "d", "external"]
-      );
+      assert.deepEqual(afterExternal.map((r) => r.id).sort(), ["a", "b", "c", "d", "external"]);
     });
   });
 });

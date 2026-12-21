@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+
 /**
  * Reproducible single-file builder for the Magpie Swarm MCP App (`assets/swarm-ui.html`).
  *
@@ -12,11 +13,11 @@
  *   node scripts/build-ui.mjs --check   # build in memory and fail if assets/swarm-ui.html differs
  */
 
+import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
 const __filename = fileURLToPath(import.meta.url);
@@ -26,10 +27,7 @@ const OUTPUT_HTML = path.join(REPO_ROOT, "assets", "swarm-ui.html");
 const BUILD_DIR = path.join(os.tmpdir(), "magpie-agy-ui-build");
 const MAX_HTML_BYTES = 1024 * 1024; // 1 MiB strict budget (host resource limit is 10 MiB)
 
-const REQUIRED_PACKAGES = [
-  "@modelcontextprotocol/ext-apps@2.2.0",
-  "esbuild@0.28.2",
-];
+const REQUIRED_PACKAGES = ["@modelcontextprotocol/ext-apps@2.2.0", "esbuild@0.28.2"];
 
 // =============================================================================
 // Embedded Stylesheet (Antigravity host CSS variables + Light/Dark fallbacks)
@@ -6646,7 +6644,7 @@ async function ensureDependencies(clean) {
   await fsp.writeFile(
     pkgPath,
     JSON.stringify({ name: "magpie-swarm-ui-builder", private: true, type: "module" }, null, 2),
-    "utf8"
+    "utf8",
   );
 
   console.log(`[build-ui] Installing ${REQUIRED_PACKAGES.join(", ")} in ${BUILD_DIR}...`);
@@ -6656,13 +6654,12 @@ async function ensureDependencies(clean) {
     ? spawnSync(
         "cmd.exe",
         ["/d", "/s", "/c", `npm.cmd install --no-audit --no-fund --save-exact ${REQUIRED_PACKAGES.join(" ")}`],
-        { cwd: BUILD_DIR, stdio: "inherit" }
+        { cwd: BUILD_DIR, stdio: "inherit" },
       )
-    : spawnSync(
-        "npm",
-        ["install", "--no-audit", "--no-fund", "--save-exact", ...REQUIRED_PACKAGES],
-        { cwd: BUILD_DIR, stdio: "inherit" }
-      );
+    : spawnSync("npm", ["install", "--no-audit", "--no-fund", "--save-exact", ...REQUIRED_PACKAGES], {
+        cwd: BUILD_DIR,
+        stdio: "inherit",
+      });
 
   if (result.error) {
     throw new Error(`Failed to invoke npm: ${result.error.message}`);
@@ -6774,14 +6771,16 @@ async function main() {
 
   if (check) {
     if (!fs.existsSync(OUTPUT_HTML)) {
-      console.error(`[build-ui] Drift detected: ${OUTPUT_HTML} does not exist. Run \`node scripts/build-ui.mjs\` to generate it.`);
+      console.error(
+        `[build-ui] Drift detected: ${OUTPUT_HTML} does not exist. Run \`node scripts/build-ui.mjs\` to generate it.`,
+      );
       process.exit(1);
     }
     const committed = await fsp.readFile(OUTPUT_HTML);
     const built = Buffer.from(html, "utf8");
     if (!built.equals(committed)) {
       console.error(
-        `[build-ui] Drift detected: ${OUTPUT_HTML} does not match deterministic build output (committed: ${committed.length} bytes, built: ${built.length} bytes). Run \`node scripts/build-ui.mjs\` to update.`
+        `[build-ui] Drift detected: ${OUTPUT_HTML} does not match deterministic build output (committed: ${committed.length} bytes, built: ${built.length} bytes). Run \`node scripts/build-ui.mjs\` to update.`,
       );
       process.exit(1);
     }
@@ -6799,6 +6798,6 @@ async function main() {
 }
 
 main().catch((err) => {
-  console.error("[build-ui] ERROR:", err && err.stack ? err.stack : err);
+  console.error("[build-ui] ERROR:", err?.stack ? err.stack : err);
   process.exit(1);
 });

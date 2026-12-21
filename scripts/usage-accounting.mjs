@@ -13,7 +13,7 @@ const DEFAULT_SERVICE_TIER_MULTIPLIERS = {
   fast: 2,
   ultrafast: 2,
   flex: 0.5,
-  batch: 0.5
+  batch: 0.5,
 };
 
 function toFiniteNonNegNumber(value) {
@@ -64,7 +64,7 @@ export function extractNormalizedUsage(rawUsage, options = {}) {
     rawUsage.cached_tokens,
     rawUsage.cached_content_token_count,
     rawUsage.cachedContentTokenCount,
-    rawUsage.prompt_cache_hit_tokens
+    rawUsage.prompt_cache_hit_tokens,
   );
 
   const cacheWriteRaw = firstFiniteNonNeg(
@@ -73,7 +73,7 @@ export function extractNormalizedUsage(rawUsage, options = {}) {
     rawUsage.cache_creation_input_tokens,
     rawUsage.cache_write_input_tokens,
     rawUsage.cache_write_tokens,
-    rawUsage.cache_creation_tokens
+    rawUsage.cache_creation_tokens,
   );
 
   const rawPromptField = firstFiniteNonNeg(
@@ -82,7 +82,7 @@ export function extractNormalizedUsage(rawUsage, options = {}) {
     rawUsage.prompt_token_count,
     rawUsage.promptTokenCount,
     rawUsage.input_token_count,
-    rawUsage.inputTokenCount
+    rawUsage.inputTokenCount,
   );
 
   const rawCompletionField = firstFiniteNonNeg(
@@ -91,7 +91,7 @@ export function extractNormalizedUsage(rawUsage, options = {}) {
     rawUsage.candidates_token_count,
     rawUsage.candidatesTokenCount,
     rawUsage.output_token_count,
-    rawUsage.outputTokenCount
+    rawUsage.outputTokenCount,
   );
 
   const reasoningRaw = firstFiniteNonNeg(
@@ -101,14 +101,10 @@ export function extractNormalizedUsage(rawUsage, options = {}) {
     rawUsage.reasoning_tokens,
     rawUsage.thinking_tokens,
     rawUsage.thoughts_token_count,
-    rawUsage.thoughtsTokenCount
+    rawUsage.thoughtsTokenCount,
   );
 
-  const rawTotalField = firstFiniteNonNeg(
-    rawUsage.total_tokens,
-    rawUsage.total_token_count,
-    rawUsage.totalTokenCount
-  );
+  const rawTotalField = firstFiniteNonNeg(rawUsage.total_tokens, rawUsage.total_token_count, rawUsage.totalTokenCount);
 
   const hasAnyRecognizedField =
     rawPromptField !== null ||
@@ -145,7 +141,7 @@ export function extractNormalizedUsage(rawUsage, options = {}) {
     totalTokens,
     cachedTokens,
     cacheWriteTokens,
-    reasoningTokens
+    reasoningTokens,
   };
 }
 
@@ -169,14 +165,14 @@ export function normalizeUsage(rawUsage, options = {}) {
         ? rawUsage.prompt_tokens_details
         : {}),
       cached_tokens: counts.cachedTokens,
-      cache_write_tokens: counts.cacheWriteTokens
+      cache_write_tokens: counts.cacheWriteTokens,
     },
     completion_tokens_details: {
       ...(rawUsage.completion_tokens_details && typeof rawUsage.completion_tokens_details === "object"
         ? rawUsage.completion_tokens_details
         : {}),
-      reasoning_tokens: counts.reasoningTokens
-    }
+      reasoning_tokens: counts.reasoningTokens,
+    },
   };
 }
 
@@ -217,9 +213,7 @@ export function mergeStreamUsage(currentUsage, incomingUsage) {
   }
 
   const next =
-    currentUsage && typeof currentUsage === "object" && !Array.isArray(currentUsage)
-      ? { ...currentUsage }
-      : {};
+    currentUsage && typeof currentUsage === "object" && !Array.isArray(currentUsage) ? { ...currentUsage } : {};
 
   for (const [key, val] of Object.entries(incomingUsage)) {
     if (val === undefined || val === null) continue;
@@ -235,8 +229,7 @@ export function mergeStreamUsage(currentUsage, incomingUsage) {
     }
 
     if (typeof val === "object" && !Array.isArray(val)) {
-      const existingObj =
-        next[key] && typeof next[key] === "object" && !Array.isArray(next[key]) ? next[key] : null;
+      const existingObj = next[key] && typeof next[key] === "object" && !Array.isArray(next[key]) ? next[key] : null;
       next[key] = mergeStreamUsage(existingObj, val);
       continue;
     }
@@ -253,7 +246,9 @@ export function mergeStreamUsage(currentUsage, incomingUsage) {
  * standard known tier defaults.
  */
 export function resolveServiceTierPricing(serviceTier, pricing, modelMeta = null) {
-  const rawTier = String(serviceTier || "").trim().toLowerCase();
+  const rawTier = String(serviceTier || "")
+    .trim()
+    .toLowerCase();
   if (!rawTier || rawTier === "standard" || rawTier === "default" || rawTier === "auto") {
     return { effectivePricing: pricing, multiplier: 1 };
   }
@@ -268,7 +263,7 @@ export function resolveServiceTierPricing(serviceTier, pricing, modelMeta = null
       typeof t === "object" &&
       (String(t.id || "").toLowerCase() === normalizedTier ||
         String(t.id || "").toLowerCase() === rawTier ||
-        String(t.name || "").toLowerCase() === rawTier)
+        String(t.name || "").toLowerCase() === rawTier),
   );
   if (matchedTier) {
     if (matchedTier.pricing && typeof matchedTier.pricing === "object") {
@@ -279,7 +274,7 @@ export function resolveServiceTierPricing(serviceTier, pricing, modelMeta = null
       matchedTier.price_multiplier,
       matchedTier.pricing_multiplier,
       matchedTier.multiplier,
-      matchedTier.quota_multiplier
+      matchedTier.quota_multiplier,
     );
     if (metaMult !== null && metaMult > 0) {
       return { effectivePricing: pricing, multiplier: metaMult };
@@ -302,7 +297,7 @@ export function resolveServiceTierPricing(serviceTier, pricing, modelMeta = null
         entry.price_multiplier,
         entry.pricing_multiplier,
         entry.multiplier,
-        entry.quota_multiplier
+        entry.quota_multiplier,
       );
       if (entryMult !== null && entryMult > 0) {
         return { effectivePricing: pricing, multiplier: entryMult };
@@ -325,7 +320,7 @@ export function createEmptyFailedAttemptUsage() {
     cacheWriteTokens: 0,
     reasoningTokens: 0,
     estimatedCostUsd: null,
-    missingUsageCalls: 0
+    missingUsageCalls: 0,
   };
 }
 
@@ -340,7 +335,7 @@ export function createEmptyUsageSummary() {
     estimatedCostUsd: null,
     reportedUsageCalls: 0,
     missingUsageCalls: 0,
-    failedAttemptUsage: createEmptyFailedAttemptUsage()
+    failedAttemptUsage: createEmptyFailedAttemptUsage(),
   };
 }
 
@@ -371,7 +366,7 @@ export function createUsageAccumulator(initialSummary = null) {
     state.promptTokens = Number(initialSummary.promptTokens ?? initialSummary.prompt ?? 0);
     state.completionTokens = Number(initialSummary.completionTokens ?? initialSummary.completion ?? 0);
     state.totalTokens = Number(
-      initialSummary.totalTokens ?? initialSummary.total ?? state.promptTokens + state.completionTokens
+      initialSummary.totalTokens ?? initialSummary.total ?? state.promptTokens + state.completionTokens,
     );
     state.cachedTokens = Number(initialSummary.cachedTokens ?? initialSummary.cached ?? 0);
     state.cacheWriteTokens = Number(initialSummary.cacheWriteTokens ?? initialSummary.cacheWrite ?? 0);
@@ -398,10 +393,7 @@ export function createUsageAccumulator(initialSummary = null) {
     state.failedAttemptUsage.cachedTokens += f.cachedTokens;
     state.failedAttemptUsage.cacheWriteTokens += f.cacheWriteTokens;
     state.failedAttemptUsage.reasoningTokens += f.reasoningTokens;
-    state.failedAttemptUsage.estimatedCostUsd = addUsd(
-      state.failedAttemptUsage.estimatedCostUsd,
-      f.estimatedCostUsd
-    );
+    state.failedAttemptUsage.estimatedCostUsd = addUsd(state.failedAttemptUsage.estimatedCostUsd, f.estimatedCostUsd);
     state.failedAttemptUsage.missingUsageCalls += f.missingUsageCalls;
     state.estimatedCostUsd = addUsd(state.estimatedCostUsd, f.estimatedCostUsd);
   }
@@ -409,7 +401,7 @@ export function createUsageAccumulator(initialSummary = null) {
   function recordFailedAttempt(attempt = {}) {
     state.failedAttemptUsage.attempts += 1;
     const counts = extractNormalizedUsage(attempt.usage ?? attempt.partialUsage ?? null, {
-      protocol: attempt.protocol
+      protocol: attempt.protocol,
     });
     if (counts) {
       state.failedAttemptUsage.promptTokens += counts.promptTokens;
@@ -474,7 +466,7 @@ export function createUsageAccumulator(initialSummary = null) {
       estimatedCostUsd: state.estimatedCostUsd,
       reportedUsageCalls: state.reportedUsageCalls,
       missingUsageCalls: state.missingUsageCalls,
-      failedAttemptUsage: { ...state.failedAttemptUsage }
+      failedAttemptUsage: { ...state.failedAttemptUsage },
     };
   }
 
@@ -482,7 +474,7 @@ export function createUsageAccumulator(initialSummary = null) {
     recordCall,
     recordFailedAttempt,
     mergeFailedAttemptSummary,
-    getSummary
+    getSummary,
   };
 }
 
@@ -504,9 +496,7 @@ export function summarizeFailedAttempts(failedAttempts = []) {
  */
 export function buildWorkerTokensFromUsage(usageSummary = null, fallback = {}) {
   const prompt = Number(usageSummary?.promptTokens ?? usageSummary?.prompt ?? fallback.prompt ?? 0);
-  const completion = Number(
-    usageSummary?.completionTokens ?? usageSummary?.completion ?? fallback.completion ?? 0
-  );
+  const completion = Number(usageSummary?.completionTokens ?? usageSummary?.completion ?? fallback.completion ?? 0);
   const total = Number(usageSummary?.totalTokens ?? usageSummary?.total ?? prompt + completion);
   const cached = Number(usageSummary?.cachedTokens ?? usageSummary?.cached ?? 0);
   const cacheWrite = Number(usageSummary?.cacheWriteTokens ?? usageSummary?.cacheWrite ?? 0);
@@ -529,7 +519,7 @@ export function buildWorkerTokensFromUsage(usageSummary = null, fallback = {}) {
     estimatedCostUsd,
     reportedUsageCalls,
     missingUsageCalls,
-    failedAttemptUsage
+    failedAttemptUsage,
   };
 }
 
@@ -563,10 +553,7 @@ export function aggregateUsageSummaries(items = []) {
       total.failedAttemptUsage.cachedTokens += f.cachedTokens;
       total.failedAttemptUsage.cacheWriteTokens += f.cacheWriteTokens;
       total.failedAttemptUsage.reasoningTokens += f.reasoningTokens;
-      total.failedAttemptUsage.estimatedCostUsd = addUsd(
-        total.failedAttemptUsage.estimatedCostUsd,
-        f.estimatedCostUsd
-      );
+      total.failedAttemptUsage.estimatedCostUsd = addUsd(total.failedAttemptUsage.estimatedCostUsd, f.estimatedCostUsd);
       total.failedAttemptUsage.missingUsageCalls += f.missingUsageCalls;
     }
   }

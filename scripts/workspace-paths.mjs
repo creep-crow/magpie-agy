@@ -10,7 +10,7 @@ export const IGNORED_DIRS = new Set([
   ".next",
   "dist",
   "build",
-  ".cache"
+  ".cache",
 ]);
 
 export const SENSITIVE_BASENAME_RE = /^\.env(?:\..+)?$/i;
@@ -25,9 +25,7 @@ function splitPathSegments(rawPath) {
 export function canonicalizeExistingPath(targetPath) {
   const abs = path.resolve(targetPath);
   try {
-    return typeof fs.realpathSync.native === "function"
-      ? fs.realpathSync.native(abs)
-      : fs.realpathSync(abs);
+    return typeof fs.realpathSync.native === "function" ? fs.realpathSync.native(abs) : fs.realpathSync(abs);
   } catch {
     return abs;
   }
@@ -67,9 +65,7 @@ function resolvePathWithSymlinks(targetPath, rawLabel, maxHops = MAX_SYMLINK_HOP
     if (st.isSymbolicLink()) {
       hops += 1;
       if (hops > maxHops) {
-        throw new Error(
-          `Symlink loop detected while resolving "${rawLabel}" (exceeded ${maxHops} hops).`
-        );
+        throw new Error(`Symlink loop detected while resolving "${rawLabel}" (exceeded ${maxHops} hops).`);
       }
       const linkTarget = fs.readlinkSync(next);
       if (path.isAbsolute(linkTarget)) {
@@ -119,16 +115,9 @@ export function stripOptionalLineSpec(rawSpec) {
 export function resolveConfinedPath(
   rawRelOrAbs,
   workspaceRoot,
-  {
-    forWrite = false,
-    stripLineSpec = false,
-    checkAllSegments = false,
-    rejectEmpty = false
-  } = {}
+  { forWrite = false, stripLineSpec = false, checkAllSegments = false, rejectEmpty = false } = {},
 ) {
-  const raw = stripLineSpec
-    ? stripOptionalLineSpec(rawRelOrAbs || ".")
-    : String(rawRelOrAbs || ".").trim();
+  const raw = stripLineSpec ? stripOptionalLineSpec(rawRelOrAbs || ".") : String(rawRelOrAbs || ".").trim();
   if (rejectEmpty && !raw) {
     throw new Error("Path must not be empty.");
   }

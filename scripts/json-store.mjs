@@ -75,7 +75,10 @@ function enqueuePathOperation(resolvedPath, fn) {
   return next;
 }
 
-async function acquireLockFile(lockPath, { staleMs = DEFAULT_LOCK_STALE_MS, timeoutMs = DEFAULT_LOCK_TIMEOUT_MS } = {}) {
+async function acquireLockFile(
+  lockPath,
+  { staleMs = DEFAULT_LOCK_STALE_MS, timeoutMs = DEFAULT_LOCK_TIMEOUT_MS } = {},
+) {
   await fsp.mkdir(path.dirname(lockPath), { recursive: true });
   const token = `${process.pid}-${Date.now()}-${++lockTokenCounter}`;
   const lockPayload = JSON.stringify({ pid: process.pid, createdAt: Date.now(), token });
@@ -85,11 +88,7 @@ async function acquireLockFile(lockPath, { staleMs = DEFAULT_LOCK_STALE_MS, time
   while (true) {
     let fh = null;
     try {
-      fh = await fsp.open(
-        lockPath,
-        fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY,
-        0o600
-      );
+      fh = await fsp.open(lockPath, fs.constants.O_CREAT | fs.constants.O_EXCL | fs.constants.O_WRONLY, 0o600);
       await fh.writeFile(lockPayload, "utf8");
       return token;
     } catch (err) {
@@ -117,7 +116,7 @@ async function acquireLockFile(lockPath, { staleMs = DEFAULT_LOCK_STALE_MS, time
       if (Date.now() >= deadline) {
         throw new Error(
           `Timed out waiting for JSON store lock "${lockPath}" after ${timeoutMs}ms. ` +
-            `If no other process is running, remove the stale lockfile and retry.`
+            `If no other process is running, remove the stale lockfile and retry.`,
         );
       }
       attempt++;
@@ -283,7 +282,7 @@ async function tryReadAndValidateJson(filePath, validate) {
         status: "corrupt",
         raw,
         data: null,
-        error: new Error(`Invalid JSON schema in "${filePath}".`)
+        error: new Error(`Invalid JSON schema in "${filePath}".`),
       };
     }
     return { status: "ok", raw, data: parsed, error: null };
@@ -309,7 +308,7 @@ function tryReadAndValidateJsonSync(filePath, validate) {
         status: "corrupt",
         raw,
         data: null,
-        error: new Error(`Invalid JSON schema in "${filePath}".`)
+        error: new Error(`Invalid JSON schema in "${filePath}".`),
       };
     }
     return { status: "ok", raw, data: parsed, error: null };
@@ -335,13 +334,11 @@ function buildUnrecoverableError(filePath, quarantinePath, backupPath, primaryEr
   const backupNote = backupError
     ? ` Sibling backup "${backupPath}" could not be used (${backupError.message}).`
     : ` No valid sibling backup exists at "${backupPath}".`;
-  const quarantineNote = quarantinePath
-    ? ` Quarantined corrupt copy at "${quarantinePath}".`
-    : "";
+  const quarantineNote = quarantinePath ? ` Quarantined corrupt copy at "${quarantinePath}".` : "";
   return new JsonStoreCorruptionError(
     `Refused to overwrite corrupt JSON store "${filePath}" (${reason}).${backupNote}${quarantineNote} ` +
       `Inspect or repair "${quarantinePath || filePath}", or remove "${filePath}" to reset it.`,
-    { filePath, quarantinePath, backupPath, cause: primaryError }
+    { filePath, quarantinePath, backupPath, cause: primaryError },
   );
 }
 
@@ -355,11 +352,7 @@ function buildUnrecoverableError(filePath, quarantinePath, backupPath, primaryEr
  * backup refresh failures (Phase 3) resolve with `{ committed: true, backupRefreshed: false,
  * backupError }` so already-committed mutations are not reported as normal failures.
  */
-export async function writeJsonAtomicWithBackup(
-  filePath,
-  data,
-  { compact = false, validate = null } = {}
-) {
+export async function writeJsonAtomicWithBackup(filePath, data, { compact = false, validate = null } = {}) {
   const resolvedPath = path.resolve(filePath);
   const backupPath = getBackupPath(resolvedPath);
   const json = serializeJson(data, { compact });
@@ -383,7 +376,7 @@ export async function writeJsonAtomicWithBackup(
       backupRefreshed: true,
       filePath: resolvedPath,
       backupPath,
-      backupError: null
+      backupError: null,
     };
   } catch (backupError) {
     return {
@@ -391,7 +384,7 @@ export async function writeJsonAtomicWithBackup(
       backupRefreshed: false,
       filePath: resolvedPath,
       backupPath,
-      backupError
+      backupError,
     };
   }
 }
@@ -425,7 +418,7 @@ async function recoverOrThrowInsideLock(resolvedPath, { validate, fallback, rest
     quarantinePath,
     backupPath,
     primary.error,
-    backup.status === "missing" ? null : backup.error
+    backup.status === "missing" ? null : backup.error,
   );
 }
 
@@ -437,7 +430,7 @@ async function recoverOrThrowInsideLock(resolvedPath, { validate, fallback, rest
  */
 export async function readJsonFileWithRecovery(
   filePath,
-  { validate = null, fallback = undefined, restorePrimary = true, lockOptions = {} } = {}
+  { validate = null, fallback = undefined, restorePrimary = true, lockOptions = {} } = {},
 ) {
   const resolvedPath = path.resolve(filePath);
   const fast = await tryReadAndValidateJson(resolvedPath, validate);
@@ -454,7 +447,7 @@ export async function readJsonFileWithRecovery(
   return withJsonFileLock(
     resolvedPath,
     () => recoverOrThrowInsideLock(resolvedPath, { validate, fallback, restorePrimary }),
-    lockOptions
+    lockOptions,
   );
 }
 
@@ -463,7 +456,7 @@ export async function readJsonFileWithRecovery(
  */
 export function readJsonFileWithRecoverySync(
   filePath,
-  { validate = null, fallback = undefined, restorePrimary = true } = {}
+  { validate = null, fallback = undefined, restorePrimary = true } = {},
 ) {
   const resolvedPath = path.resolve(filePath);
   const primary = tryReadAndValidateJsonSync(resolvedPath, validate);
@@ -502,7 +495,7 @@ export function readJsonFileWithRecoverySync(
     quarantinePath,
     backupPath,
     primary.error,
-    backup.status === "missing" ? null : backup.error
+    backup.status === "missing" ? null : backup.error,
   );
 }
 
@@ -516,7 +509,7 @@ export function readJsonFileWithRecoverySync(
 export async function updateJsonFileLocked(
   filePath,
   updater,
-  { validate = null, fallback = undefined, compact = false, lockOptions = {} } = {}
+  { validate = null, fallback = undefined, compact = false, lockOptions = {} } = {},
 ) {
   const resolvedPath = path.resolve(filePath);
   return withJsonFileLock(
@@ -525,7 +518,7 @@ export async function updateJsonFileLocked(
       const loaded = await recoverOrThrowInsideLock(resolvedPath, {
         validate,
         fallback,
-        restorePrimary: false
+        restorePrimary: false,
       });
       const nextValue = await updater(loaded.data, loaded);
       const writeResult = await writeJsonAtomicWithBackup(resolvedPath, nextValue, { compact, validate });
@@ -535,10 +528,10 @@ export async function updateJsonFileLocked(
         quarantinePath: loaded.quarantinePath,
         committed: writeResult.committed,
         backupRefreshed: writeResult.backupRefreshed,
-        backupError: writeResult.backupError
+        backupError: writeResult.backupError,
       };
     },
-    lockOptions
+    lockOptions,
   );
 }
 
@@ -553,6 +546,6 @@ export async function removeJsonFileWithArtifacts(filePath, { lockOptions = {} }
       await fsp.rm(resolvedPath, { force: true });
       await fsp.rm(getBackupPath(resolvedPath), { force: true });
     },
-    lockOptions
+    lockOptions,
   );
 }

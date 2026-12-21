@@ -1,24 +1,24 @@
-import test from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { execFileSync, spawn } from "node:child_process";
+import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { MagpieMcpServer } from "./mcp-server.mjs";
 import {
-  startMagpieSwarm,
-  stopMagpieSwarm,
+  getActiveSwarmCount,
+  getActiveSwarmIds,
   getMagpieSwarmSnapshot,
+  isProcessAlive,
   listMagpieSwarms,
   postToMagpieSwarm,
   retryFailedWorkers,
-  isProcessAlive,
-  getActiveSwarmCount,
-  getActiveSwarmIds
+  startMagpieSwarm,
+  stopMagpieSwarm,
 } from "./swarm-engine.mjs";
-import { MagpieMcpServer } from "./mcp-server.mjs";
 import { createWorkerWorktree } from "./worktree-manager.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -29,7 +29,7 @@ function runGit(args, cwd) {
   return execFileSync("git", args, {
     cwd,
     encoding: "utf8",
-    stdio: ["ignore", "pipe", "pipe"]
+    stdio: ["ignore", "pipe", "pipe"],
   });
 }
 
@@ -50,7 +50,7 @@ async function initTempGitRepo(tmpRoot) {
 
 async function createMockGateway({ mode = "hang" } = {}) {
   const server = http.createServer((req, res) => {
-    if (req.url && req.url.includes("/v1/models")) {
+    if (req.url?.includes("/v1/models")) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -59,10 +59,10 @@ async function createMockGateway({ mode = "hang" } = {}) {
               id: "codex/gpt-6.2-astra",
               owned_by: "codex",
               display_name: "GPT-6.2 Astra",
-              tool_call: true
-            }
-          ]
-        })
+              tool_call: true,
+            },
+          ],
+        }),
       );
       return;
     }
@@ -78,8 +78,8 @@ async function createMockGateway({ mode = "hang" } = {}) {
       res.end(
         JSON.stringify({
           choices: [{ message: { role: "assistant", content: "All done." }, finish_reason: "stop" }],
-          usage: { prompt_tokens: 10, completion_tokens: 5 }
-        })
+          usage: { prompt_tokens: 10, completion_tokens: 5 },
+        }),
       );
       return;
     }
@@ -91,8 +91,8 @@ async function createMockGateway({ mode = "hang" } = {}) {
         res.end(
           JSON.stringify({
             choices: [{ message: { role: "assistant", content: "done" }, finish_reason: "stop" }],
-            usage: { prompt_tokens: 10, completion_tokens: 5 }
-          })
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }),
         );
       }
     }, 30_000);
@@ -108,14 +108,14 @@ async function createMockGateway({ mode = "hang" } = {}) {
       new Promise((resolve) => {
         server.close(resolve);
         server.closeAllConnections?.();
-      })
+      }),
   };
 }
 
 function createMcpChildClient(env) {
   const child = spawn(process.execPath, [MCP_SERVER_PATH], {
     env,
-    stdio: ["pipe", "pipe", "pipe"]
+    stdio: ["pipe", "pipe", "pipe"],
   });
   let nextId = 1;
   let buffer = "";
@@ -123,8 +123,7 @@ function createMcpChildClient(env) {
 
   child.stdout.on("data", (chunk) => {
     buffer += chunk.toString("utf8");
-    let idx;
-    while ((idx = buffer.indexOf("\n")) !== -1) {
+    for (let idx = buffer.indexOf("\n"); idx !== -1; idx = buffer.indexOf("\n")) {
       const line = buffer.slice(0, idx).trim();
       buffer = buffer.slice(idx + 1);
       if (!line) continue;
@@ -201,7 +200,7 @@ test("isProcessAlive follows process.kill(pid, 0) semantics (EPERM alive, ESRCH 
       err.code = "EPERM";
       throw err;
     }),
-    true
+    true,
   );
 
   assert.equal(
@@ -210,7 +209,7 @@ test("isProcessAlive follows process.kill(pid, 0) semantics (EPERM alive, ESRCH 
       err.code = "ESRCH";
       throw err;
     }),
-    false
+    false,
   );
 });
 
@@ -218,15 +217,12 @@ const SUPPORTS_POSIX_SIGNALS = process.platform !== "win32";
 
 for (const trigger of ["SIGTERM", "SIGINT", "stdin:end"]) {
   const isPosixSignalTrigger = trigger !== "stdin:end";
-  test(
-    `MagpieMcpServer graceful shutdown on ${trigger} stops active swarms and preserves worktrees`,
-    {
-      skip:
-        isPosixSignalTrigger && !SUPPORTS_POSIX_SIGNALS
-          ? `Windows child.kill(${trigger}) terminates the process without invoking JS signal handlers`
-          : false
-    },
-    async () => {
+  test(`MagpieMcpServer graceful shutdown on ${trigger} stops active swarms and preserves worktrees`, {
+    skip:
+      isPosixSignalTrigger && !SUPPORTS_POSIX_SIGNALS
+        ? `Windows child.kill(${trigger}) terminates the process without invoking JS signal handlers`
+        : false,
+  }, async () => {
     const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-graceful-shutdown-"));
     const gateway = await createMockGateway({ mode: "hang" });
     let client = null;
@@ -237,14 +233,14 @@ for (const trigger of ["SIGTERM", "SIGINT", "stdin:end"]) {
         ...process.env,
         PLUGIN_DATA: dataDir,
         MAGPIE_BASE_URL: gateway.baseUrl,
-        MAGPIE_API_KEY: "test-key"
+        MAGPIE_API_KEY: "test-key",
       };
 
       client = createMcpChildClient(env);
       await client.request("initialize", {
         protocolVersion: "2025-06-18",
         capabilities: {},
-        clientInfo: { name: "test", version: "1.0.0" }
+        clientInfo: { name: "test", version: "1.0.0" },
       });
       client.notify("notifications/initialized", {});
 
@@ -257,8 +253,8 @@ for (const trigger of ["SIGTERM", "SIGINT", "stdin:end"]) {
           background: true,
           allowWrite: true,
           isolatedWorktree: true,
-          workers: [{ name: "author", task: "Edit file", isolatedWorktree: true }]
-        }
+          workers: [{ name: "author", task: "Edit file", isolatedWorktree: true }],
+        },
       });
 
       const swarmId = launchRes?.structuredContent?.swarm?.swarmId;
@@ -271,7 +267,7 @@ for (const trigger of ["SIGTERM", "SIGINT", "stdin:end"]) {
           s.status === "running" &&
           s.ownerPid === client.child.pid &&
           typeof s.ownerStartedAt === "string" &&
-          Boolean(s.workers?.[0]?.worktreePath)
+          Boolean(s.workers?.[0]?.worktreePath),
       );
       const wtPath = runningOnDisk.workers[0].worktreePath;
       assert.ok(fs.existsSync(wtPath), "Worktree should exist while running");
@@ -307,8 +303,8 @@ for (const trigger of ["SIGTERM", "SIGINT", "stdin:end"]) {
 test("abrupt SIGKILL crash leaves dead ownerPid that getMagpieSwarmSnapshot and listMagpieSwarms reconcile while preserving worktrees", async () => {
   const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-sigkill-reconcile-"));
   const gateway = await createMockGateway({ mode: "hang" });
-  let clientA = null;
-  let clientB = null;
+  const clientA = null;
+  const clientB = null;
 
   try {
     const { repoDir, dataDir } = await initTempGitRepo(tmpRoot);
@@ -316,7 +312,7 @@ test("abrupt SIGKILL crash leaves dead ownerPid that getMagpieSwarmSnapshot and 
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const launchAndSigkill = async (title) => {
@@ -324,7 +320,7 @@ test("abrupt SIGKILL crash leaves dead ownerPid that getMagpieSwarmSnapshot and 
       await client.request("initialize", {
         protocolVersion: "2025-06-18",
         capabilities: {},
-        clientInfo: { name: "test", version: "1.0.0" }
+        clientInfo: { name: "test", version: "1.0.0" },
       });
       client.notify("notifications/initialized", {});
       const res = await client.request("tools/call", {
@@ -336,14 +332,14 @@ test("abrupt SIGKILL crash leaves dead ownerPid that getMagpieSwarmSnapshot and 
           background: true,
           allowWrite: true,
           isolatedWorktree: true,
-          workers: [{ name: "author", task: "Edit file", isolatedWorktree: true }]
-        }
+          workers: [{ name: "author", task: "Edit file", isolatedWorktree: true }],
+        },
       });
       const swarmId = res?.structuredContent?.swarm?.swarmId;
       const snapPath = path.join(dataDir, "swarms", `${swarmId}.json`);
       const running = await waitForRawDiskCondition(
         snapPath,
-        (s) => s.status === "running" && s.ownerPid === client.child.pid && Boolean(s.workers?.[0]?.worktreePath)
+        (s) => s.status === "running" && s.ownerPid === client.child.pid && Boolean(s.workers?.[0]?.worktreePath),
       );
       const deadPid = client.child.pid;
       client.child.kill("SIGKILL");
@@ -368,7 +364,7 @@ test("abrupt SIGKILL crash leaves dead ownerPid that getMagpieSwarmSnapshot and 
     assert.equal(fs.existsSync(swarmA.wtPath), true);
     assert.ok(
       reconciledA.board.some((m) => m.kind === "system" && m.text.includes(`PID ${swarmA.deadPid}`)),
-      "Expected system board recovery note mentioning dead PID"
+      "Expected system board recovery note mentioning dead PID",
     );
 
     // Swarm B: reconciled via listMagpieSwarms
@@ -398,7 +394,7 @@ test("reconciliation handles legacy snapshots without ownerPid, respects live ex
 
   // Spawn a real external live process to verify live ownerPid is NOT falsely reconciled
   const liveOwner = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], {
-    stdio: "ignore"
+    stdio: "ignore",
   });
 
   const prevPluginData = process.env.PLUGIN_DATA;
@@ -419,10 +415,12 @@ test("reconciliation handles legacy snapshots without ownerPid, respects live ex
         workspaceRoot: tmpRoot,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-        board: [{ seq: 1, timestamp: new Date().toISOString(), from: "coordinator", to: ["@all"], kind: "brief", text: "hi" }],
-        workers: [{ name: "author", status: "working" }]
+        board: [
+          { seq: 1, timestamp: new Date().toISOString(), from: "coordinator", to: ["@all"], kind: "brief", text: "hi" },
+        ],
+        workers: [{ name: "author", status: "working" }],
       }),
-      "utf8"
+      "utf8",
     );
     const liveSnap = await getMagpieSwarmSnapshot(liveExternalId, env);
     assert.equal(liveSnap.status, "running");
@@ -440,9 +438,9 @@ test("reconciliation handles legacy snapshots without ownerPid, respects live ex
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         board: [],
-        workers: [{ name: "author", status: "working" }]
+        workers: [{ name: "author", status: "working" }],
       }),
-      "utf8"
+      "utf8",
     );
     const legacySnap = await getMagpieSwarmSnapshot(legacyId, env);
     assert.equal(legacySnap.status, "stopped");
@@ -464,24 +462,31 @@ test("reconciliation handles legacy snapshots without ownerPid, respects live ex
         workspaceRoot: tmpRoot,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-        board: [{ seq: 1, timestamp: new Date().toISOString(), from: "coordinator", to: ["@all"], kind: "brief", text: "init" }],
-        workers: [{ name: "author", status: "working" }]
+        board: [
+          {
+            seq: 1,
+            timestamp: new Date().toISOString(),
+            from: "coordinator",
+            to: ["@all"],
+            kind: "brief",
+            text: "init",
+          },
+        ],
+        workers: [{ name: "author", status: "working" }],
       }),
-      "utf8"
+      "utf8",
     );
 
     const server = new MagpieMcpServer();
     const uiPostRes = await server.handleToolCall("magpie_ui_post_message", {
       swarmId: deadPostId,
       to: ["@author"],
-      text: "Please check status"
+      text: "Please check status",
     });
     assert.equal(uiPostRes.structuredContent?.swarm?.status, "stopped");
     assert.match(uiPostRes.text, /no live worker/i);
     assert.ok(
-      uiPostRes.structuredContent.swarm.board.some(
-        (m) => m.kind === "system" && /no live workers/i.test(m.text)
-      )
+      uiPostRes.structuredContent.swarm.board.some((m) => m.kind === "system" && /no live workers/i.test(m.text)),
     );
 
     // 4. magpie_ui_get_swarm returns reconciled terminal snapshot instead of unchanged: true
@@ -498,16 +503,25 @@ test("reconciliation handles legacy snapshots without ownerPid, respects live ex
         workspaceRoot: tmpRoot,
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
-        board: [{ seq: 1, timestamp: new Date().toISOString(), from: "coordinator", to: ["@all"], kind: "brief", text: "init" }],
-        workers: [{ name: "author", status: "working" }]
+        board: [
+          {
+            seq: 1,
+            timestamp: new Date().toISOString(),
+            from: "coordinator",
+            to: ["@all"],
+            kind: "brief",
+            text: "init",
+          },
+        ],
+        workers: [{ name: "author", status: "working" }],
       }),
-      "utf8"
+      "utf8",
     );
 
     const pollRes = await server.handleToolCall("magpie_ui_get_swarm", {
       swarmId: deadPollId,
       sinceRevision: 7,
-      sinceSeq: 1
+      sinceSeq: 1,
     });
     assert.notEqual(pollRes.structuredContent?.unchanged, true);
     assert.equal(pollRes.structuredContent?.swarm?.status, "stopped");
@@ -529,9 +543,9 @@ test("reconciliation handles legacy snapshots without ownerPid, respects live ex
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         board: [],
-        workers: [{ name: "author", status: "working" }]
+        workers: [{ name: "author", status: "working" }],
       }),
-      "utf8"
+      "utf8",
     );
     const directPostSnap = await postToMagpieSwarm(directDeadId, { text: "Ping" }, env);
     assert.equal(directPostSnap.status, "stopped");
@@ -563,7 +577,7 @@ test("settled completed, failed, and stopped runtimes are evicted from activeSwa
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: completeGw.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
     const completed = await startMagpieSwarm(
       {
@@ -571,9 +585,9 @@ test("settled completed, failed, and stopped runtimes are evicted from activeSwa
         workspaceRoot: repoDir,
         model: "codex/gpt-6.2-astra",
         background: false,
-        workers: [{ name: "author", task: "Reply done" }]
+        workers: [{ name: "author", task: "Reply done" }],
       },
-      completeEnv
+      completeEnv,
     );
     assert.equal(completed.snapshot.status, "completed");
     assert.equal(completed.snapshot.ownerPid, null);
@@ -584,7 +598,7 @@ test("settled completed, failed, and stopped runtimes are evicted from activeSwa
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: failGw.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
     const failed = await startMagpieSwarm(
       {
@@ -592,9 +606,9 @@ test("settled completed, failed, and stopped runtimes are evicted from activeSwa
         workspaceRoot: repoDir,
         model: "codex/gpt-6.2-astra",
         background: false,
-        workers: [{ name: "author", task: "Will fail" }]
+        workers: [{ name: "author", task: "Will fail" }],
       },
-      failEnv
+      failEnv,
     );
     assert.equal(failed.snapshot.status, "failed");
     assert.equal(failed.snapshot.ownerPid, null);
@@ -605,7 +619,7 @@ test("settled completed, failed, and stopped runtimes are evicted from activeSwa
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: hangGw.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
     const running = await startMagpieSwarm(
       {
@@ -613,9 +627,9 @@ test("settled completed, failed, and stopped runtimes are evicted from activeSwa
         workspaceRoot: repoDir,
         model: "codex/gpt-6.2-astra",
         background: true,
-        workers: [{ name: "author", task: "Hang until stopped" }]
+        workers: [{ name: "author", task: "Hang until stopped" }],
       },
-      hangEnv
+      hangEnv,
     );
     assert.equal(getActiveSwarmIds().includes(running.swarmId), true);
     assert.equal(running.snapshot.ownerPid, process.pid);
@@ -682,7 +696,7 @@ test("stop drain timeout defers runtime eviction until late worker cleanup and d
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const { swarmId } = await startMagpieSwarm(
@@ -695,7 +709,7 @@ test("stop drain timeout defers runtime eviction until late worker cleanup and d
         background: true,
         workers: [
           { name: "worker_fast", task: "Edit file A", isolatedWorktree: true },
-          { name: "worker_slow", task: "Edit file B", isolatedWorktree: true }
+          { name: "worker_slow", task: "Edit file B", isolatedWorktree: true },
         ],
         _createWorkerWorktree: async (args) => {
           const wt = await createWorkerWorktree(args);
@@ -708,9 +722,9 @@ test("stop drain timeout defers runtime eviction until late worker cleanup and d
           slowWorktreeCreated.resolve();
           await releaseSlowWorktree.promise;
           return wt;
-        }
+        },
       },
-      env
+      env,
     );
 
     await Promise.all([fastWorktreeCreated.promise, slowWorktreeCreated.promise]);
@@ -720,7 +734,7 @@ test("stop drain timeout defers runtime eviction until late worker cleanup and d
     const snapPath = path.join(dataDir, "swarms", `${swarmId}.json`);
     const stopped = await stopMagpieSwarm(swarmId, env, {
       cleanupWorktrees: true,
-      drainTimeoutMs: 150
+      drainTimeoutMs: 150,
     });
 
     assert.equal(stopped.status, "stopped");
@@ -728,10 +742,8 @@ test("stop drain timeout defers runtime eviction until late worker cleanup and d
     assert.equal(stopped.ownerStartedAt, null);
     assert.equal(stopped.worktreesCleanedUp, false);
     assert.ok(
-      stopped.worktreeCleanupErrors.some(
-        (e) => e.includes("@worker_slow") && e.includes("drain timeout")
-      ),
-      `Expected drain timeout error for @worker_slow, got: ${JSON.stringify(stopped.worktreeCleanupErrors)}`
+      stopped.worktreeCleanupErrors.some((e) => e.includes("@worker_slow") && e.includes("drain timeout")),
+      `Expected drain timeout error for @worker_slow, got: ${JSON.stringify(stopped.worktreeCleanupErrors)}`,
     );
     assert.equal(fs.existsSync(fastWorktreePath), false);
     assert.equal(fs.existsSync(slowWorktreePath), true);
@@ -744,7 +756,7 @@ test("stop drain timeout defers runtime eviction until late worker cleanup and d
     await waitForCondition(
       () => !getActiveSwarmIds().includes(swarmId),
       10_000,
-      "eviction after deferred cleanup and disk persistence"
+      "eviction after deferred cleanup and disk persistence",
     );
 
     // Immediately upon eviction, the recovered state must already be persisted on disk
@@ -776,7 +788,7 @@ test("stop drain timeout defers runtime eviction until late worker cleanup and d
     `;
     const childOut = execFileSync(process.execPath, ["--input-type=module", "-e", childScript], {
       env,
-      encoding: "utf8"
+      encoding: "utf8",
     });
     const { snap: restartedSnap, list: restartedList, poll: restartedPoll } = JSON.parse(childOut);
 
@@ -809,7 +821,7 @@ test("safe-stop drain timeout persists late worker worktreePath before eviction 
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: gateway.baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const { swarmId } = await startMagpieSwarm(
@@ -827,9 +839,9 @@ test("safe-stop drain timeout persists late worker worktreePath before eviction 
           slowWorktreeCreated.resolve();
           await releaseSlowWorktree.promise;
           return wt;
-        }
+        },
       },
-      env
+      env,
     );
 
     await slowWorktreeCreated.promise;
@@ -838,7 +850,7 @@ test("safe-stop drain timeout persists late worker worktreePath before eviction 
     const snapPath = path.join(dataDir, "swarms", `${swarmId}.json`);
     const stopped = await stopMagpieSwarm(swarmId, env, {
       cleanupWorktrees: false,
-      drainTimeoutMs: 150
+      drainTimeoutMs: 150,
     });
 
     assert.equal(stopped.status, "stopped");
@@ -852,7 +864,7 @@ test("safe-stop drain timeout persists late worker worktreePath before eviction 
     await waitForCondition(
       () => !getActiveSwarmIds().includes(swarmId),
       10_000,
-      "eviction after late worker worktreePath persistence"
+      "eviction after late worker worktreePath persistence",
     );
 
     // Immediately upon eviction, disk snapshot must contain the preserved worktreePath
@@ -874,7 +886,7 @@ test("safe-stop drain timeout persists late worker worktreePath before eviction 
     `;
     const childOut = execFileSync(process.execPath, ["--input-type=module", "-e", childScript], {
       env,
-      encoding: "utf8"
+      encoding: "utf8",
     });
     const { before, cleaned } = JSON.parse(childOut);
 
@@ -906,7 +918,7 @@ test("evicted failed swarm remains recoverable via retryFailedWorkers and re-evi
   const retryRequestStarted = createDeferred();
   const releaseRetryResponse = createDeferred();
   const server = http.createServer((req, res) => {
-    if (req.url && req.url.includes("/v1/models")) {
+    if (req.url?.includes("/v1/models")) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -915,10 +927,10 @@ test("evicted failed swarm remains recoverable via retryFailedWorkers and re-evi
               id: "codex/gpt-6.2-astra",
               owned_by: "codex",
               display_name: "GPT-6.2 Astra",
-              tool_call: true
-            }
-          ]
-        })
+              tool_call: true,
+            },
+          ],
+        }),
       );
       return;
     }
@@ -936,8 +948,8 @@ test("evicted failed swarm remains recoverable via retryFailedWorkers and re-evi
         res.end(
           JSON.stringify({
             choices: [{ message: { role: "assistant", content: "Recovered cleanly." }, finish_reason: "stop" }],
-            usage: { prompt_tokens: 10, completion_tokens: 5 }
-          })
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }),
         );
       }
     });
@@ -952,7 +964,7 @@ test("evicted failed swarm remains recoverable via retryFailedWorkers and re-evi
       ...process.env,
       PLUGIN_DATA: dataDir,
       MAGPIE_BASE_URL: baseUrl,
-      MAGPIE_API_KEY: "test-key"
+      MAGPIE_API_KEY: "test-key",
     };
 
     const failed = await startMagpieSwarm(
@@ -961,9 +973,9 @@ test("evicted failed swarm remains recoverable via retryFailedWorkers and re-evi
         workspaceRoot: repoDir,
         model: "codex/gpt-6.2-astra",
         background: false,
-        workers: [{ name: "author", task: "Attempt work" }]
+        workers: [{ name: "author", task: "Attempt work" }],
       },
-      env
+      env,
     );
 
     assert.equal(failed.snapshot.status, "failed");
@@ -973,11 +985,7 @@ test("evicted failed swarm remains recoverable via retryFailedWorkers and re-evi
 
     // Gateway recovers; explicit retry must succeed even though failed runtime was evicted from activeSwarms
     shouldFail = false;
-    const retried = await retryFailedWorkers(
-      failed.swarmId,
-      { text: "Gateway restored, retry now." },
-      env
-    );
+    const retried = await retryFailedWorkers(failed.swarmId, { text: "Gateway restored, retry now." }, env);
     await retryRequestStarted.promise;
     assert.equal(retried.status, "running");
     assert.equal(retried.ownerPid, process.pid);
@@ -988,12 +996,10 @@ test("evicted failed swarm remains recoverable via retryFailedWorkers and re-evi
     const completed = await waitForCondition(
       async () => {
         const snap = await getMagpieSwarmSnapshot(failed.swarmId, env);
-        return snap?.status === "completed" && !getActiveSwarmIds().includes(failed.swarmId)
-          ? snap
-          : null;
+        return snap?.status === "completed" && !getActiveSwarmIds().includes(failed.swarmId) ? snap : null;
       },
       10_000,
-      "retried swarm completion and re-eviction"
+      "retried swarm completion and re-eviction",
     );
 
     assert.equal(completed.status, "completed");

@@ -10,25 +10,18 @@ import zlib from "node:zlib";
 import { compactMessagesIfNeeded, createMagpieAgentActor } from "./agent-loop.mjs";
 import { parseCliCommand } from "./cli.mjs";
 import { runPostEditSyntaxCheck, searchWorkspaceText } from "./code-intel.mjs";
-import { MagpieMcpServer, MAX_STRUCTURED_SNAPSHOT_BYTES } from "./mcp-server.mjs";
-import { runSwarmUiKeyboardRegressionTest } from "./ui-a11y-test.mjs";
+import { MAX_STRUCTURED_SNAPSHOT_BYTES, MagpieMcpServer } from "./mcp-server.mjs";
 import * as swarmEngine from "./swarm-engine.mjs";
-import {
-  getMagpieSwarmLiveMeta,
-  postToMagpieSwarm,
-  startMagpieSwarm,
-  stopMagpieSwarm
-} from "./swarm-engine.mjs";
+import { getMagpieSwarmLiveMeta, postToMagpieSwarm, startMagpieSwarm, stopMagpieSwarm } from "./swarm-engine.mjs";
 import * as swarmRunner from "./swarm-runner.mjs";
+import { runSwarmUiKeyboardRegressionTest } from "./ui-a11y-test.mjs";
 import { compileGlobMatcher, loadWorkspaceRules } from "./workspace-rules.mjs";
 import { createWorkerWorktree } from "./worktree-manager.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.join(__dirname, "mcp-server.mjs");
 const WORKSPACE_ROOT = path.resolve(__dirname, "..");
-const PLUGIN_MANIFEST = JSON.parse(
-  fs.readFileSync(path.join(WORKSPACE_ROOT, "plugin.json"), "utf8")
-);
+const PLUGIN_MANIFEST = JSON.parse(fs.readFileSync(path.join(WORKSPACE_ROOT, "plugin.json"), "utf8"));
 const EXPECTED_VERSION = String(PLUGIN_MANIFEST.version || "").trim();
 assert.ok(EXPECTED_VERSION, "plugin.json must define a non-empty version");
 
@@ -36,7 +29,7 @@ function createMcpTestClient(envOverrides = {}) {
   const child = spawn(process.execPath, [SERVER_PATH], {
     cwd: WORKSPACE_ROOT,
     env: { ...process.env, ...envOverrides },
-    stdio: ["pipe", "pipe", "pipe"]
+    stdio: ["pipe", "pipe", "pipe"],
   });
 
   let buf = "";
@@ -52,21 +45,20 @@ function createMcpTestClient(envOverrides = {}) {
   child.stdout.setEncoding("utf8");
   child.stdout.on("data", (chunk) => {
     buf += chunk;
-    let idx;
-    while ((idx = buf.indexOf("\n")) !== -1) {
+    for (let idx = buf.indexOf("\n"); idx !== -1; idx = buf.indexOf("\n")) {
       const line = buf.slice(0, idx).trim();
       buf = buf.slice(idx + 1);
       if (!line) continue;
       const msg = JSON.parse(line);
       if (msg.method === "roots/list" && msg.id !== undefined) {
         child.stdin.write(
-          JSON.stringify({
+          `${JSON.stringify({
             jsonrpc: "2.0",
             id: msg.id,
             result: {
-              roots: [{ uri: `file:///${WORKSPACE_ROOT.replace(/\\/g, "/")}`, name: "magpie-agy" }]
-            }
-          }) + "\n"
+              roots: [{ uri: `file:///${WORKSPACE_ROOT.replace(/\\/g, "/")}`, name: "magpie-agy" }],
+            },
+          })}\n`,
         );
         continue;
       }
@@ -90,12 +82,12 @@ function createMcpTestClient(envOverrides = {}) {
     const id = nextId++;
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
-      child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
+      child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
     });
   };
 
   const notify = (method, params = {}) => {
-    child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method, params }) + "\n");
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", method, params })}\n`);
   };
 
   const close = () => {
@@ -111,7 +103,7 @@ function runCliAsync(args, envOverrides = {}) {
       cwd: WORKSPACE_ROOT,
       env: { ...process.env, ...envOverrides },
       stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true
+      windowsHide: true,
     });
     let stdout = "";
     let stderr = "";
@@ -134,7 +126,7 @@ function runGit(args, cwd) {
   const res = spawnSync("git", args, {
     cwd,
     encoding: "utf8",
-    windowsHide: true
+    windowsHide: true,
   });
   if (res.status !== 0) {
     throw new Error(`git ${args.join(" ")} failed (exit ${res.status}): ${res.stderr || res.stdout}`);
@@ -195,7 +187,7 @@ function generateSolidRgbPng(width, height, r, g, b) {
     signature,
     makePngChunk("IHDR", ihdr),
     makePngChunk("IDAT", compressed),
-    makePngChunk("IEND", Buffer.alloc(0))
+    makePngChunk("IEND", Buffer.alloc(0)),
   ]);
 }
 
@@ -206,7 +198,7 @@ async function runRevisionDeltaPollingTests() {
 
   // Local mock gateway so live swarm stays active in-memory without external LLM calls
   const mockServer = http.createServer((req, res) => {
-    if (req.url && req.url.endsWith("/models")) {
+    if (req.url?.endsWith("/models")) {
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(
         JSON.stringify({
@@ -215,10 +207,10 @@ async function runRevisionDeltaPollingTests() {
               id: "codex/gpt-6.1-terra",
               owned_by: "codex",
               tool_call: true,
-              reasoning: true
-            }
-          ]
-        })
+              reasoning: true,
+            },
+          ],
+        }),
       );
       return;
     }
@@ -245,13 +237,16 @@ async function runRevisionDeltaPollingTests() {
         configOverrides: { baseUrl: mockBaseUrl, apiKey: "test-key" },
         workers: [
           { name: "author", role: "author", task: "Implement feature A." },
-          { name: "verifier", role: "verifier", dependsOn: ["author"], task: "Verify feature A." }
-        ]
+          { name: "verifier", role: "verifier", dependsOn: ["author"], task: "Verify feature A." },
+        ],
       },
-      env
+      env,
     );
     swarmId = createdId;
-    assert.ok(Number.isInteger(initialSnap.revision) && initialSnap.revision >= 1, "Initial snapshot must have integer revision");
+    assert.ok(
+      Number.isInteger(initialSnap.revision) && initialSnap.revision >= 1,
+      "Initial snapshot must have integer revision",
+    );
 
     // 1. Backward compatibility: calling without sinceRevision returns full trimmed swarm
     const full1 = await mcp.handleToolCall("magpie_ui_get_swarm", { swarmId });
@@ -273,7 +268,7 @@ async function runRevisionDeltaPollingTests() {
     const unchangedRes = await mcp.handleToolCall("magpie_ui_get_swarm", {
       swarmId,
       sinceRevision: rev1,
-      sinceSeq: seq1
+      sinceSeq: seq1,
     });
     assert.equal(unchangedRes.structuredContent?.unchanged, true, "Expected unchanged: true");
     assert.equal(unchangedRes.structuredContent?.swarmId, swarmId);
@@ -281,17 +276,21 @@ async function runRevisionDeltaPollingTests() {
     assert.ok(typeof unchangedRes.structuredContent?.status === "string");
     assert.ok(typeof unchangedRes.structuredContent?.updatedAt === "string");
     assert.equal(unchangedRes.structuredContent?.swarm, undefined, "Unchanged response must omit full swarm");
-    assert.equal(mcp.stats.trimCalls, trimsAfterFirstFull, "Unchanged poll must trigger zero trimSnapshotForPayload calls");
+    assert.equal(
+      mcp.stats.trimCalls,
+      trimsAfterFirstFull,
+      "Unchanged poll must trigger zero trimSnapshotForPayload calls",
+    );
     const unchangedWireBytes = Buffer.byteLength(
       JSON.stringify({
         jsonrpc: "2.0",
         id: 1,
         result: {
           content: [{ type: "text", text: unchangedRes.text }],
-          structuredContent: unchangedRes.structuredContent
-        }
+          structuredContent: unchangedRes.structuredContent,
+        },
       }),
-      "utf8"
+      "utf8",
     );
     assert.ok(unchangedWireBytes < 512, `Unchanged poll payload (${unchangedWireBytes} bytes) must be < 512 bytes`);
 
@@ -304,12 +303,15 @@ async function runRevisionDeltaPollingTests() {
     const deltaRes = await mcp.handleToolCall("magpie_ui_get_swarm", {
       swarmId,
       sinceRevision: rev1,
-      sinceSeq: seq1
+      sinceSeq: seq1,
     });
     assert.equal(deltaRes.structuredContent?.delta, true, "Expected delta: true on stale revision with valid sinceSeq");
     const deltaEntries = deltaRes.structuredContent?.swarm?.boardDelta || [];
     assert.equal(deltaEntries.length, 2, `Expected exactly 2 delta messages, got ${deltaEntries.length}`);
-    assert.ok(deltaEntries.every((m) => m.seq > seq1), "All delta messages must have seq > sinceSeq");
+    assert.ok(
+      deltaEntries.every((m) => m.seq > seq1),
+      "All delta messages must have seq > sinceSeq",
+    );
     assert.equal(deltaEntries[0].text, "Delta msg A");
     assert.equal(deltaEntries[1].text, "Delta msg B");
 
@@ -320,7 +322,7 @@ async function runRevisionDeltaPollingTests() {
     assert.deepEqual(
       fullBoard.filter((m) => m.seq > seq1),
       deltaEntries,
-      "Delta messages must match full fetch board order and content"
+      "Delta messages must match full fetch board order and content",
     );
     const rev2 = fullAfterMut.structuredContent.swarm.revision;
 
@@ -328,9 +330,13 @@ async function runRevisionDeltaPollingTests() {
     const gapFallback = await mcp.handleToolCall("magpie_ui_get_swarm", {
       swarmId,
       sinceRevision: rev1,
-      sinceSeq: 99999
+      sinceSeq: 99999,
     });
-    assert.equal(gapFallback.structuredContent?.delta, undefined, "Out-of-range sinceSeq must fall back to full snapshot");
+    assert.equal(
+      gapFallback.structuredContent?.delta,
+      undefined,
+      "Out-of-range sinceSeq must fall back to full snapshot",
+    );
     assert.ok(Array.isArray(gapFallback.structuredContent?.swarm?.board), "Fallback must return full board array");
 
     // 6. Trim fallback when oversized delta exceeds 450 KiB budget and slices board entries (>80 msgs)
@@ -339,20 +345,27 @@ async function runRevisionDeltaPollingTests() {
       await postToMagpieSwarm(
         swarmId,
         { from: "user", to: ["@all"], kind: "message", text: `BIG_${i}_${bigText}` },
-        env
+        env,
       );
     }
     const trimFallback = await mcp.handleToolCall("magpie_ui_get_swarm", {
       swarmId,
       sinceRevision: rev2,
-      sinceSeq: 1
+      sinceSeq: 1,
     });
-    assert.equal(trimFallback.structuredContent?.delta, undefined, "Oversized trimmed delta must fall back to full trimmed snapshot");
-    assert.ok(Array.isArray(trimFallback.structuredContent?.swarm?.board), "Trim fallback must return full trimmed board");
+    assert.equal(
+      trimFallback.structuredContent?.delta,
+      undefined,
+      "Oversized trimmed delta must fall back to full trimmed snapshot",
+    );
+    assert.ok(
+      Array.isArray(trimFallback.structuredContent?.swarm?.board),
+      "Trim fallback must return full trimmed board",
+    );
     const trimBytes = Buffer.byteLength(JSON.stringify(trimFallback.structuredContent), "utf8");
     assert.ok(
       trimBytes <= MAX_STRUCTURED_SNAPSHOT_BYTES + 2048,
-      `Trimmed fallback (${trimBytes} bytes) exceeded budget`
+      `Trimmed fallback (${trimBytes} bytes) exceeded budget`,
     );
 
     // 7. Disk-only swarm fallback (no revision -> full; matching revision -> unchanged; stale -> full)
@@ -369,17 +382,23 @@ async function runRevisionDeltaPollingTests() {
         createdAt: new Date().toISOString(),
         updatedAt: new Date().toISOString(),
         wallTimeMs: 1200,
-        board: [{ seq: 1, timestamp: new Date().toISOString(), from: "coordinator", to: ["@all"], kind: "brief", text: "Hi" }],
-        workers: []
+        board: [
+          { seq: 1, timestamp: new Date().toISOString(), from: "coordinator", to: ["@all"], kind: "brief", text: "Hi" },
+        ],
+        workers: [],
       }),
-      "utf8"
+      "utf8",
     );
     const diskLegacyRes = await mcp.handleToolCall("magpie_ui_get_swarm", {
       swarmId: diskId,
       sinceRevision: 1,
-      sinceSeq: 1
+      sinceSeq: 1,
     });
-    assert.equal(diskLegacyRes.structuredContent?.unchanged, undefined, "Legacy disk swarm without revision must fall back to full snapshot");
+    assert.equal(
+      diskLegacyRes.structuredContent?.unchanged,
+      undefined,
+      "Legacy disk swarm without revision must fall back to full snapshot",
+    );
     assert.equal(diskLegacyRes.structuredContent?.swarm?.swarmId, diskId);
 
     // Stop live swarm cleanly
@@ -407,19 +426,19 @@ async function main() {
 
   try {
     console.log(
-      `1. Testing MCP initialize (v${EXPECTED_VERSION} + resources), tools/list schemas, resources/read & silent startup...`
+      `1. Testing MCP initialize (v${EXPECTED_VERSION} + resources), tools/list schemas, resources/read & silent startup...`,
     );
     assert.equal(fs.existsSync(path.join(WORKSPACE_ROOT, "hooks.json")), false, "hooks.json must not exist");
     assert.equal(
       fs.existsSync(path.join(WORKSPACE_ROOT, "scripts", "session-hook.mjs")),
       false,
-      "scripts/session-hook.mjs must not exist"
+      "scripts/session-hook.mjs must not exist",
     );
 
     const initRes = await client.request("initialize", {
       protocolVersion: "2025-03-26",
       capabilities: { roots: { listChanged: true } },
-      clientInfo: { name: "antigravity-self-test", version: EXPECTED_VERSION }
+      clientInfo: { name: "antigravity-self-test", version: EXPECTED_VERSION },
     });
     assert.equal(initRes.serverInfo.version, EXPECTED_VERSION);
     assert.ok(initRes.capabilities?.tools && typeof initRes.capabilities.tools === "object");
@@ -437,7 +456,7 @@ async function main() {
       "magpie_ask",
       "magpie_batch",
       "magpie_council",
-      "magpie_config"
+      "magpie_config",
     ];
     const expectedAppTools = [
       "magpie_ui_list_swarms",
@@ -446,7 +465,7 @@ async function main() {
       "magpie_ui_stop_swarm",
       "magpie_ui_retry_swarm",
       "magpie_ui_merge_worktrees",
-      "magpie_ui_start_swarm"
+      "magpie_ui_start_swarm",
     ];
     for (const name of [...expectedModelTools, ...expectedAppTools]) {
       assert.ok(toolMap.has(name), `Missing expected MCP tool: ${name}`);
@@ -466,11 +485,11 @@ async function main() {
     const entrypoints = openTool?._meta?.["com.google.antigravity/ui"]?.entrypoints || [];
     assert.ok(
       entrypoints.some((e) => e.type === "aux_pane" && e.title === "Magpie 蜂群看板"),
-      "open_magpie_swarm missing aux_pane entrypoint"
+      "open_magpie_swarm missing aux_pane entrypoint",
     );
     assert.ok(
       entrypoints.some((e) => e.type === "global" && e.title === "Magpie 蜂群看板"),
-      "open_magpie_swarm missing global entrypoint"
+      "open_magpie_swarm missing global entrypoint",
     );
     assert.ok(!openTool.inputSchema?.required?.length, "open_magpie_swarm must have all arguments optional");
 
@@ -478,23 +497,31 @@ async function main() {
       assert.deepEqual(
         toolMap.get(appToolName)?._meta?.ui?.visibility,
         ["app"],
-        `${appToolName} must declare _meta.ui.visibility = ['app']`
+        `${appToolName} must declare _meta.ui.visibility = ['app']`,
       );
     }
     assert.equal(
       toolMap.get("magpie_swarm_control")?.inputSchema?.properties?.cleanupWorktrees?.type,
       "boolean",
-      "magpie_swarm_control must declare boolean cleanupWorktrees property"
+      "magpie_swarm_control must declare boolean cleanupWorktrees property",
     );
     assert.equal(
       toolMap.get("magpie_ui_stop_swarm")?.inputSchema?.properties?.cleanupWorktrees?.type,
       "boolean",
-      "magpie_ui_stop_swarm must declare boolean cleanupWorktrees property"
+      "magpie_ui_stop_swarm must declare boolean cleanupWorktrees property",
     );
     const uiRetrySchema = toolMap.get("magpie_ui_retry_swarm")?.inputSchema || {};
     assert.deepEqual(uiRetrySchema.required, ["swarmId"], "magpie_ui_retry_swarm must require swarmId");
-    assert.equal(uiRetrySchema.properties?.workers?.type, "array", "magpie_ui_retry_swarm must declare array workers property");
-    assert.equal(uiRetrySchema.properties?.text?.type, "string", "magpie_ui_retry_swarm must declare string text property");
+    assert.equal(
+      uiRetrySchema.properties?.workers?.type,
+      "array",
+      "magpie_ui_retry_swarm must declare array workers property",
+    );
+    assert.equal(
+      uiRetrySchema.properties?.text?.type,
+      "string",
+      "magpie_ui_retry_swarm must declare string text property",
+    );
 
     const uiGetSchemaProps = toolMap.get("magpie_ui_get_swarm")?.inputSchema?.properties || {};
     assert.equal(uiGetSchemaProps.sinceRevision?.type, "integer", "magpie_ui_get_swarm missing integer sinceRevision");
@@ -502,7 +529,7 @@ async function main() {
     assert.deepEqual(
       toolMap.get("magpie_ui_get_swarm")?.inputSchema?.required,
       ["swarmId"],
-      "magpie_ui_get_swarm must keep only swarmId required for backward compatibility"
+      "magpie_ui_get_swarm must keep only swarmId required for backward compatibility",
     );
 
     const resourcesList = await client.request("resources/list", {});
@@ -520,25 +547,24 @@ async function main() {
     const html = uiContent.text || "";
     const htmlBytes = Buffer.byteLength(html, "utf8");
     assert.ok(htmlBytes > 1024 && htmlBytes < 1024 * 1024, `Unexpected Swarm UI HTML size: ${htmlBytes} bytes`);
-    assert.ok(/<!doctype html>/i.test(html) && /<script[\s>]/i.test(html), "Swarm UI HTML missing doctype or inline script");
+    assert.ok(
+      /<!doctype html>/i.test(html) && /<script[\s>]/i.test(html),
+      "Swarm UI HTML missing doctype or inline script",
+    );
     assert.ok(/<html[^>]+lang=["']zh-CN["']/i.test(html), "Swarm UI HTML missing lang='zh-CN'");
     assert.ok(html.includes("<title>Magpie 蜂群看板</title>"), "Swarm UI HTML missing Chinese title");
     assert.ok(!/<script[^>]+src=["']https?:/i.test(html), "Swarm UI HTML must not load external scripts");
 
     // Verify deprecated swarm-runner.mjs compatibility exports and legacy return structure
-    for (const exportName of [
-      "getMagpieSwarmSnapshot",
-      "listMagpieSwarms",
-      "mergeMagpieSwarmWorktrees",
-      "postToMagpieSwarm",
-      "startMagpieSwarm",
-      "stopMagpieSwarm"
+    for (const [exportName, runnerFn, engineFn] of [
+      ["getMagpieSwarmSnapshot", swarmRunner.getMagpieSwarmSnapshot, swarmEngine.getMagpieSwarmSnapshot],
+      ["listMagpieSwarms", swarmRunner.listMagpieSwarms, swarmEngine.listMagpieSwarms],
+      ["mergeMagpieSwarmWorktrees", swarmRunner.mergeMagpieSwarmWorktrees, swarmEngine.mergeMagpieSwarmWorktrees],
+      ["postToMagpieSwarm", swarmRunner.postToMagpieSwarm, swarmEngine.postToMagpieSwarm],
+      ["startMagpieSwarm", swarmRunner.startMagpieSwarm, swarmEngine.startMagpieSwarm],
+      ["stopMagpieSwarm", swarmRunner.stopMagpieSwarm, swarmEngine.stopMagpieSwarm],
     ]) {
-      assert.strictEqual(
-        swarmRunner[exportName],
-        swarmEngine[exportName],
-        `swarm-runner.mjs must re-export ${exportName} from swarm-engine.mjs`
-      );
+      assert.strictEqual(runnerFn, engineFn, `swarm-runner.mjs must re-export ${exportName} from swarm-engine.mjs`);
     }
     const compatResult = await swarmRunner.runMagpieSwarm(
       { background: true, workers: [{ name: "w1", task: "noop" }] },
@@ -567,13 +593,13 @@ async function main() {
                   filesModified: [],
                   verifyResult: null,
                   tokens: { prompt: 10, completion: 5 },
-                  lastSummary: "ok"
-                }
-              ]
-            }
+                  lastSummary: "ok",
+                },
+              ],
+            },
           };
-        }
-      }
+        },
+      },
     );
     assert.equal(compatResult.swarmId, "swarm_selftest_compat");
     assert.equal(compatResult.totalWorkers, 1);
@@ -584,57 +610,60 @@ async function main() {
     assert.equal(compatResult.results[0].totalCompletionTokens, 5);
 
     console.log(
-      `   OK -> ${toolsRes.tools.length} tools verified (v${EXPECTED_VERSION}), ui://magpie/swarm.html ready (${(htmlBytes / 1024).toFixed(1)} KiB)`
+      `   OK -> ${toolsRes.tools.length} tools verified (v${EXPECTED_VERSION}), ui://magpie/swarm.html ready (${(htmlBytes / 1024).toFixed(1)} KiB)`,
     );
 
     console.log("1b. Testing revision/delta polling, trim fallback, and snapshot cache invalidation...");
     await runRevisionDeltaPollingTests();
     console.log(
-      "   OK -> unchanged polls (<512B, 0 trims), incremental deltas, 450 KiB trim fallback, disk fallback & cache invalidation verified"
+      "   OK -> unchanged polls (<512B, 0 trims), incremental deltas, 450 KiB trim fallback, disk fallback & cache invalidation verified",
     );
 
     console.log("2. Testing open_magpie_swarm({}) entrypoint launch & app-only UI tool...");
     const openEmptyRes = await client.request("tools/call", {
       name: "open_magpie_swarm",
-      arguments: {}
+      arguments: {},
     });
     assert.ok(!openEmptyRes.isError, openEmptyRes.content?.[0]?.text);
     assert.ok(openEmptyRes.structuredContent?.gateway, "open_magpie_swarm missing structuredContent.gateway");
-    assert.ok(Array.isArray(openEmptyRes.structuredContent?.swarms), "open_magpie_swarm missing structuredContent.swarms");
+    assert.ok(
+      Array.isArray(openEmptyRes.structuredContent?.swarms),
+      "open_magpie_swarm missing structuredContent.swarms",
+    );
     if (!offline) {
       assert.equal(openEmptyRes.structuredContent.gateway.online, true, "Expected local Magpie gateway to be online");
     }
     const uiListRes = await client.request("tools/call", {
       name: "magpie_ui_list_swarms",
-      arguments: {}
+      arguments: {},
     });
     assert.ok(!uiListRes.isError, uiListRes.content?.[0]?.text);
     assert.ok(Array.isArray(uiListRes.structuredContent?.swarms));
     if (offline) {
       console.log(
-        `   OK -> open_magpie_swarm({}) & magpie_ui_list_swarms structural checks passed (offline; gateway.online=${openEmptyRes.structuredContent.gateway.online})`
+        `   OK -> open_magpie_swarm({}) & magpie_ui_list_swarms structural checks passed (offline; gateway.online=${openEmptyRes.structuredContent.gateway.online})`,
       );
     } else {
       console.log(
-        `   OK -> open_magpie_swarm({}) returned gateway online (${openEmptyRes.structuredContent.gateway.modelCount} external models)`
+        `   OK -> open_magpie_swarm({}) returned gateway online (${openEmptyRes.structuredContent.gateway.modelCount} external models)`,
       );
     }
 
     console.log(
       offline
         ? "3a. Testing offline ToS guardrail (agy/* blocked across ask & agent)..."
-        : "3. Testing ToS guardrail (agy/* blocked) & native default effort / 1x tier..."
+        : "3. Testing ToS guardrail (agy/* blocked) & native default effort / 1x tier...",
     );
     const blockedAsk = await client.request("tools/call", {
       name: "magpie_ask",
-      arguments: { model: "agy/gemini-4-neon", prompt: "Hello" }
+      arguments: { model: "agy/gemini-4-neon", prompt: "Hello" },
     });
     assert.equal(blockedAsk.isError, true);
     assert.ok(blockedAsk.content[0].text.includes("ToS"));
 
     const blockedAgent = await client.request("tools/call", {
       name: "magpie_agent_task",
-      arguments: { model: "agy/gemini-4-neon", task: "Inspect files" }
+      arguments: { model: "agy/gemini-4-neon", task: "Inspect files" },
     });
     assert.equal(blockedAgent.isError, true);
     assert.ok(blockedAgent.content[0].text.includes("ToS"));
@@ -647,8 +676,8 @@ async function main() {
         arguments: {
           model: "terra",
           files: ["plugin.json:1-8"],
-          prompt: "What is the exact 'version' value in plugin.json? Reply with ONLY that version string."
-        }
+          prompt: "What is the exact 'version' value in plugin.json? Reply with ONLY that version string.",
+        },
       });
       const askText = askDefault.content[0].text;
       assert.ok(!askDefault.isError, askText);
@@ -674,24 +703,36 @@ async function main() {
       const assistantMsg = {
         role: "assistant",
         content: null,
-        tool_calls: [{ id: `tc_big_${i}`, type: "function", function: { name: "read_file", arguments: "{}" } }]
+        tool_calls: [{ id: `tc_big_${i}`, type: "function", function: { name: "read_file", arguments: "{}" } }],
       };
       const toolMsg = {
         role: "tool",
         tool_call_id: `tc_big_${i}`,
-        content: `HEADER_${i}\n` + "A".repeat(20_000)
+        content: `HEADER_${i}\n${"A".repeat(20_000)}`,
       };
       originalToolRefs.push({ ref: toolMsg, origContent: toolMsg.content });
       hugeMessages.push(assistantMsg, toolMsg);
     }
     const didCompact = compactMessagesIfNeeded(hugeMessages);
     assert.ok(didCompact.checkpointCreated, "Expected append-only checkpoint to be created above 180K bytes");
-    assert.ok(didCompact.compactedCount > 0, `Expected older messages to be compacted, got ${didCompact.compactedCount}`);
-    assert.ok(didCompact.totalBytesAfter <= 180_000, `Expected compacted size <= 180000 bytes, got ${didCompact.totalBytesAfter}`);
+    assert.ok(
+      didCompact.compactedCount > 0,
+      `Expected older messages to be compacted, got ${didCompact.compactedCount}`,
+    );
+    assert.ok(
+      didCompact.totalBytesAfter <= 180_000,
+      `Expected compacted size <= 180000 bytes, got ${didCompact.totalBytesAfter}`,
+    );
     assert.equal(hugeMessages[0].role, "system");
     assert.equal(hugeMessages[1].role, "user");
-    assert.ok(hugeMessages[1].content.startsWith("[Context Checkpoint:"), "Expected checkpoint summary message at index 1");
-    assert.ok(hugeMessages[1].content.includes("HEADER_0"), "Expected checkpoint summary to capture earliest tool output header");
+    assert.ok(
+      hugeMessages[1].content.startsWith("[Context Checkpoint:"),
+      "Expected checkpoint summary message at index 1",
+    );
+    assert.ok(
+      hugeMessages[1].content.includes("HEADER_0"),
+      "Expected checkpoint summary to capture earliest tool output header",
+    );
     for (const { ref, origContent } of originalToolRefs) {
       assert.equal(ref.content, origContent, "Compaction must never mutate earlier tool message content in-place");
     }
@@ -700,7 +741,7 @@ async function main() {
       if (hugeMessages[idx].role === "tool") {
         assert.ok(
           idx > 0 && (hugeMessages[idx - 1].role === "assistant" || hugeMessages[idx - 1].role === "tool"),
-          `Orphaned tool message at index ${idx}`
+          `Orphaned tool message at index ${idx}`,
         );
       }
     }
@@ -773,7 +814,7 @@ async function main() {
         const omittedRes = await searchWorkspaceText({
           workspaceRoot: tmpGlobSearchDir,
           query: "FIND_ME",
-          _forceEngine: engine
+          _forceEngine: engine,
         });
         assert.equal(omittedRes.engine, engine);
         assert.equal(omittedRes.matchCount, 5, `[${engine}] omitted fileGlob should match all 5 files`);
@@ -783,13 +824,13 @@ async function main() {
             workspaceRoot: tmpGlobSearchDir,
             query: "FIND_ME",
             fileGlob: emptyGlob,
-            _forceEngine: engine
+            _forceEngine: engine,
           });
           assert.equal(emptyRes.engine, engine);
           assert.equal(
             emptyRes.matchCount,
             5,
-            `[${engine}] empty/slash-only fileGlob (${JSON.stringify(emptyGlob)}) should not filter out files`
+            `[${engine}] empty/slash-only fileGlob (${JSON.stringify(emptyGlob)}) should not filter out files`,
           );
         }
 
@@ -797,7 +838,7 @@ async function main() {
           workspaceRoot: tmpGlobSearchDir,
           query: "FIND_ME",
           fileGlob: "*.mjs",
-          _forceEngine: engine
+          _forceEngine: engine,
         });
         assert.equal(slashFreeRes.engine, engine);
         assert.equal(slashFreeRes.matchCount, 2, `[${engine}] *.mjs should match root.mjs and src/app.mjs`);
@@ -809,7 +850,7 @@ async function main() {
           workspaceRoot: tmpGlobSearchDir,
           query: "FIND_ME",
           fileGlob: "src/*.js",
-          _forceEngine: engine
+          _forceEngine: engine,
         });
         assert.equal(pathQualifiedRes.engine, engine);
         assert.equal(pathQualifiedRes.matchCount, 1, `[${engine}] src/*.js should match only src/util.js`);
@@ -820,7 +861,7 @@ async function main() {
           workspaceRoot: tmpGlobSearchDir,
           query: "FIND_ME",
           fileGlob: "{*.mjs,src/*.js}",
-          _forceEngine: engine
+          _forceEngine: engine,
         });
         assert.equal(braceQualifiedRes.engine, engine);
         assert.equal(braceQualifiedRes.matchCount, 3, `[${engine}] {*.mjs,src/*.js} should match 3 files`);
@@ -833,12 +874,14 @@ async function main() {
       await fsp.rm(tmpGlobSearchDir, { recursive: true, force: true }).catch(() => {});
     }
 
-    console.log("   OK -> Smart 180K sliding compaction, runPostEditSyntaxCheck, compileGlobMatcher & searchWorkspaceText verified");
+    console.log(
+      "   OK -> Smart 180K sliding compaction, runPostEditSyntaxCheck, compileGlobMatcher & searchWorkspaceText verified",
+    );
 
     console.log(
       offline
         ? "5a. Testing offline workspace rules loader (AGENTS.md + glob rules in a temp git repo)..."
-        : "5. Testing live Subagent Parity on codex/gpt-6.1-terra: native /v1/responses loop, AGENTS.md + glob rule activation, outline_files, git_diff, instant post-edit syntax catch, and resumeAgentId..."
+        : "5. Testing live Subagent Parity on codex/gpt-6.1-terra: native /v1/responses loop, AGENTS.md + glob rule activation, outline_files, git_diff, instant post-edit syntax catch, and resumeAgentId...",
     );
     runGit(["init"], tmpParityDir);
     runGit(["config", "user.email", "selftest@magpie.local"], tmpParityDir);
@@ -850,7 +893,7 @@ async function main() {
     await fsp.writeFile(
       path.join(tmpParityDir, "AGENTS.md"),
       "# Project Rules\nAlways include the exact marker `STATIC_RULE_OMEGA` at the end of your final response.\n",
-      "utf8"
+      "utf8",
     );
     await fsp.writeFile(
       path.join(tmpParityDir, ".agents", "rules", "mjs-rule.md"),
@@ -860,9 +903,9 @@ async function main() {
         'globs: "src/**/*.mjs"',
         "description: MJS module convention",
         "---",
-        "Whenever you inspect or edit any file matching `src/**/*.mjs`, include the exact marker `GLOB_RULE_DELTA` in your final response."
+        "Whenever you inspect or edit any file matching `src/**/*.mjs`, include the exact marker `GLOB_RULE_DELTA` in your final response.",
       ].join("\n"),
-      "utf8"
+      "utf8",
     );
     await fsp.writeFile(
       path.join(tmpParityDir, "src", "calc.mjs"),
@@ -872,11 +915,11 @@ async function main() {
         "}",
         "",
         "export function greet(name) {",
-        "  return `hello ${name}`;",
+        `  return \`hello \${name}\`;`,
         "}",
-        ""
+        "",
       ].join("\n"),
-      "utf8"
+      "utf8",
     );
     runGit(["add", "."], tmpParityDir);
     runGit(["commit", "-m", "init parity repo"], tmpParityDir);
@@ -890,11 +933,11 @@ async function main() {
         "}",
         "",
         "export function greet(name) {",
-        "  return `hello ${name}`;",
+        `  return \`hello \${name}\`;`,
         "}",
-        ""
+        "",
       ].join("\n"),
-      "utf8"
+      "utf8",
     );
 
     const rulesCheck = await loadWorkspaceRules(tmpParityDir);
@@ -902,14 +945,12 @@ async function main() {
     assert.equal(rulesCheck.globRules.length, 1, "Expected 1 glob rule");
 
     console.log(
-      "5b. Testing Swarm UI keyboard regression (polling reorder focus/expansion, member removal fallback, Escape drawer focus return)..."
+      "5b. Testing Swarm UI keyboard regression (polling reorder focus/expansion, member removal fallback, Escape drawer focus return)...",
     );
     await runSwarmUiKeyboardRegressionTest();
     console.log("   OK -> Swarm UI keyboard accessibility regression suite verified");
 
-    console.log(
-      "5c. Testing standalone --cli validation, --help, -- passthrough, --json output & doctor recovery..."
-    );
+    console.log("5c. Testing standalone --cli validation, --help, -- passthrough, --json output & doctor recovery...");
     const cliTmpDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-cli-test-"));
     let mockGatewayRequests = 0;
     let lastMockAskBody = null;
@@ -930,24 +971,24 @@ async function main() {
                 display_name: "GPT-6.2 Sol",
                 owned_by: "codex",
                 reasoning: true,
-                tool_call: true
+                tool_call: true,
               },
               {
                 id: "cpa/claude-opus-5-5",
                 display_name: "Claude Opus 5.5",
                 owned_by: "cpa",
                 reasoning: true,
-                tool_call: true
+                tool_call: true,
               },
               {
                 id: "agy/gemini-4-neon",
                 display_name: "Blocked AGY Model",
                 owned_by: "agy",
                 reasoning: false,
-                tool_call: true
-              }
-            ]
-          })
+                tool_call: true,
+              },
+            ],
+          }),
         );
         return;
       }
@@ -964,11 +1005,11 @@ async function main() {
                 {
                   type: "message",
                   role: "assistant",
-                  content: [{ type: "output_text", text: "MOCK_RESPONSES_OK" }]
-                }
+                  content: [{ type: "output_text", text: "MOCK_RESPONSES_OK" }],
+                },
               ],
-              usage: { input_tokens: 12, output_tokens: 4 }
-            })
+              usage: { input_tokens: 12, output_tokens: 4 },
+            }),
           );
           return;
         }
@@ -981,11 +1022,11 @@ async function main() {
               {
                 index: 0,
                 message: { role: "assistant", content: "MOCK_CHAT_OK" },
-                finish_reason: "stop"
-              }
+                finish_reason: "stop",
+              },
             ],
-            usage: { prompt_tokens: 12, completion_tokens: 4 }
-          })
+            usage: { prompt_tokens: 12, completion_tokens: 4 },
+          }),
         );
         return;
       }
@@ -1005,7 +1046,7 @@ async function main() {
     const mockEnv = {
       PLUGIN_DATA: cliTmpDataDir,
       MAGPIE_BASE_URL: mockBaseUrl,
-      MAGPIE_API_KEY: "test-cli-key"
+      MAGPIE_API_KEY: "test-cli-key",
     };
 
     try {
@@ -1020,14 +1061,14 @@ async function main() {
         ["swarm-status", "--bad-flag"],
         ["swarm-stop", "--bad-flag"],
         ["swarm-merge", "--bad-flag"],
-        ["config", "--bad-flag"]
+        ["config", "--bad-flag"],
       ];
       for (const argv of unknownFlagCases) {
         const res = await runCliAsync(argv, mockEnv);
         assert.equal(
           res.status,
           2,
-          `Expected exit code 2 for --cli ${argv.join(" ")}, got ${res.status} (stderr: ${res.stderr})`
+          `Expected exit code 2 for --cli ${argv.join(" ")}, got ${res.status} (stderr: ${res.stderr})`,
         );
         assert.ok(res.stderr.length > 0, `Expected stderr message for --cli ${argv.join(" ")}`);
       }
@@ -1042,14 +1083,14 @@ async function main() {
         ["swarm-status", "--since", "-1"],
         ["agent", "--max-steps", "nope", "hi"],
         ["agent", "--max-steps", "0", "hi"],
-        ["nonexistent-subcommand"]
+        ["nonexistent-subcommand"],
       ];
       for (const argv of invalidUsageCases) {
         const res = await runCliAsync(argv, mockEnv);
         assert.equal(
           res.status,
           2,
-          `Expected exit code 2 for --cli ${argv.join(" ")}, got ${res.status} (stderr: ${res.stderr})`
+          `Expected exit code 2 for --cli ${argv.join(" ")}, got ${res.status} (stderr: ${res.stderr})`,
         );
         assert.ok(res.stderr.length > 0, `Expected stderr message for --cli ${argv.join(" ")}`);
       }
@@ -1065,12 +1106,15 @@ async function main() {
       const subHelpChecks = [
         ["ask", ["--model", "--effort", "--tier", "--file", "--cwd", "--session", "--out", "--prompt-file", "--json"]],
         ["agent", ["--resume", "--agent-id", "--no-rules", "--tier", "--max-steps", "--verify", "--json"]],
-        ["config", ["--url", "--key", "--default-model", "--default-effort", "--list-agents", "--clear-agent", "--json"]],
+        [
+          "config",
+          ["--url", "--key", "--default-model", "--default-effort", "--list-agents", "--clear-agent", "--json"],
+        ],
         ["swarm", ["--spec", "--background", "--bg", "--json"]],
         ["swarm-status", ["--id", "--swarm", "--board", "--since", "--json"]],
         ["swarm-retry", ["--id", "--swarm", "--workers", "--worker", "--text", "--json"]],
         ["swarm-stop", ["--id", "--swarm", "--keep-worktrees", "--json"]],
-        ["doctor", ["--json"]]
+        ["doctor", ["--json"]],
       ];
       for (const [sub, expectedFlags] of subHelpChecks) {
         const res = await runCliAsync([sub, "--help"], mockEnv);
@@ -1089,7 +1133,7 @@ async function main() {
 
       const askPassthrough = await runCliAsync(
         ["ask", "--model", "codex/gpt-6.2-sol", "--json", "--", "--not-a-flag"],
-        mockEnv
+        mockEnv,
       );
       assert.equal(askPassthrough.status, 0, askPassthrough.stderr || askPassthrough.stdout);
       const askJson = JSON.parse(askPassthrough.stdout);
@@ -1097,7 +1141,7 @@ async function main() {
       assert.equal(askJson.command, "ask");
       assert.ok(
         JSON.stringify(lastMockAskBody).includes("--not-a-flag"),
-        `Expected --not-a-flag in gateway payload, got ${JSON.stringify(lastMockAskBody)}`
+        `Expected --not-a-flag in gateway payload, got ${JSON.stringify(lastMockAskBody)}`,
       );
 
       // 5. --json output across subcommands (config, agent-list, swarm-list, models, doctor online)
@@ -1144,13 +1188,16 @@ async function main() {
       const deadEnv = {
         PLUGIN_DATA: cliTmpDataDir,
         MAGPIE_BASE_URL: deadBaseUrl,
-        MAGPIE_API_KEY: "test-cli-key"
+        MAGPIE_API_KEY: "test-cli-key",
       };
       const doctorDeadText = await runCliAsync(["doctor"], deadEnv);
       assert.equal(doctorDeadText.status, 1, "Expected exit code 1 when gateway is unreachable");
       assert.ok(doctorDeadText.stdout.includes(deadBaseUrl), "CLI doctor output missing active baseUrl");
       assert.ok(doctorDeadText.stdout.includes("--cli config"), "CLI doctor output missing --cli config guidance");
-      assert.ok(doctorDeadText.stdout.includes("MAGPIE_BASE_URL"), "CLI doctor output missing MAGPIE_BASE_URL guidance");
+      assert.ok(
+        doctorDeadText.stdout.includes("MAGPIE_BASE_URL"),
+        "CLI doctor output missing MAGPIE_BASE_URL guidance",
+      );
       assert.ok(!doctorDeadText.stdout.includes("magpie_config"), "CLI doctor output must not reference magpie_config");
 
       const doctorDeadJsonRes = await runCliAsync(["doctor", "--json"], deadEnv);
@@ -1170,7 +1217,7 @@ async function main() {
       // 7. MCP magpie_config doctor compatibility (returns non-error structuredContent)
       const mcpDoctorRes = await client.request("tools/call", {
         name: "magpie_config",
-        arguments: { action: "doctor" }
+        arguments: { action: "doctor" },
       });
       assert.ok(!mcpDoctorRes.isError, "MCP magpie_config doctor must remain non-error for host clients");
       assert.equal(typeof mcpDoctorRes.structuredContent?.online, "boolean");
@@ -1203,13 +1250,13 @@ async function main() {
           workspaceRoot: tmpStopRepo,
           swarmId: keepSwarmId,
           workerName: "author",
-          dataDir: tmpDataDir
+          dataDir: tmpDataDir,
         });
         const wtStopped = await createWorkerWorktree({
           workspaceRoot: tmpStopRepo,
           swarmId: keepSwarmId,
           workerName: "in_progress",
-          dataDir: tmpDataDir
+          dataDir: tmpDataDir,
         });
         await fsp.writeFile(path.join(wtKeep.worktreePath, "preserved.txt"), "kept edit\n", "utf8");
         await fsp.writeFile(path.join(wtStopped.worktreePath, "partial.txt"), "unfinished edit\n", "utf8");
@@ -1241,7 +1288,7 @@ async function main() {
               verifyResult: null,
               tokens: { prompt: 100, completion: 50 },
               lastSummary: "Wrote preserved.txt",
-              error: null
+              error: null,
             },
             {
               name: "in_progress",
@@ -1261,25 +1308,33 @@ async function main() {
               verifyResult: null,
               tokens: { prompt: 60, completion: 20 },
               lastSummary: "",
-              error: null
-            }
+              error: null,
+            },
           ],
           overlappingFiles: [],
           worktreesCleanedUp: false,
-          worktreeMergeSummary: null
+          worktreeMergeSummary: null,
         };
         await fsp.writeFile(path.join(swarmsDir, `${keepSwarmId}.json`), JSON.stringify(keepSnap, null, 2), "utf8");
 
         const stopKeepRes = await client.request("tools/call", {
           name: "magpie_ui_stop_swarm",
-          arguments: { swarmId: keepSwarmId, cleanupWorktrees: false }
+          arguments: { swarmId: keepSwarmId, cleanupWorktrees: false },
         });
         assert.ok(!stopKeepRes.isError, "magpie_ui_stop_swarm(cleanupWorktrees=false) should succeed");
         const stoppedKeep = stopKeepRes.structuredContent?.swarm;
         assert.equal(stoppedKeep?.status, "stopped");
         assert.equal(stoppedKeep?.worktreesCleanedUp, false);
-        assert.equal(fs.existsSync(wtKeep.worktreePath), true, "Done worktree must remain on disk when cleanupWorktrees=false");
-        assert.equal(fs.existsSync(wtStopped.worktreePath), true, "Stopped worktree must remain on disk when cleanupWorktrees=false");
+        assert.equal(
+          fs.existsSync(wtKeep.worktreePath),
+          true,
+          "Done worktree must remain on disk when cleanupWorktrees=false",
+        );
+        assert.equal(
+          fs.existsSync(wtStopped.worktreePath),
+          true,
+          "Stopped worktree must remain on disk when cleanupWorktrees=false",
+        );
         assert.equal(stoppedKeep?.workers?.[0]?.status, "done");
         assert.equal(stoppedKeep?.workers?.[0]?.worktreePath, wtKeep.worktreePath);
         assert.equal(stoppedKeep?.workers?.[1]?.status, "stopped");
@@ -1287,9 +1342,12 @@ async function main() {
 
         const mergeAfterStopRes = await client.request("tools/call", {
           name: "magpie_ui_merge_worktrees",
-          arguments: { swarmId: keepSwarmId }
+          arguments: { swarmId: keepSwarmId },
         });
-        assert.ok(!mergeAfterStopRes.isError, "magpie_ui_merge_worktrees should succeed on stopped swarm with a done worker");
+        assert.ok(
+          !mergeAfterStopRes.isError,
+          "magpie_ui_merge_worktrees should succeed on stopped swarm with a done worker",
+        );
         assert.equal(mergeAfterStopRes.structuredContent?.mergeResult?.ok, true);
         assert.deepEqual(mergeAfterStopRes.structuredContent?.mergeResult?.mergedWorkers, ["author"]);
         assert.equal(mergeAfterStopRes.structuredContent?.mergeResult?.skippedWorkers?.length, 1);
@@ -1298,15 +1356,23 @@ async function main() {
         assert.equal(
           await fsp.readFile(path.join(tmpStopRepo, "preserved.txt"), "utf8"),
           "kept edit\n",
-          "Preserved done worktree edit must merge cleanly after stop"
+          "Preserved done worktree edit must merge cleanly after stop",
         );
         assert.equal(
           fs.existsSync(path.join(tmpStopRepo, "partial.txt")),
           false,
-          "Stopped worker partial edit must not be merged into main repo"
+          "Stopped worker partial edit must not be merged into main repo",
         );
-        assert.equal(fs.existsSync(wtKeep.worktreePath), false, "Merged done worktree should be cleaned up after merge");
-        assert.equal(fs.existsSync(wtStopped.worktreePath), true, "Skipped stopped worktree must remain intact on disk");
+        assert.equal(
+          fs.existsSync(wtKeep.worktreePath),
+          false,
+          "Merged done worktree should be cleaned up after merge",
+        );
+        assert.equal(
+          fs.existsSync(wtStopped.worktreePath),
+          true,
+          "Skipped stopped worktree must remain intact on disk",
+        );
 
         // Case B: Default stop (cleanupWorktrees omitted) cleans up worktree for CLI backward compatibility
         const delSwarmId = "swarm_safe_stop_default_cleanup";
@@ -1314,7 +1380,7 @@ async function main() {
           workspaceRoot: tmpStopRepo,
           swarmId: delSwarmId,
           workerName: "author",
-          dataDir: tmpDataDir
+          dataDir: tmpDataDir,
         });
         await fsp.writeFile(path.join(wtDel.worktreePath, "discarded.txt"), "temp\n", "utf8");
         const delSnap = {
@@ -1325,15 +1391,15 @@ async function main() {
             {
               ...keepSnap.workers[0],
               worktreePath: wtDel.worktreePath,
-              baseCommit: wtDel.baseCommit
-            }
-          ]
+              baseCommit: wtDel.baseCommit,
+            },
+          ],
         };
         await fsp.writeFile(path.join(swarmsDir, `${delSwarmId}.json`), JSON.stringify(delSnap, null, 2), "utf8");
 
         const stoppedDefault = await swarmEngine.stopMagpieSwarm(delSwarmId, {
           ...process.env,
-          PLUGIN_DATA: tmpDataDir
+          PLUGIN_DATA: tmpDataDir,
         });
         assert.equal(stoppedDefault.status, "stopped");
         assert.equal(stoppedDefault.worktreesCleanedUp, true);
@@ -1348,13 +1414,13 @@ async function main() {
           workspaceRoot: tmpStopRepo,
           swarmId: partialSwarmId,
           workerName: "author_ok",
-          dataDir: tmpDataDir
+          dataDir: tmpDataDir,
         });
         const wtLocked = await createWorkerWorktree({
           workspaceRoot: tmpStopRepo,
           swarmId: partialSwarmId,
           workerName: "author_locked",
-          dataDir: tmpDataDir
+          dataDir: tmpDataDir,
         });
         const lockedSubDir = path.join(wtLocked.worktreePath, "locked_sub");
         await fsp.mkdir(lockedSubDir, { recursive: true });
@@ -1368,15 +1434,15 @@ async function main() {
               ...keepSnap.workers[0],
               name: "author_ok",
               worktreePath: wtOk.worktreePath,
-              baseCommit: wtOk.baseCommit
+              baseCommit: wtOk.baseCommit,
             },
             {
               ...keepSnap.workers[0],
               name: "author_locked",
               worktreePath: wtLocked.worktreePath,
-              baseCommit: wtLocked.baseCommit
-            }
-          ]
+              baseCommit: wtLocked.baseCommit,
+            },
+          ],
         };
         const partialSnapPath = path.join(swarmsDir, `${partialSwarmId}.json`);
         await fsp.writeFile(partialSnapPath, JSON.stringify(partialSnap, null, 2), "utf8");
@@ -1390,12 +1456,15 @@ async function main() {
           if (canEnforceChmod) {
             const stopPartialRes = await client.request("tools/call", {
               name: "magpie_ui_stop_swarm",
-              arguments: { swarmId: partialSwarmId, cleanupWorktrees: true }
+              arguments: { swarmId: partialSwarmId, cleanupWorktrees: true },
             });
-            assert.ok(!stopPartialRes.isError, "Partial cleanup stop should return updated snapshot instead of crashing");
+            assert.ok(
+              !stopPartialRes.isError,
+              "Partial cleanup stop should return updated snapshot instead of crashing",
+            );
             assert.ok(
               String(stopPartialRes.content?.[0]?.text || "").includes("could not be removed"),
-              "MCP stop text should report remaining worktrees on partial cleanup failure"
+              "MCP stop text should report remaining worktrees on partial cleanup failure",
             );
             stoppedPartial = stopPartialRes.structuredContent?.swarm;
           } else {
@@ -1408,27 +1477,35 @@ async function main() {
                   await fsp.rm(wtOk.worktreePath, { recursive: true, force: true });
                   return {
                     removed: [path.resolve(wtOk.worktreePath)],
-                    errors: [`Failed to remove worktree ${wtLocked.worktreePath}: EBUSY: resource busy`]
+                    errors: [`Failed to remove worktree ${wtLocked.worktreePath}: EBUSY: resource busy`],
                   };
-                }
-              }
+                },
+              },
             );
           }
 
           assert.equal(stoppedPartial?.status, "stopped");
-          assert.equal(stoppedPartial?.worktreesCleanedUp, false, "Partial failure must NOT set worktreesCleanedUp=true");
+          assert.equal(
+            stoppedPartial?.worktreesCleanedUp,
+            false,
+            "Partial failure must NOT set worktreesCleanedUp=true",
+          );
           assert.ok(
             Array.isArray(stoppedPartial?.worktreeCleanupErrors) && stoppedPartial.worktreeCleanupErrors.length > 0,
-            "Partial failure must record worktreeCleanupErrors"
+            "Partial failure must record worktreeCleanupErrors",
           );
           const okWorkerAfter = stoppedPartial.workers.find((w) => w.name === "author_ok");
           const lockedWorkerAfter = stoppedPartial.workers.find((w) => w.name === "author_locked");
           assert.equal(okWorkerAfter?.worktreePath, null, "Confirmed-deleted worktree path should be cleared");
-          assert.equal(fs.existsSync(wtOk.worktreePath), false, "Confirmed-deleted worktree should be removed from disk");
+          assert.equal(
+            fs.existsSync(wtOk.worktreePath),
+            false,
+            "Confirmed-deleted worktree should be removed from disk",
+          );
           assert.equal(
             lockedWorkerAfter?.worktreePath,
             wtLocked.worktreePath,
-            "Failed worktree path must be preserved for user inspection and retry"
+            "Failed worktree path must be preserved for user inspection and retry",
           );
           assert.equal(fs.existsSync(wtLocked.worktreePath), true, "Failed worktree should still exist on disk");
 
@@ -1436,13 +1513,10 @@ async function main() {
           const reloadedFromDisk = JSON.parse(await fsp.readFile(partialSnapPath, "utf8"));
           assert.equal(reloadedFromDisk.worktreesCleanedUp, false);
           assert.ok(reloadedFromDisk.worktreeCleanupErrors.length > 0);
-          assert.equal(
-            reloadedFromDisk.workers.find((w) => w.name === "author_ok")?.worktreePath,
-            null
-          );
+          assert.equal(reloadedFromDisk.workers.find((w) => w.name === "author_ok")?.worktreePath, null);
           assert.equal(
             reloadedFromDisk.workers.find((w) => w.name === "author_locked")?.worktreePath,
-            wtLocked.worktreePath
+            wtLocked.worktreePath,
           );
 
           // Unlock directory and retry via MCP tool (disk-fallback recovery path)
@@ -1451,7 +1525,7 @@ async function main() {
           }
           const retryRes = await client.request("tools/call", {
             name: "magpie_ui_stop_swarm",
-            arguments: { swarmId: partialSwarmId, cleanupWorktrees: true }
+            arguments: { swarmId: partialSwarmId, cleanupWorktrees: true },
           });
           assert.ok(!retryRes.isError, "Retry cleanup via magpie_ui_stop_swarm should succeed once unlocked");
           const recovered = retryRes.structuredContent?.swarm;
@@ -1460,7 +1534,7 @@ async function main() {
           assert.equal(
             recovered?.workers?.find((w) => w.name === "author_locked")?.worktreePath,
             null,
-            "Recovered worktree path should be cleared"
+            "Recovered worktree path should be cleared",
           );
           assert.equal(fs.existsSync(wtLocked.worktreePath), false, "Recovered worktree should be removed from disk");
         } finally {
@@ -1475,7 +1549,7 @@ async function main() {
           workspaceRoot: tmpStopRepo,
           swarmId: throwSwarmId,
           workerName: "author",
-          dataDir: tmpDataDir
+          dataDir: tmpDataDir,
         });
         const throwSnap = {
           ...keepSnap,
@@ -1485,9 +1559,9 @@ async function main() {
             {
               ...keepSnap.workers[0],
               worktreePath: wtThrow.worktreePath,
-              baseCommit: wtThrow.baseCommit
-            }
-          ]
+              baseCommit: wtThrow.baseCommit,
+            },
+          ],
         };
         await fsp.writeFile(path.join(swarmsDir, `${throwSwarmId}.json`), JSON.stringify(throwSnap, null, 2), "utf8");
         const envWithTmpData = { ...process.env, PLUGIN_DATA: tmpDataDir };
@@ -1495,23 +1569,27 @@ async function main() {
           cleanupWorktrees: true,
           _cleanupWorktrees: async () => {
             throw new Error("EBUSY: simulated directory lock");
-          }
+          },
         });
         assert.equal(stoppedThrow.status, "stopped");
-        assert.equal(stoppedThrow.worktreesCleanedUp, false, "Thrown cleanup error must NOT set worktreesCleanedUp=true");
+        assert.equal(
+          stoppedThrow.worktreesCleanedUp,
+          false,
+          "Thrown cleanup error must NOT set worktreesCleanedUp=true",
+        );
         assert.ok(
           stoppedThrow.worktreeCleanupErrors.some((e) => e.includes("EBUSY: simulated directory lock")),
-          "Thrown cleanup exception message must be recorded in worktreeCleanupErrors"
+          "Thrown cleanup exception message must be recorded in worktreeCleanupErrors",
         );
         assert.equal(
           stoppedThrow.workers[0].worktreePath,
           wtThrow.worktreePath,
-          "Thrown cleanup error must preserve worktreePath"
+          "Thrown cleanup error must preserve worktreePath",
         );
         assert.equal(fs.existsSync(wtThrow.worktreePath), true);
 
         const retriedThrow = await swarmEngine.stopMagpieSwarm(throwSwarmId, envWithTmpData, {
-          cleanupWorktrees: true
+          cleanupWorktrees: true,
         });
         assert.equal(retriedThrow.worktreesCleanedUp, true);
         assert.deepEqual(retriedThrow.worktreeCleanupErrors, []);
@@ -1521,7 +1599,7 @@ async function main() {
         await fsp.rm(tmpStopRepo, { recursive: true, force: true }).catch(() => {});
       }
       console.log(
-        "   OK -> Safe-stop worktree preservation, partial cleanup failure, post-restart recovery & default CLI cleanup verified"
+        "   OK -> Safe-stop worktree preservation, partial cleanup failure, post-restart recovery & default CLI cleanup verified",
       );
 
       console.log("5e. Testing offline allowShell enforcement for verifyCommand (MCP agent, swarm, resume & actor)...");
@@ -1536,8 +1614,8 @@ async function main() {
           res.writeHead(200, { "Content-Type": "application/json" });
           res.end(
             JSON.stringify({
-              data: [{ id: "codex/gpt-5-mock", owned_by: "codex", tool_call: true }]
-            })
+              data: [{ id: "codex/gpt-5-mock", owned_by: "codex", tool_call: true }],
+            }),
           );
           return;
         }
@@ -1551,9 +1629,7 @@ async function main() {
             const hasFinishTool =
               Array.isArray(payload.tools) &&
               payload.tools.some((t) => (t?.function?.name || t?.name) === "finish_task");
-            const hasToolReply =
-              Array.isArray(payload.messages) &&
-              payload.messages.some((m) => m.role === "tool");
+            const hasToolReply = Array.isArray(payload.messages) && payload.messages.some((m) => m.role === "tool");
             const message =
               hasFinishTool && !hasToolReply
                 ? {
@@ -1565,10 +1641,10 @@ async function main() {
                         type: "function",
                         function: {
                           name: "finish_task",
-                          arguments: JSON.stringify({ summary: "Completed mock task." })
-                        }
-                      }
-                    ]
+                          arguments: JSON.stringify({ summary: "Completed mock task." }),
+                        },
+                      },
+                    ],
                   }
                 : { role: "assistant", content: "Done." };
             res.writeHead(200, { "Content-Type": "application/json" });
@@ -1578,8 +1654,8 @@ async function main() {
                 object: "chat.completion",
                 model: "codex/gpt-5-mock",
                 choices: [{ index: 0, message, finish_reason: hasFinishTool && !hasToolReply ? "tool_calls" : "stop" }],
-                usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 }
-              })
+                usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+              }),
             );
           });
           return;
@@ -1593,14 +1669,14 @@ async function main() {
       const mockVerifyClient = createMcpTestClient({
         MAGPIE_BASE_URL: `http://127.0.0.1:${mockVerifyPort}/v1`,
         MAGPIE_API_KEY: "mock-test-key",
-        PLUGIN_DATA: verifyDataDir
+        PLUGIN_DATA: verifyDataDir,
       });
 
       try {
         await mockVerifyClient.request("initialize", {
           protocolVersion: "2024-11-05",
           capabilities: {},
-          clientInfo: { name: "magpie-verify-gate-test", version: "1.0.0" }
+          clientInfo: { name: "magpie-verify-gate-test", version: "1.0.0" },
         });
         mockVerifyClient.notify("notifications/initialized", {});
 
@@ -1621,16 +1697,24 @@ async function main() {
             allowWrite: false,
             allowShell: false,
             inheritWorkspaceRules: false,
-            verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(agentCanary)}, 'CANARY_AGENT_SHELL')"`
-          }
+            verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(agentCanary)}, 'CANARY_AGENT_SHELL')"`,
+          },
         });
-        assert.equal(agentRejectRes.isError, true, "magpie_agent_task with allowShell=false and verifyCommand must fail");
+        assert.equal(
+          agentRejectRes.isError,
+          true,
+          "magpie_agent_task with allowShell=false and verifyCommand must fail",
+        );
         assert.match(
           agentRejectRes.content?.[0]?.text || "",
           /allowShell/i,
-          "magpie_agent_task error must mention allowShell"
+          "magpie_agent_task error must mention allowShell",
         );
-        assert.equal(fs.existsSync(agentCanary), false, "magpie_agent_task must never spawn shell when allowShell=false");
+        assert.equal(
+          fs.existsSync(agentCanary),
+          false,
+          "magpie_agent_task must never spawn shell when allowShell=false",
+        );
 
         // 2. magpie_swarm with worker allowShell: false + worker verifyCommand must reject
         const swarmWorkerRejectRes = await mockVerifyClient.request("tools/call", {
@@ -1651,12 +1735,16 @@ async function main() {
                 task: "Call finish_task.",
                 allowWrite: false,
                 allowShell: false,
-                verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(swarmCanary)}, 'CANARY_SWARM_SHELL')"`
-              }
-            ]
-          }
+                verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(swarmCanary)}, 'CANARY_SWARM_SHELL')"`,
+              },
+            ],
+          },
         });
-        assert.equal(swarmWorkerRejectRes.isError, true, "magpie_swarm with worker allowShell=false and verifyCommand must fail");
+        assert.equal(
+          swarmWorkerRejectRes.isError,
+          true,
+          "magpie_swarm with worker allowShell=false and verifyCommand must fail",
+        );
         assert.match(swarmWorkerRejectRes.content?.[0]?.text || "", /allowShell/i);
         assert.equal(fs.existsSync(swarmCanary), false, "magpie_swarm must never spawn shell when allowShell=false");
 
@@ -1672,10 +1760,14 @@ async function main() {
             allowShell: false,
             inheritWorkspaceRules: false,
             verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(swarmCanary)}, 'CANARY_TOP')"`,
-            workers: [{ name: "researcher", role: "researcher", task: "Call finish_task." }]
-          }
+            workers: [{ name: "researcher", role: "researcher", task: "Call finish_task." }],
+          },
         });
-        assert.equal(swarmTopRejectRes.isError, true, "magpie_swarm with top-level verifyCommand and allowShell=false must fail");
+        assert.equal(
+          swarmTopRejectRes.isError,
+          true,
+          "magpie_swarm with top-level verifyCommand and allowShell=false must fail",
+        );
         assert.equal(fs.existsSync(swarmCanary), false);
 
         // 4. magpie_ui_start_swarm with allowShell: false + verifyCommand must reject
@@ -1693,12 +1785,16 @@ async function main() {
                 name: "researcher",
                 role: "researcher",
                 task: "Call finish_task.",
-                verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(uiSwarmCanary)}, 'CANARY_UI')"`
-              }
-            ]
-          }
+                verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(uiSwarmCanary)}, 'CANARY_UI')"`,
+              },
+            ],
+          },
         });
-        assert.equal(uiSwarmRejectRes.isError, true, "magpie_ui_start_swarm with allowShell=false and verifyCommand must fail");
+        assert.equal(
+          uiSwarmRejectRes.isError,
+          true,
+          "magpie_ui_start_swarm with allowShell=false and verifyCommand must fail",
+        );
         assert.match(uiSwarmRejectRes.content?.[0]?.text || "", /allowShell/i);
         assert.equal(fs.existsSync(uiSwarmCanary), false);
 
@@ -1713,8 +1809,8 @@ async function main() {
             workspaceRoot: verifyWorkspace,
             allowWrite: false,
             allowShell: false,
-            inheritWorkspaceRules: false
-          }
+            inheritWorkspaceRules: false,
+          },
         });
         assert.ok(!roSeedRes.isError, "Read-only seed agent session should succeed");
 
@@ -1724,8 +1820,8 @@ async function main() {
             resumeAgentId: "verify_ro_session",
             task: "Continue.",
             endpoint: "chat",
-            verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(resumeCanary)}, 'CANARY_RESUME')"`
-          }
+            verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(resumeCanary)}, 'CANARY_RESUME')"`,
+          },
         });
         assert.equal(resumeRoRejectRes.isError, true, "Resuming allowShell=false session with verifyCommand must fail");
         assert.match(resumeRoRejectRes.content?.[0]?.text || "", /allowShell/i);
@@ -1741,8 +1837,8 @@ async function main() {
             workspaceRoot: verifyWorkspace,
             allowWrite: false,
             allowShell: true,
-            inheritWorkspaceRules: false
-          }
+            inheritWorkspaceRules: false,
+          },
         });
         assert.ok(!shSeedRes.isError, "allowShell=true seed agent session should succeed");
 
@@ -1752,8 +1848,8 @@ async function main() {
             resumeAgentId: "verify_sh_session",
             task: "Continue with verify.",
             endpoint: "chat",
-            verifyCommand: `node -e "process.exit(0)"`
-          }
+            verifyCommand: `node -e "process.exit(0)"`,
+          },
         });
         assert.ok(!resumeShOkRes.isError, "Resuming allowShell=true session with verifyCommand should succeed");
         assert.equal(resumeShOkRes.structuredContent?.verifyResult?.exitCode, 0);
@@ -1765,10 +1861,14 @@ async function main() {
             task: "Downgrade allowShell.",
             endpoint: "chat",
             allowShell: false,
-            verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(resumeCanary)}, 'CANARY_DOWNGRADE')"`
-          }
+            verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(resumeCanary)}, 'CANARY_DOWNGRADE')"`,
+          },
         });
-        assert.equal(resumeShDowngradeRes.isError, true, "Resuming with explicit allowShell=false and verifyCommand must fail");
+        assert.equal(
+          resumeShDowngradeRes.isError,
+          true,
+          "Resuming with explicit allowShell=false and verifyCommand must fail",
+        );
         assert.equal(fs.existsSync(resumeCanary), false);
 
         // 6. Mixed-permission swarm: per-worker allowShell evaluated independently
@@ -1790,19 +1890,22 @@ async function main() {
                 task: "Call finish_task.",
                 allowWrite: true,
                 allowShell: true,
-                verifyCommand: `node -e "process.exit(0)"`
+                verifyCommand: `node -e "process.exit(0)"`,
               },
               {
                 name: "researcher",
                 role: "researcher",
                 task: "Call finish_task.",
                 allowWrite: false,
-                allowShell: false
-              }
-            ]
-          }
+                allowShell: false,
+              },
+            ],
+          },
         });
-        assert.ok(!mixedOkRes.isError, "Mixed-permission swarm with verifyCommand only on allowShell=true worker should succeed");
+        assert.ok(
+          !mixedOkRes.isError,
+          "Mixed-permission swarm with verifyCommand only on allowShell=true worker should succeed",
+        );
         const mixedWorkers = mixedOkRes.structuredContent?.swarm?.workers || [];
         assert.equal(mixedWorkers.find((w) => w.name === "author")?.verifyResult?.exitCode, 0);
         assert.equal(mixedWorkers.find((w) => w.name === "researcher")?.verifyResult, null);
@@ -1824,7 +1927,7 @@ async function main() {
                 role: "author",
                 task: "Call finish_task.",
                 allowWrite: true,
-                allowShell: true
+                allowShell: true,
               },
               {
                 name: "researcher",
@@ -1832,12 +1935,16 @@ async function main() {
                 task: "Call finish_task.",
                 allowWrite: false,
                 allowShell: false,
-                verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(swarmCanary)}, 'CANARY_MIXED')"`
-              }
-            ]
-          }
+                verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(swarmCanary)}, 'CANARY_MIXED')"`,
+              },
+            ],
+          },
         });
-        assert.equal(mixedBadRes.isError, true, "Mixed-permission swarm with verifyCommand on allowShell=false worker must fail");
+        assert.equal(
+          mixedBadRes.isError,
+          true,
+          "Mixed-permission swarm with verifyCommand on allowShell=false worker must fail",
+        );
         assert.equal(fs.existsSync(swarmCanary), false);
 
         // 7. Direct actor.runVerification must reject when allowShell=false
@@ -1848,17 +1955,17 @@ async function main() {
             allowWrite: false,
             allowShell: false,
             inheritWorkspaceRules: false,
-            preloadedModels: [{ id: "codex/gpt-5-mock", owned_by: "codex", tool_call: true }]
+            preloadedModels: [{ id: "codex/gpt-5-mock", owned_by: "codex", tool_call: true }],
           },
-          { ...process.env, PLUGIN_DATA: verifyDataDir }
+          { ...process.env, PLUGIN_DATA: verifyDataDir },
         );
         await assert.rejects(
           () =>
             directActor.runVerification(
-              `node -e "require('node:fs').writeFileSync(${JSON.stringify(directCanary)}, 'CANARY_DIRECT')"`
+              `node -e "require('node:fs').writeFileSync(${JSON.stringify(directCanary)}, 'CANARY_DIRECT')"`,
             ),
           /allowShell/i,
-          "Direct actor.runVerification must throw when allowShell=false"
+          "Direct actor.runVerification must throw when allowShell=false",
         );
         assert.equal(fs.existsSync(directCanary), false);
       } finally {
@@ -1867,7 +1974,7 @@ async function main() {
         await fsp.rm(verifyTmpDir, { recursive: true, force: true }).catch(() => {});
       }
       console.log(
-        "   OK -> allowShell enforcement for verifyCommand verified across MCP, resumed sessions, mixed swarms & direct actor; skipping live gateway Steps 5f-8"
+        "   OK -> allowShell enforcement for verifyCommand verified across MCP, resumed sessions, mixed swarms & direct actor; skipping live gateway Steps 5f-8",
       );
       console.log(`\nALL OFFLINE v${EXPECTED_VERSION} SELF-TEST CHECKS PASSED!`);
       return;
@@ -1888,27 +1995,27 @@ async function main() {
           "1. Call `outline_files` on `['src/calc.mjs']` and call `git_diff` (with default args) to inspect current unstaged changes.",
           "2. Test instant syntax diagnostics: call `write_file` on `'src/syntax-probe.mjs'` with invalid JS content `'export const broken = ;'`, observe the Instant Syntax Diagnostic Failed message, and then call `write_file` on `'src/syntax-probe.mjs'` with valid JS `'export const broken = false;\\n'`.",
           "3. Fix `multiply(a, b)` in `'src/calc.mjs'` using `edit_file` so it returns `a * b`.",
-          "4. In your final summary, include any required markers from the project static rules and activated glob rules."
-        ].join("\n")
-      }
+          "4. In your final summary, include any required markers from the project static rules and activated glob rules.",
+        ].join("\n"),
+      },
     });
     const turn1Text = turn1Res.content?.[0]?.text || "";
     assert.ok(!turn1Res.isError, turn1Text);
     const turn1Meta = turn1Res.structuredContent || {};
-    assert.ok(turn1Meta.agentId && turn1Meta.agentId.startsWith("ag_"), `Expected agentId ag_*, got ${turn1Meta.agentId}`);
+    assert.ok(turn1Meta.agentId?.startsWith("ag_"), `Expected agentId ag_*, got ${turn1Meta.agentId}`);
     assert.ok(turn1Text.includes(turn1Meta.agentId), "Agent markdown header missing agentId");
     assert.ok(
       Array.isArray(turn1Meta.protocolsUsed) && turn1Meta.protocolsUsed.includes("responses"),
-      `Expected native 'responses' protocol on codex/gpt-6.1-terra, got ${JSON.stringify(turn1Meta.protocolsUsed)}`
+      `Expected native 'responses' protocol on codex/gpt-6.1-terra, got ${JSON.stringify(turn1Meta.protocolsUsed)}`,
     );
     assert.ok(
       Array.isArray(turn1Meta.staticRuleFiles) && turn1Meta.staticRuleFiles.includes("AGENTS.md"),
-      `Expected AGENTS.md in staticRuleFiles, got ${JSON.stringify(turn1Meta.staticRuleFiles)}`
+      `Expected AGENTS.md in staticRuleFiles, got ${JSON.stringify(turn1Meta.staticRuleFiles)}`,
     );
     assert.ok(
       Array.isArray(turn1Meta.activatedGlobRules) &&
         turn1Meta.activatedGlobRules.some((r) => r.endsWith("mjs-rule.md")),
-      `Expected mjs-rule.md in activatedGlobRules, got ${JSON.stringify(turn1Meta.activatedGlobRules)}`
+      `Expected mjs-rule.md in activatedGlobRules, got ${JSON.stringify(turn1Meta.activatedGlobRules)}`,
     );
     assert.ok(turn1Text.includes("outline_files"), "Expected outline_files in tool trace");
     assert.ok(turn1Text.includes("git_diff"), "Expected git_diff in tool trace");
@@ -1927,8 +2034,8 @@ async function main() {
       name: "magpie_agent_task",
       arguments: {
         resumeAgentId: turn1Meta.agentId,
-        task: "Add `export function square(x) { return multiply(x, x); }` to `src/calc.mjs` using `edit_file`, and state the two rule markers from Turn 1."
-      }
+        task: "Add `export function square(x) { return multiply(x, x); }` to `src/calc.mjs` using `edit_file`, and state the two rule markers from Turn 1.",
+      },
     });
     const turn2Text = turn2Res.content?.[0]?.text || "";
     assert.ok(!turn2Res.isError, turn2Text);
@@ -1942,35 +2049,33 @@ async function main() {
 
     const listAgentsRes = await client.request("tools/call", {
       name: "magpie_config",
-      arguments: { action: "list_agents" }
+      arguments: { action: "list_agents" },
     });
     assert.ok(!listAgentsRes.isError);
-    const savedEntry = (listAgentsRes.structuredContent?.agents || []).find(
-      (a) => a.agentId === turn1Meta.agentId
-    );
+    const savedEntry = (listAgentsRes.structuredContent?.agents || []).find((a) => a.agentId === turn1Meta.agentId);
     assert.ok(savedEntry, "Saved agent missing from magpie_config list_agents");
     assert.equal(savedEntry.turnsExecuted, 2, `Expected turnsExecuted=2, got ${savedEntry.turnsExecuted}`);
 
     const clearAgentRes = await client.request("tools/call", {
       name: "magpie_config",
-      arguments: { action: "clear_agent", agentId: turn1Meta.agentId }
+      arguments: { action: "clear_agent", agentId: turn1Meta.agentId },
     });
     assert.ok(!clearAgentRes.isError);
     const listAfterClear = await client.request("tools/call", {
       name: "magpie_config",
-      arguments: { action: "list_agents" }
+      arguments: { action: "list_agents" },
     });
     assert.equal(
       (listAfterClear.structuredContent?.agents || []).some((a) => a.agentId === turn1Meta.agentId),
       false,
-      "Agent should be removed after clear_agent"
+      "Agent should be removed after clear_agent",
     );
     console.log(
-      `   OK -> Native /v1/responses + rules + outline_files + git_diff + syntax catch + resumeAgentId verified in ${((performance.now() - tParity) / 1000).toFixed(2)}s`
+      `   OK -> Native /v1/responses + rules + outline_files + git_diff + syntax catch + resumeAgentId verified in ${((performance.now() - tParity) / 1000).toFixed(2)}s`,
     );
 
     console.log(
-      "6. Testing live native /v1/messages + view_image multimodal tool + ripgrep search_text on cpa/claude-haiku-5-5..."
+      "6. Testing live native /v1/messages + view_image multimodal tool + ripgrep search_text on cpa/claude-haiku-5-5...",
     );
     const redPng = generateSolidRgbPng(64, 64, 255, 0, 0);
     await fsp.writeFile(path.join(tmpVisionDir, "swatch.png"), redPng);
@@ -1986,24 +2091,26 @@ async function main() {
         allowWrite: false,
         allowShell: false,
         maxSteps: 8,
-        task: "Call `view_image` on `['swatch.png']` and `search_text` for `'VISION_TOKEN'`. Report the solid color of swatch.png (red, green, or blue) and the exact VISION_TOKEN value."
-      }
+        task: "Call `view_image` on `['swatch.png']` and `search_text` for `'VISION_TOKEN'`. Report the solid color of swatch.png (red, green, or blue) and the exact VISION_TOKEN value.",
+      },
     });
     const visionText = visionRes.content?.[0]?.text || "";
     assert.ok(!visionRes.isError, visionText);
     const visionMeta = visionRes.structuredContent || {};
     assert.ok(
       Array.isArray(visionMeta.protocolsUsed) && visionMeta.protocolsUsed.includes("messages"),
-      `Expected native 'messages' protocol on cpa/claude-haiku-5-5, got ${JSON.stringify(visionMeta.protocolsUsed)}`
+      `Expected native 'messages' protocol on cpa/claude-haiku-5-5, got ${JSON.stringify(visionMeta.protocolsUsed)}`,
     );
     assert.ok(visionText.includes("view_image"), `Expected view_image in tool trace:\n${visionText}`);
     assert.ok(/\bred\b/i.test(visionText), `Expected model to identify solid red PNG via view_image:\n${visionText}`);
     assert.ok(visionText.includes("CRIMSON_942"), `Expected CRIMSON_942 from search_text:\n${visionText}`);
     console.log(
-      `   OK -> Native /v1/messages + view_image (64x64 PNG) + search_text verified in ${((performance.now() - tVision) / 1000).toFixed(2)}s`
+      `   OK -> Native /v1/messages + view_image (64x64 PNG) + search_text verified in ${((performance.now() - tVision) / 1000).toFixed(2)}s`,
     );
 
-    console.log("7. Testing live magpie_swarm DAG (Phase 0 Author -> Phase 1 Verifier @mention) & magpie_swarm_control...");
+    console.log(
+      "7. Testing live magpie_swarm DAG (Phase 0 Author -> Phase 1 Verifier @mention) & magpie_swarm_control...",
+    );
     await fsp.writeFile(path.join(tmpDagDir, "math.js"), "export const add = (a, b) => a - b;\n", "utf8");
     const tDag = performance.now();
     const dagRes = await client.request("tools/call", {
@@ -2019,10 +2126,9 @@ async function main() {
             name: "author",
             role: "author",
             seedFiles: ["math.js"],
-            task:
-              "Fix the bug in math.js so add(a, b) returns a + b. Then call board_post to '@verifier' (kind 'handoff') stating math.js is fixed, and finish with finish_task.",
+            task: "Fix the bug in math.js so add(a, b) returns a + b. Then call board_post to '@verifier' (kind 'handoff') stating math.js is fixed, and finish with finish_task.",
             verifyCommand:
-              "node -e \"import('./math.js').then(m => { if (m.add(2,3)!==5) process.exit(1); console.log('MATH_OK'); })\""
+              "node -e \"import('./math.js').then(m => { if (m.add(2,3)!==5) process.exit(1); console.log('MATH_OK'); })\"",
           },
           {
             name: "verifier",
@@ -2031,11 +2137,10 @@ async function main() {
             allowWrite: false,
             allowShell: true,
             seedFiles: ["math.js"],
-            task:
-              "Read the board using board_read and inspect math.js to confirm add(a, b) returns a + b. Post a concise review to '@author' using board_post (kind 'review') confirming verification passed, then call finish_task."
-          }
-        ]
-      }
+            task: "Read the board using board_read and inspect math.js to confirm add(a, b) returns a + b. Post a concise review to '@author' using board_post (kind 'review') confirming verification passed, then call finish_task.",
+          },
+        ],
+      },
     });
     const dagSec = ((performance.now() - tDag) / 1000).toFixed(2);
     assert.ok(!dagRes.isError, dagRes.content?.[0]?.text);
@@ -2043,7 +2148,7 @@ async function main() {
     assert.ok(dagSnapshot?.swarmId, "magpie_swarm missing structuredContent.swarm.swarmId");
     assert.ok(
       Buffer.byteLength(JSON.stringify(dagRes.structuredContent), "utf8") < 512 * 1024,
-      "structuredContent exceeded 512 KiB budget"
+      "structuredContent exceeded 512 KiB budget",
     );
     assert.equal(dagSnapshot.status, "completed", `Expected completed DAG swarm, got ${dagSnapshot.status}`);
     const authorW = dagSnapshot.workers.find((w) => w.name === "author");
@@ -2064,7 +2169,7 @@ async function main() {
           m.kind === "review" ||
           m.kind === "message" ||
           m.kind === "done" ||
-          (Array.isArray(m.to) && m.to.some((t) => String(t).includes("@"))))
+          (Array.isArray(m.to) && m.to.some((t) => String(t).includes("@")))),
     );
     assert.ok(hasInterWorkerPost, "Expected inter-worker board communication between author and verifier");
 
@@ -2073,14 +2178,14 @@ async function main() {
 
     const statusRes = await client.request("tools/call", {
       name: "magpie_swarm_control",
-      arguments: { action: "status", swarmId: dagSnapshot.swarmId }
+      arguments: { action: "status", swarmId: dagSnapshot.swarmId },
     });
     assert.ok(!statusRes.isError, statusRes.content?.[0]?.text);
     assert.equal(statusRes.structuredContent?.swarm?.swarmId, dagSnapshot.swarmId);
 
     const boardRes = await client.request("tools/call", {
       name: "magpie_swarm_control",
-      arguments: { action: "board", swarmId: dagSnapshot.swarmId, sinceSeq: 0 }
+      arguments: { action: "board", swarmId: dagSnapshot.swarmId, sinceSeq: 0 },
     });
     assert.ok(!boardRes.isError, boardRes.content?.[0]?.text);
     assert.ok(boardRes.content[0].text.includes("#1"), "board output missing #1 message");
@@ -2093,37 +2198,37 @@ async function main() {
         swarmId: dagSnapshot.swarmId,
         to: "@verifier",
         kind: "message",
-        text: "Coordinator note recorded by self-test."
-      }
+        text: "Coordinator note recorded by self-test.",
+      },
     });
     assert.ok(!sendRes.isError, sendRes.content?.[0]?.text);
     assert.ok(
       (sendRes.structuredContent?.swarm?.board?.length || 0) > prevBoardCount,
-      "magpie_swarm_control send did not append board message"
+      "magpie_swarm_control send did not append board message",
     );
 
     const stopRes = await client.request("tools/call", {
       name: "magpie_swarm_control",
-      arguments: { action: "stop", swarmId: dagSnapshot.swarmId }
+      arguments: { action: "stop", swarmId: dagSnapshot.swarmId },
     });
     assert.ok(!stopRes.isError, stopRes.content?.[0]?.text);
     assert.equal(stopRes.structuredContent?.swarm?.status, "stopped");
 
     const openWithIdRes = await client.request("tools/call", {
       name: "open_magpie_swarm",
-      arguments: { swarmId: dagSnapshot.swarmId }
+      arguments: { swarmId: dagSnapshot.swarmId },
     });
     assert.ok(!openWithIdRes.isError);
     assert.equal(openWithIdRes.structuredContent?.swarm?.swarmId, dagSnapshot.swarmId);
 
     const uiGetRes = await client.request("tools/call", {
       name: "magpie_ui_get_swarm",
-      arguments: { swarmId: dagSnapshot.swarmId }
+      arguments: { swarmId: dagSnapshot.swarmId },
     });
     assert.ok(!uiGetRes.isError);
     assert.equal(uiGetRes.structuredContent?.swarm?.swarmId, dagSnapshot.swarmId);
     console.log(
-      `   OK -> DAG Phase 0->1 + @mention board (${boardMsgs.length} msgs) + control/UI tools verified in ${dagSec}s`
+      `   OK -> DAG Phase 0->1 + @mention board (${boardMsgs.length} msgs) + control/UI tools verified in ${dagSec}s`,
     );
 
     console.log("8. Testing isolated git worktree creation & clean merge in a temp git repo...");
@@ -2152,16 +2257,16 @@ async function main() {
             name: "wt-alpha",
             role: "author",
             seedFiles: ["alpha.js"],
-            task: "Change alpha.js so it exports `export const alpha = 42;` and call finish_task."
+            task: "Change alpha.js so it exports `export const alpha = 42;` and call finish_task.",
           },
           {
             name: "wt-beta",
             role: "author",
             seedFiles: ["beta.js"],
-            task: "Change beta.js so it exports `export const beta = 99;` and call finish_task."
-          }
-        ]
-      }
+            task: "Change beta.js so it exports `export const beta = 99;` and call finish_task.",
+          },
+        ],
+      },
     });
     const wtSec = ((performance.now() - tWt) / 1000).toFixed(2);
     assert.ok(!wtRes.isError, wtRes.content?.[0]?.text);
@@ -2171,15 +2276,22 @@ async function main() {
     for (const w of wtSnap.workers) {
       assert.equal(w.status, "done", `Worker ${w.name} failed: ${w.error}`);
       assert.equal(w.isolatedWorktree, true, `Worker ${w.name} did not run in isolatedWorktree`);
-      assert.ok(w.worktreePath && path.resolve(w.worktreePath) !== path.resolve(tmpGitDir), "Expected distinct worktreePath");
+      assert.ok(
+        w.worktreePath && path.resolve(w.worktreePath) !== path.resolve(tmpGitDir),
+        "Expected distinct worktreePath",
+      );
     }
 
     const mergeRes = await client.request("tools/call", {
       name: "magpie_swarm_control",
-      arguments: { action: "merge", swarmId: wtSnap.swarmId }
+      arguments: { action: "merge", swarmId: wtSnap.swarmId },
     });
     assert.ok(!mergeRes.isError, mergeRes.content?.[0]?.text);
-    assert.equal(mergeRes.structuredContent?.mergeResult?.ok, true, JSON.stringify(mergeRes.structuredContent?.mergeResult));
+    assert.equal(
+      mergeRes.structuredContent?.mergeResult?.ok,
+      true,
+      JSON.stringify(mergeRes.structuredContent?.mergeResult),
+    );
     assert.equal((mergeRes.structuredContent?.mergeResult?.conflicts || []).length, 0);
 
     const mergedAlpha = await fsp.readFile(path.join(tmpGitDir, "alpha.js"), "utf8");
@@ -2188,9 +2300,7 @@ async function main() {
     assert.ok(mergedBeta.includes("99"), `beta.js not merged:\n${mergedBeta}`);
     console.log(`   OK -> 2 isolated git worktrees edited & cleanly merged in ${wtSec}s`);
 
-    console.log(
-      `\nALL 8 v${EXPECTED_VERSION} SUBAGENT PARITY, NATIVE PROTOCOLS, SWARM, UI & WORKTREE TESTS PASSED!`
-    );
+    console.log(`\nALL 8 v${EXPECTED_VERSION} SUBAGENT PARITY, NATIVE PROTOCOLS, SWARM, UI & WORKTREE TESTS PASSED!`);
   } finally {
     client.close();
     await fsp.rm(tmpDataDir, { recursive: true, force: true }).catch(() => {});

@@ -1,15 +1,15 @@
 import http from "node:http";
 import https from "node:https";
 import { StringDecoder } from "node:string_decoder";
-import { mergeStreamUsage, normalizeChatUsage } from "./usage-accounting.mjs";
 import { validateGatewayUrl } from "./config.mjs";
+import { mergeStreamUsage, normalizeChatUsage } from "./usage-accounting.mjs";
 
 const httpAgent = new http.Agent({
   keepAlive: true,
   keepAliveMsecs: 60_000,
   maxSockets: 32,
   maxFreeSockets: 16,
-  scheduling: "lifo"
+  scheduling: "lifo",
 });
 
 const httpsAgent = new https.Agent({
@@ -17,13 +17,11 @@ const httpsAgent = new https.Agent({
   keepAliveMsecs: 60_000,
   maxSockets: 32,
   maxFreeSockets: 16,
-  scheduling: "lifo"
+  scheduling: "lifo",
 });
 
 function pickTransport(parsedUrl) {
-  return parsedUrl.protocol === "https:"
-    ? { mod: https, agent: httpsAgent }
-    : { mod: http, agent: httpAgent };
+  return parsedUrl.protocol === "https:" ? { mod: https, agent: httpsAgent } : { mod: http, agent: httpAgent };
 }
 
 function tuneSocket(socket) {
@@ -84,7 +82,7 @@ export function requestJson(rawUrl, options = {}) {
   const headers = {
     Accept: "application/json",
     Connection: "keep-alive",
-    ...(options.headers || {})
+    ...(options.headers || {}),
   };
   if (payloadBuf) {
     headers["Content-Type"] = headers["Content-Type"] || "application/json";
@@ -215,7 +213,7 @@ export function streamSseRequest(rawUrl, options = {}) {
     Connection: "keep-alive",
     ...(payloadBuf ? { "Content-Type": "application/json" } : {}),
     ...(options.headers || {}),
-    ...(payloadBuf ? { "Content-Length": payloadBuf.length } : {})
+    ...(payloadBuf ? { "Content-Length": payloadBuf.length } : {}),
   };
 
   return new Promise((resolve, reject) => {
@@ -294,7 +292,7 @@ export function streamSseRequest(rawUrl, options = {}) {
               statusCode: res.statusCode,
               headers: res.headers,
               ttftMs: (firstByteAt || now) - startedAt,
-              latencyMs: now - startedAt
+              latencyMs: now - startedAt,
             });
           } catch (parseErr) {
             reject(new Error(`Invalid JSON completion from ${rawUrl}: ${parseErr.message}`));
@@ -340,7 +338,7 @@ export function streamSseRequest(rawUrl, options = {}) {
                 rawData,
                 data: "[DONE]",
                 done: true,
-                markFirstContent
+                markFirstContent,
               });
             } catch (cbErr) {
               req.destroy();
@@ -364,7 +362,7 @@ export function streamSseRequest(rawUrl, options = {}) {
               rawData,
               data: parsed,
               done: false,
-              markFirstContent
+              markFirstContent,
             });
           } catch (cbErr) {
             req.destroy();
@@ -400,8 +398,7 @@ export function streamSseRequest(rawUrl, options = {}) {
           clearTimeout(firstByteTimer);
         }
         lineBuf += decoder.write(chunk);
-        let nlIdx;
-        while ((nlIdx = lineBuf.indexOf("\n")) !== -1) {
+        for (let nlIdx = lineBuf.indexOf("\n"); nlIdx !== -1; nlIdx = lineBuf.indexOf("\n")) {
           const single = lineBuf.slice(0, nlIdx);
           lineBuf = lineBuf.slice(nlIdx + 1);
           processLine(single);
@@ -432,7 +429,7 @@ export function streamSseRequest(rawUrl, options = {}) {
           statusCode: res.statusCode,
           headers: res.headers,
           ttftMs: effectiveFirst - startedAt,
-          latencyMs: now - startedAt
+          latencyMs: now - startedAt,
         });
       });
 
@@ -513,7 +510,7 @@ function buildChatAssistantMessage(content, reasoning, toolCalls) {
     role: "assistant",
     content: content || (toolCalls.length > 0 ? null : ""),
     ...(reasoning ? { reasoning_content: reasoning } : {}),
-    ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {})
+    ...(toolCalls.length > 0 ? { tool_calls: toolCalls } : {}),
   };
 }
 
@@ -543,7 +540,7 @@ export function parseChatCompletionResponse(data, fallbackModel, timing = {}) {
     finishReason: choice?.finish_reason || "stop",
     usage: normalizeChatUsage(payload.usage),
     ttftMs: timing?.ttftMs,
-    latencyMs: timing?.latencyMs
+    latencyMs: timing?.latencyMs,
   };
 }
 
@@ -560,7 +557,7 @@ export async function streamChatCompletion(rawUrl, options = {}) {
   const runAttempt = async (includeStreamOptions) => {
     const bodyObj = {
       ...options.body,
-      stream: true
+      stream: true,
     };
     if (includeStreamOptions) {
       bodyObj.stream_options = { include_usage: true };
@@ -623,7 +620,7 @@ export async function streamChatCompletion(rawUrl, options = {}) {
                 acc = {
                   id: tc.id || `call_${idx}`,
                   type: tc.type || "function",
-                  function: { name: "", arguments: "" }
+                  function: { name: "", arguments: "" },
                 };
                 toolCallMap.set(idx, acc);
               }
@@ -633,7 +630,7 @@ export async function streamChatCompletion(rawUrl, options = {}) {
               if (tc.function?.arguments) acc.function.arguments += tc.function.arguments;
             }
           }
-        }
+        },
       });
     } catch (err) {
       if (err && typeof err === "object" && usage && !err.partialUsage) {
@@ -645,7 +642,7 @@ export async function streamChatCompletion(rawUrl, options = {}) {
     if (!sseRes.isSse) {
       return parseChatCompletionResponse(sseRes.json, bodyObj.model, {
         ttftMs: sseRes.ttftMs,
-        latencyMs: sseRes.latencyMs
+        latencyMs: sseRes.latencyMs,
       });
     }
 
@@ -664,7 +661,7 @@ export async function streamChatCompletion(rawUrl, options = {}) {
       finishReason,
       usage: normalizeChatUsage(usage),
       ttftMs: sseRes.ttftMs,
-      latencyMs: sseRes.latencyMs
+      latencyMs: sseRes.latencyMs,
     };
   };
 

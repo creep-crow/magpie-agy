@@ -12,18 +12,14 @@ import {
   getMagpieSwarmDeltaSnapshot,
   getMagpieSwarmLiveMeta,
   listMagpieSwarms,
-  stopMagpieSwarm
+  stopMagpieSwarm,
 } from "./swarm-engine.mjs";
 
 const execFileAsync = promisify(execFile);
 const SCRIPTS_DIR = path.dirname(fileURLToPath(import.meta.url));
 
-const {
-  DEFAULT_PROGRESS_PERSIST_INTERVAL_MS,
-  activeSwarms,
-  finalizeSwarmIfIdle,
-  schedulePersist
-} = _swarmPersistInternals;
+const { DEFAULT_PROGRESS_PERSIST_INTERVAL_MS, activeSwarms, finalizeSwarmIfIdle, schedulePersist } =
+  _swarmPersistInternals;
 
 async function withTempEnv(fn) {
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-throttle-test-"));
@@ -73,8 +69,8 @@ function createMockRuntime({ tmpDir, env, swarmId, persistThrottleMs = 200, work
       lastSummary: "",
       error: null,
       inbox: [],
-      queuedInScheduler: false
-    }
+      queuedInScheduler: false,
+    },
   ];
   return {
     swarmId,
@@ -96,8 +92,8 @@ function createMockRuntime({ tmpDir, env, swarmId, persistThrottleMs = 200, work
         from: "coordinator",
         to: ["@all"],
         kind: "brief",
-        text: "Initial brief"
-      }
+        text: "Initial brief",
+      },
     ],
     workers: workerList,
     workerMap: new Map(workerList.map((w) => [w.name, w])),
@@ -117,7 +113,7 @@ function createMockRuntime({ tmpDir, env, swarmId, persistThrottleMs = 200, work
     _persistInFlight: null,
     _persistTimer: null,
     _lastPersistAtMs: 0,
-    _lastIndexedSummary: null
+    _lastIndexedSummary: null,
   };
 }
 
@@ -139,7 +135,7 @@ function trackDiskWrites(swarmId) {
     counts,
     restore() {
       fsp.writeFile = origWriteFile;
-    }
+    },
   };
 }
 
@@ -186,12 +182,12 @@ describe("Swarm progress persistence throttling and unchanged index write skippi
 
           assert.ok(
             tracker.counts.snapshotWrites >= 1 && tracker.counts.snapshotWrites <= 2,
-            `Expected 1..2 coalesced snapshot writes, got ${tracker.counts.snapshotWrites}`
+            `Expected 1..2 coalesced snapshot writes, got ${tracker.counts.snapshotWrites}`,
           );
           assert.equal(
             tracker.counts.indexWrites,
             0,
-            `Expected 0 redundant .swarms-index.json writes during progress burst, got ${tracker.counts.indexWrites}`
+            `Expected 0 redundant .swarms-index.json writes during progress burst, got ${tracker.counts.indexWrites}`,
           );
 
           // Verify latest progress actually landed on disk in <swarmId>.json
@@ -294,7 +290,7 @@ describe("Swarm progress persistence throttling and unchanged index write skippi
             from: "w1",
             to: ["@all"],
             kind: "message",
-            text: "Progress update"
+            text: "Progress update",
           });
           await schedulePersist(runtime);
           assert.equal(tracker.counts.indexWrites, 1, "boardCount change must upsert index");
@@ -309,9 +305,7 @@ describe("Swarm progress persistence throttling and unchanged index write skippi
           await schedulePersist(runtime, { throttled: true, minIntervalMs: 0 });
           assert.equal(tracker.counts.indexWrites, 3, "status change must upsert index");
 
-          const idxData = JSON.parse(
-            await fsp.readFile(getMetadataIndexPath(path.join(tmpDir, "swarms")), "utf8")
-          );
+          const idxData = JSON.parse(await fsp.readFile(getMetadataIndexPath(path.join(tmpDir, "swarms")), "utf8"));
           const entry = idxData.entries[`${swarmId}.json`];
           assert.equal(entry.boardCount, 2);
           assert.equal(entry.doneCount, 1);
@@ -343,9 +337,7 @@ describe("Swarm progress persistence throttling and unchanged index write skippi
         assert.notEqual(runtime.updatedAt, initialUpdatedAt);
 
         // Index on disk still has initialUpdatedAt (skipped rewrite)
-        const idxData = JSON.parse(
-          await fsp.readFile(getMetadataIndexPath(path.join(tmpDir, "swarms")), "utf8")
-        );
+        const idxData = JSON.parse(await fsp.readFile(getMetadataIndexPath(path.join(tmpDir, "swarms")), "utf8"));
         assert.equal(idxData.entries[`${swarmId}.json`].updatedAt, initialUpdatedAt);
 
         // listMagpieSwarms overlays live state from activeSwarms
@@ -381,9 +373,9 @@ describe("Swarm progress persistence throttling and unchanged index write skippi
             updatedAt: ts,
             workspaceRoot: tmpDir,
             board: [],
-            workers: [{ name: "w1", status: "done" }]
+            workers: [{ name: "w1", status: "done" }],
           }),
-          "utf8"
+          "utf8",
         );
       }
       await listMagpieSwarms(env);
@@ -423,7 +415,7 @@ describe("Swarm progress persistence throttling and unchanged index write skippi
         console.log(JSON.stringify({ list, filesRead }));
       `;
       const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", script], {
-        env
+        env,
       });
       const { list, filesRead } = JSON.parse(stdout.trim());
 
@@ -436,7 +428,7 @@ describe("Swarm progress persistence throttling and unchanged index write skippi
       for (let i = 0; i < 5; i++) {
         assert.ok(
           !filesRead.includes(`swarm_hist_${i}.json`),
-          `Expected unchanged swarm_hist_${i}.json NOT to be read, got reads: ${filesRead.join(", ")}`
+          `Expected unchanged swarm_hist_${i}.json NOT to be read, got reads: ${filesRead.join(", ")}`,
         );
       }
 

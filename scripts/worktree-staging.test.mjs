@@ -7,19 +7,19 @@ import os from "node:os";
 import path from "node:path";
 import test from "node:test";
 import {
-  cleanupSwarmWorktrees,
-  createWorkerWorktree,
-  mergeSwarmWorktrees,
-  snapshotWorkerWorktree
-} from "./worktree-manager.mjs";
-import {
   _swarmPersistInternals,
   getMagpieSwarmSnapshot,
   mergeMagpieSwarmWorktrees,
   retryFailedWorkers,
   startMagpieSwarm,
-  stopMagpieSwarm
+  stopMagpieSwarm,
 } from "./swarm-engine.mjs";
+import {
+  cleanupSwarmWorktrees,
+  createWorkerWorktree,
+  mergeSwarmWorktrees,
+  snapshotWorkerWorktree,
+} from "./worktree-manager.mjs";
 
 function runGitSync(args, cwd) {
   const res = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
@@ -58,14 +58,14 @@ function makeToolCallResponse(toolCalls) {
             type: "function",
             function: {
               name: tc.name,
-              arguments: JSON.stringify(tc.arguments || {})
-            }
-          }))
+              arguments: JSON.stringify(tc.arguments || {}),
+            },
+          })),
         },
-        finish_reason: "tool_calls"
-      }
+        finish_reason: "tool_calls",
+      },
     ],
-    usage: { prompt_tokens: 12, completion_tokens: 8 }
+    usage: { prompt_tokens: 12, completion_tokens: 8 },
   };
 }
 
@@ -116,7 +116,7 @@ async function startScriptedGateway(handler) {
     close: async () => {
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
-    }
+    },
   };
 }
 
@@ -135,27 +135,23 @@ test("Probe P6: isolated producer stages artifact.txt into read-only downstream 
         return makeToolCallResponse([
           {
             name: "write_file",
-            arguments: { path: "artifact.txt", content: "produced-by-isolated-worker\n" }
-          }
+            arguments: { path: "artifact.txt", content: "produced-by-isolated-worker\n" },
+          },
         ]);
       }
-      return makeToolCallResponse([
-        { name: "finish_task", arguments: { summary: "Created artifact.txt" } }
-      ]);
+      return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Created artifact.txt" } }]);
     }
 
     if (workerName === "consumer") {
       if (step === 1) {
         const userMsg = messages.find((m) => m.role === "user");
         consumerPrompts.push(String(userMsg?.content || ""));
-        return makeToolCallResponse([
-          { name: "read_file", arguments: { path: "artifact.txt" } }
-        ]);
+        return makeToolCallResponse([{ name: "read_file", arguments: { path: "artifact.txt" } }]);
       }
       const lastTool = [...messages].reverse().find((m) => m.role === "tool");
       consumerToolResults.push(String(lastTool?.content || ""));
       return makeToolCallResponse([
-        { name: "finish_task", arguments: { summary: `Read artifact: ${String(lastTool?.content || "").trim()}` } }
+        { name: "finish_task", arguments: { summary: `Read artifact: ${String(lastTool?.content || "").trim()}` } },
       ]);
     }
 
@@ -177,18 +173,18 @@ test("Probe P6: isolated producer stages artifact.txt into read-only downstream 
             name: "producer",
             role: "author",
             allowWrite: true,
-            task: "Create artifact.txt"
+            task: "Create artifact.txt",
           },
           {
             name: "consumer",
             role: "verifier",
             allowWrite: false,
             dependsOn: ["producer"],
-            task: "Read artifact.txt created by producer"
-          }
-        ]
+            task: "Read artifact.txt created by producer",
+          },
+        ],
       },
-      { ...process.env, PLUGIN_DATA: dataDir }
+      { ...process.env, PLUGIN_DATA: dataDir },
     );
 
     assert.equal(res.snapshot.status, "completed");
@@ -200,7 +196,7 @@ test("Probe P6: isolated producer stages artifact.txt into read-only downstream 
     assert.equal(consumerPrompts.length, 1);
     assert.ok(
       consumerPrompts[0].includes("artifact.txt"),
-      `Expected consumer prelisted workspace files to include artifact.txt, got:\n${consumerPrompts[0]}`
+      `Expected consumer prelisted workspace files to include artifact.txt, got:\n${consumerPrompts[0]}`,
     );
     assert.equal(consumerToolResults.length, 1);
     assert.equal(consumerToolResults[0].includes("ENOENT"), false);
@@ -241,20 +237,18 @@ test("Diamond DAG: parallel disjoint upstream writers stage cleanly into downstr
         return makeToolCallResponse([
           {
             name: "write_file",
-            arguments: { path: `${workerName}.txt`, content: `from-${workerName}\n` }
-          }
+            arguments: { path: `${workerName}.txt`, content: `from-${workerName}\n` },
+          },
         ]);
       }
-      return makeToolCallResponse([
-        { name: "finish_task", arguments: { summary: `Wrote ${workerName}.txt` } }
-      ]);
+      return makeToolCallResponse([{ name: "finish_task", arguments: { summary: `Wrote ${workerName}.txt` } }]);
     }
 
     if (workerName === "integrator") {
       if (step === 1) {
         return makeToolCallResponse([
           { name: "read_file", arguments: { path: "left.txt" } },
-          { name: "read_file", arguments: { path: "right.txt" } }
+          { name: "read_file", arguments: { path: "right.txt" } },
         ]);
       }
       if (step === 2) {
@@ -263,13 +257,11 @@ test("Diamond DAG: parallel disjoint upstream writers stage cleanly into downstr
         return makeToolCallResponse([
           {
             name: "write_file",
-            arguments: { path: "combined.txt", content: "left+right\n" }
-          }
+            arguments: { path: "combined.txt", content: "left+right\n" },
+          },
         ]);
       }
-      return makeToolCallResponse([
-        { name: "finish_task", arguments: { summary: "Integrated left and right" } }
-      ]);
+      return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Integrated left and right" } }]);
     }
 
     return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Done" } }]);
@@ -290,16 +282,26 @@ test("Diamond DAG: parallel disjoint upstream writers stage cleanly into downstr
         workers: [
           { name: "left", task: "Write left.txt" },
           { name: "right", task: "Write right.txt" },
-          { name: "integrator", dependsOn: ["left", "right"], task: "Read left.txt and right.txt and write combined.txt" }
-        ]
+          {
+            name: "integrator",
+            dependsOn: ["left", "right"],
+            task: "Read left.txt and right.txt and write combined.txt",
+          },
+        ],
       },
-      { ...process.env, PLUGIN_DATA: dataDir }
+      { ...process.env, PLUGIN_DATA: dataDir },
     );
 
     assert.equal(res.snapshot.status, "completed");
     assert.equal(phase0Peak, 2, "Expected independent Phase 0 branches left and right to run in parallel");
-    assert.ok(integratorReads.some((t) => t.includes("from-left")), "Integrator must read left.txt");
-    assert.ok(integratorReads.some((t) => t.includes("from-right")), "Integrator must read right.txt");
+    assert.ok(
+      integratorReads.some((t) => t.includes("from-left")),
+      "Integrator must read left.txt",
+    );
+    assert.ok(
+      integratorReads.some((t) => t.includes("from-right")),
+      "Integrator must read right.txt",
+    );
     assert.equal(res.snapshot.worktreeMergeSummary?.ok, true);
     assert.deepEqual(res.snapshot.worktreeMergeSummary?.conflicts, []);
     assert.deepEqual(res.snapshot.worktreeMergeSummary?.filesApplied, ["combined.txt", "left.txt", "right.txt"]);
@@ -329,12 +331,12 @@ test("Diamond DAG: conflicting edits to the same file fail downstream worker wit
         return makeToolCallResponse([
           {
             name: "write_file",
-            arguments: { path: "shared.txt", content: `edited-by-${workerName}\n` }
-          }
+            arguments: { path: "shared.txt", content: `edited-by-${workerName}\n` },
+          },
         ]);
       }
       return makeToolCallResponse([
-        { name: "finish_task", arguments: { summary: `Edited shared.txt as ${workerName}` } }
+        { name: "finish_task", arguments: { summary: `Edited shared.txt as ${workerName}` } },
       ]);
     }
 
@@ -362,10 +364,10 @@ test("Diamond DAG: conflicting edits to the same file fail downstream worker wit
           { name: "left", task: "Edit shared.txt" },
           { name: "right", task: "Edit shared.txt" },
           { name: "integrator", dependsOn: ["left", "right"], task: "Integrate shared.txt" },
-          { name: "finalizer", dependsOn: ["integrator"], task: "Finalize after integrator" }
-        ]
+          { name: "finalizer", dependsOn: ["integrator"], task: "Finalize after integrator" },
+        ],
       },
-      { ...process.env, PLUGIN_DATA: dataDir }
+      { ...process.env, PLUGIN_DATA: dataDir },
     );
 
     for (const w of res.snapshot.workers) {
@@ -380,7 +382,7 @@ test("Diamond DAG: conflicting edits to the same file fail downstream worker wit
     assert.match(integrator?.error || "", /shared\.txt/i);
     assert.match(integrator?.error || "", /worker-overlap/i);
     assert.deepEqual(integrator?.stagingConflicts, [
-      { file: "shared.txt", reason: "worker-overlap", workers: ["left", "right"] }
+      { file: "shared.txt", reason: "worker-overlap", workers: ["left", "right"] },
     ]);
 
     const finalizer = res.snapshot.workers.find((w) => w.name === "finalizer");
@@ -413,34 +415,30 @@ test("Two-stage writer chain: downstream edits and deletions supersede upstream 
       if (step === 1) {
         return makeToolCallResponse([
           { name: "write_file", arguments: { path: "doc.txt", content: "v1-generated\n" } },
-          { name: "write_file", arguments: { path: "ephemeral.txt", content: "temporary\n" } }
+          { name: "write_file", arguments: { path: "ephemeral.txt", content: "temporary\n" } },
         ]);
       }
       return makeToolCallResponse([
-        { name: "finish_task", arguments: { summary: "Generated doc.txt and ephemeral.txt" } }
+        { name: "finish_task", arguments: { summary: "Generated doc.txt and ephemeral.txt" } },
       ]);
     }
 
     if (workerName === "refiner") {
       if (step === 1) {
-        return makeToolCallResponse([
-          { name: "read_file", arguments: { path: "doc.txt" } }
-        ]);
+        return makeToolCallResponse([{ name: "read_file", arguments: { path: "doc.txt" } }]);
       }
       if (step === 2) {
         const lastTool = [...messages].reverse().find((m) => m.role === "tool");
         refinerSawV1 = String(lastTool?.content || "").includes("v1-generated");
         const removeEphemeralCmd =
-          process.platform === "win32"
-            ? "Remove-Item -LiteralPath ./ephemeral.txt -Force"
-            : "rm -f ephemeral.txt";
+          process.platform === "win32" ? "Remove-Item -LiteralPath ./ephemeral.txt -Force" : "rm -f ephemeral.txt";
         return makeToolCallResponse([
           { name: "write_file", arguments: { path: "doc.txt", content: "v2-refined\n" } },
-          { name: "run_command", arguments: { command: removeEphemeralCmd } }
+          { name: "run_command", arguments: { command: removeEphemeralCmd } },
         ]);
       }
       return makeToolCallResponse([
-        { name: "finish_task", arguments: { summary: "Refined doc.txt to v2 and removed ephemeral.txt" } }
+        { name: "finish_task", arguments: { summary: "Refined doc.txt to v2 and removed ephemeral.txt" } },
       ]);
     }
 
@@ -461,10 +459,10 @@ test("Two-stage writer chain: downstream edits and deletions supersede upstream 
         configOverrides: { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" },
         workers: [
           { name: "generator", task: "Create doc.txt v1 and ephemeral.txt" },
-          { name: "refiner", dependsOn: ["generator"], task: "Edit doc.txt to v2 and delete ephemeral.txt" }
-        ]
+          { name: "refiner", dependsOn: ["generator"], task: "Edit doc.txt to v2 and delete ephemeral.txt" },
+        ],
       },
-      { ...process.env, PLUGIN_DATA: dataDir }
+      { ...process.env, PLUGIN_DATA: dataDir },
     );
 
     assert.equal(res.snapshot.status, "completed");
@@ -497,7 +495,7 @@ test("autoMergeWorktrees: false keeps main repo clean during & after swarm while
     if (workerName === "producer") {
       if (step === 1) {
         return makeToolCallResponse([
-          { name: "write_file", arguments: { path: "staged.txt", content: "staged-content\n" } }
+          { name: "write_file", arguments: { path: "staged.txt", content: "staged-content\n" } },
         ]);
       }
       return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Wrote staged.txt" } }]);
@@ -505,9 +503,7 @@ test("autoMergeWorktrees: false keeps main repo clean during & after swarm while
 
     if (workerName === "consumer") {
       if (step === 1) {
-        return makeToolCallResponse([
-          { name: "read_file", arguments: { path: "staged.txt" } }
-        ]);
+        return makeToolCallResponse([{ name: "read_file", arguments: { path: "staged.txt" } }]);
       }
       const lastTool = [...messages].reverse().find((m) => m.role === "tool");
       consumerSawArtifact = String(lastTool?.content || "").includes("staged-content");
@@ -530,10 +526,10 @@ test("autoMergeWorktrees: false keeps main repo clean during & after swarm while
         configOverrides: { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" },
         workers: [
           { name: "producer", allowWrite: true, task: "Write staged.txt" },
-          { name: "consumer", allowWrite: false, dependsOn: ["producer"], task: "Read staged.txt" }
-        ]
+          { name: "consumer", allowWrite: false, dependsOn: ["producer"], task: "Read staged.txt" },
+        ],
       },
-      baseEnv
+      baseEnv,
     );
 
     assert.equal(res.snapshot.status, "completed");
@@ -572,7 +568,7 @@ test("snapshotWorkerWorktree and createWorkerWorktree block symlinks and preserv
       swarmId: "swarm-sec",
       workerName: "upstream",
       workspaceRoot: repoDir,
-      dataDir
+      dataDir,
     });
     worktrees.push(wtUp);
 
@@ -582,12 +578,12 @@ test("snapshotWorkerWorktree and createWorkerWorktree block symlinks and preserv
     const snap = await snapshotWorkerWorktree({
       worktreePath: wtUp.worktreePath,
       baseCommit: wtUp.baseCommit,
-      workerName: "upstream"
+      workerName: "upstream",
     });
     assert.deepEqual(snap.modifiedFiles, ["legit.txt"]);
     assert.ok(
       snap.blocked.some((b) => b.file === "evil_link.txt" && b.reason === "symlink-blocked"),
-      "Expected snapshotWorkerWorktree to block evil_link.txt"
+      "Expected snapshotWorkerWorktree to block evil_link.txt",
     );
 
     const wtDown = await createWorkerWorktree({
@@ -601,9 +597,9 @@ test("snapshotWorkerWorktree and createWorkerWorktree block symlinks and preserv
           worktreePath: wtUp.worktreePath,
           baseCommit: wtUp.baseCommit,
           snapshotCommit: snap.snapshotCommit,
-          dependsOn: []
-        }
-      ]
+          dependsOn: [],
+        },
+      ],
     });
     worktrees.push(wtDown);
 
@@ -642,12 +638,10 @@ test("staged linear DAG separates baseCommit from mainBaseCommit and protects co
         if (step === 1) {
           return makeToolCallResponse([
             { name: "write_file", arguments: { path: "shared.txt", content: "producer-v1\n" } },
-            { name: "write_file", arguments: { path: "artifact.txt", content: "from-producer\n" } }
+            { name: "write_file", arguments: { path: "artifact.txt", content: "from-producer\n" } },
           ]);
         }
-        return makeToolCallResponse([
-          { name: "finish_task", arguments: { summary: "Producer done" } }
-        ]);
+        return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Producer done" } }]);
       }
 
       if (workerName === "editor") {
@@ -662,12 +656,10 @@ test("staged linear DAG separates baseCommit from mainBaseCommit and protects co
           }
           return makeToolCallResponse([
             { name: "write_file", arguments: { path: "shared.txt", content: "editor-v2\n" } },
-            { name: "write_file", arguments: { path: "downstream.txt", content: "from-editor\n" } }
+            { name: "write_file", arguments: { path: "downstream.txt", content: "from-editor\n" } },
           ]);
         }
-        return makeToolCallResponse([
-          { name: "finish_task", arguments: { summary: "Editor done" } }
-        ]);
+        return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Editor done" } }]);
       }
 
       return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Done" } }]);
@@ -686,10 +678,16 @@ test("staged linear DAG separates baseCommit from mainBaseCommit and protects co
           configOverrides: { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" },
           workers: [
             { name: "producer", role: "author", allowWrite: true, task: "Edit shared.txt and create artifact.txt" },
-            { name: "editor", role: "author", allowWrite: true, dependsOn: ["producer"], task: "Edit shared.txt and create downstream.txt" }
-          ]
+            {
+              name: "editor",
+              role: "author",
+              allowWrite: true,
+              dependsOn: ["producer"],
+              task: "Edit shared.txt and create downstream.txt",
+            },
+          ],
         },
-        baseEnv
+        baseEnv,
       );
 
       assert.equal(res.snapshot.status, "completed");
@@ -712,9 +710,7 @@ test("staged linear DAG separates baseCommit from mainBaseCommit and protects co
 
       assert.equal(mergeResult.ok, false);
       assert.deepEqual(mergeResult.mergedWorkers, []);
-      assert.deepEqual(mergeResult.conflicts, [
-        { file: "shared.txt", reason: "main-advanced", workers: ["editor"] }
-      ]);
+      assert.deepEqual(mergeResult.conflicts, [{ file: "shared.txt", reason: "main-advanced", workers: ["editor"] }]);
       assert.deepEqual(mergeResult.filesApplied, []);
 
       // Concurrent main updates must NOT be overwritten and no partial staged files may be applied
@@ -751,14 +747,14 @@ test("staged fan-in DAG roots on common upstream mainBaseCommit and protects fil
       swarmId: "swarm-fanin-drift",
       workerName: "left",
       workspaceRoot: repoDir,
-      dataDir
+      dataDir,
     });
     worktrees.push(wtLeft);
     const wtRight = await createWorkerWorktree({
       swarmId: "swarm-fanin-drift",
       workerName: "right",
       workspaceRoot: repoDir,
-      dataDir
+      dataDir,
     });
     worktrees.push(wtRight);
 
@@ -769,12 +765,12 @@ test("staged fan-in DAG roots on common upstream mainBaseCommit and protects fil
     const snapLeft = await snapshotWorkerWorktree({
       worktreePath: wtLeft.worktreePath,
       baseCommit: wtLeft.baseCommit,
-      workerName: "left"
+      workerName: "left",
     });
     const snapRight = await snapshotWorkerWorktree({
       worktreePath: wtRight.worktreePath,
       baseCommit: wtRight.baseCommit,
-      workerName: "right"
+      workerName: "right",
     });
 
     // Advance main on shared.txt BEFORE the fan-in worker is even created
@@ -796,7 +792,7 @@ test("staged fan-in DAG roots on common upstream mainBaseCommit and protects fil
           baseCommit: wtLeft.baseCommit,
           mainBaseCommit: wtLeft.mainBaseCommit,
           snapshotCommit: snapLeft.snapshotCommit,
-          dependsOn: []
+          dependsOn: [],
         },
         {
           name: "right",
@@ -804,9 +800,9 @@ test("staged fan-in DAG roots on common upstream mainBaseCommit and protects fil
           baseCommit: wtRight.baseCommit,
           mainBaseCommit: wtRight.mainBaseCommit,
           snapshotCommit: snapRight.snapshotCommit,
-          dependsOn: []
-        }
-      ]
+          dependsOn: [],
+        },
+      ],
     });
     worktrees.push(wtFanIn);
 
@@ -820,7 +816,7 @@ test("staged fan-in DAG roots on common upstream mainBaseCommit and protects fil
     await snapshotWorkerWorktree({
       worktreePath: wtFanIn.worktreePath,
       baseCommit: wtFanIn.baseCommit,
-      workerName: "integrator"
+      workerName: "integrator",
     });
 
     const mergeRes = await mergeSwarmWorktrees({
@@ -832,7 +828,7 @@ test("staged fan-in DAG roots on common upstream mainBaseCommit and protects fil
           branch: wtLeft.branch,
           baseCommit: wtLeft.baseCommit,
           mainBaseCommit: wtLeft.mainBaseCommit,
-          dependsOn: []
+          dependsOn: [],
         },
         {
           name: "right",
@@ -840,7 +836,7 @@ test("staged fan-in DAG roots on common upstream mainBaseCommit and protects fil
           branch: wtRight.branch,
           baseCommit: wtRight.baseCommit,
           mainBaseCommit: wtRight.mainBaseCommit,
-          dependsOn: []
+          dependsOn: [],
         },
         {
           name: "integrator",
@@ -848,15 +844,13 @@ test("staged fan-in DAG roots on common upstream mainBaseCommit and protects fil
           branch: wtFanIn.branch,
           baseCommit: wtFanIn.baseCommit,
           mainBaseCommit: wtFanIn.mainBaseCommit,
-          dependsOn: ["left", "right"]
-        }
-      ]
+          dependsOn: ["left", "right"],
+        },
+      ],
     });
 
     assert.equal(mergeRes.ok, false);
-    assert.deepEqual(mergeRes.conflicts, [
-      { file: "shared.txt", reason: "main-advanced", workers: ["integrator"] }
-    ]);
+    assert.deepEqual(mergeRes.conflicts, [{ file: "shared.txt", reason: "main-advanced", workers: ["integrator"] }]);
     assert.deepEqual(mergeRes.mergedWorkers, []);
     assert.deepEqual(mergeRes.filesApplied, []);
     assert.equal(await fsp.readFile(path.join(repoDir, "shared.txt"), "utf8"), "main-v1-before-fanin\n");
@@ -888,9 +882,7 @@ test("staged DAG merges cleanly with zero false main-advanced conflicts when mai
 
       if (workerName === "producer") {
         if (step === 1) {
-          return makeToolCallResponse([
-            { name: "write_file", arguments: { path: "doc.txt", content: "v1\n" } }
-          ]);
+          return makeToolCallResponse([{ name: "write_file", arguments: { path: "doc.txt", content: "v1\n" } }]);
         }
         return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "v1 done" } }]);
       }
@@ -903,9 +895,7 @@ test("staged DAG merges cleanly with zero false main-advanced conflicts when mai
             runGitSync(["add", "unrelated.txt"], repoDir);
             runGitSync(["commit", "-m", "unrelated main update"], repoDir);
           }
-          return makeToolCallResponse([
-            { name: "write_file", arguments: { path: "doc.txt", content: "v2\n" } }
-          ]);
+          return makeToolCallResponse([{ name: "write_file", arguments: { path: "doc.txt", content: "v2\n" } }]);
         }
         return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "v2 done" } }]);
       }
@@ -925,10 +915,10 @@ test("staged DAG merges cleanly with zero false main-advanced conflicts when mai
           configOverrides: { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" },
           workers: [
             { name: "producer", role: "author", allowWrite: true, task: "Create doc.txt" },
-            { name: "editor", role: "author", allowWrite: true, dependsOn: ["producer"], task: "Edit doc.txt" }
-          ]
+            { name: "editor", role: "author", allowWrite: true, dependsOn: ["producer"], task: "Edit doc.txt" },
+          ],
         },
-        { ...process.env, PLUGIN_DATA: dataDir }
+        { ...process.env, PLUGIN_DATA: dataDir },
       );
 
       assert.equal(res.snapshot.status, "completed");
@@ -968,19 +958,15 @@ test("stopMagpieSwarm prevents downstream staging and cleans up all worktrees an
     if (workerName === "producer") {
       if (step === 1) {
         return makeToolCallResponse([
-          { name: "write_file", arguments: { path: "artifact.txt", content: "staged-before-stop\n" } }
+          { name: "write_file", arguments: { path: "artifact.txt", content: "staged-before-stop\n" } },
         ]);
       }
-      return makeToolCallResponse([
-        { name: "finish_task", arguments: { summary: "Producer done" } }
-      ]);
+      return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Producer done" } }]);
     }
 
     if (workerName === "consumer") {
       consumerActorCalls++;
-      return makeToolCallResponse([
-        { name: "finish_task", arguments: { summary: "Should never run" } }
-      ]);
+      return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Should never run" } }]);
     }
 
     return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Done" } }]);
@@ -1000,7 +986,7 @@ test("stopMagpieSwarm prevents downstream staging and cleans up all worktrees an
         configOverrides: { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" },
         workers: [
           { name: "producer", role: "author", allowWrite: true, task: "Create artifact.txt" },
-          { name: "consumer", role: "verifier", allowWrite: false, dependsOn: ["producer"], task: "Read artifact.txt" }
+          { name: "consumer", role: "verifier", allowWrite: false, dependsOn: ["producer"], task: "Read artifact.txt" },
         ],
         _createWorkerWorktree: async (args) => {
           createCalls.push({ workerName: args.workerName, upstreamCount: (args.upstreamWorktrees || []).length });
@@ -1009,9 +995,9 @@ test("stopMagpieSwarm prevents downstream staging and cleans up all worktrees an
             await consumerStagingGate;
           }
           return createWorkerWorktree(args);
-        }
+        },
       },
-      baseEnv
+      baseEnv,
     );
 
     await consumerEnteringStaging;
@@ -1033,7 +1019,10 @@ test("stopMagpieSwarm prevents downstream staging and cleans up all worktrees an
     // Zero worktrees and zero magpie-swarm/* branches remain on disk
     assert.equal(fs.existsSync(path.join(dataDir, "worktrees", swarmId)), false);
     assert.equal(runGitSync(["branch", "--list", "magpie-swarm/*"], repoDir), "");
-    assert.equal(createCalls.some((c) => c.workerName === "consumer" && c.upstreamCount === 1), true);
+    assert.equal(
+      createCalls.some((c) => c.workerName === "consumer" && c.upstreamCount === 1),
+      true,
+    );
   } finally {
     releaseConsumerStaging();
     await gateway.close();
@@ -1082,7 +1071,7 @@ test("failed upstream verifyCommand blocks downstream and merge, then explicit r
         // Attempt 1: write broken artifact and conclude via text so post-turn verification fails
         if (step === 1) {
           return makeToolCallResponse([
-            { name: "write_file", arguments: { path: "artifact.txt", content: "BROKEN_V1\n" } }
+            { name: "write_file", arguments: { path: "artifact.txt", content: "BROKEN_V1\n" } },
           ]);
         }
         return {
@@ -1093,30 +1082,28 @@ test("failed upstream verifyCommand blocks downstream and merge, then explicit r
             {
               index: 0,
               message: { role: "assistant", content: "Wrote initial artifact." },
-              finish_reason: "stop"
-            }
+              finish_reason: "stop",
+            },
           ],
-          usage: { prompt_tokens: 10, completion_tokens: 5 }
+          usage: { prompt_tokens: 10, completion_tokens: 5 },
         };
       }
       // Attempt 2 (after explicit retryFailedWorkers): fix artifact.txt and call finish_task
       producerRetrySteps++;
       if (producerRetrySteps === 1) {
         return makeToolCallResponse([
-          { name: "write_file", arguments: { path: "artifact.txt", content: "VERIFIED_V2\n" } }
+          { name: "write_file", arguments: { path: "artifact.txt", content: "VERIFIED_V2\n" } },
         ]);
       }
       return makeToolCallResponse([
-        { name: "finish_task", arguments: { summary: "Fixed artifact.txt and passed verification." } }
+        { name: "finish_task", arguments: { summary: "Fixed artifact.txt and passed verification." } },
       ]);
     }
 
     if (workerName === "consumer") {
       consumerActorCalls++;
       if (step === 1) {
-        return makeToolCallResponse([
-          { name: "read_file", arguments: { path: "artifact.txt" } }
-        ]);
+        return makeToolCallResponse([{ name: "read_file", arguments: { path: "artifact.txt" } }]);
       }
       const lastToolMsg = [...messages].reverse().find((m) => m.role === "tool");
       if (step === 2) {
@@ -1127,13 +1114,13 @@ test("failed upstream verifyCommand blocks downstream and merge, then explicit r
             name: "write_file",
             arguments: {
               path: "consumer-report.txt",
-              content: consumerSawWriteAfterRetry ? "verified:VERIFIED_V2\n" : "unexpected\n"
-            }
-          }
+              content: consumerSawWriteAfterRetry ? "verified:VERIFIED_V2\n" : "unexpected\n",
+            },
+          },
         ]);
       }
       return makeToolCallResponse([
-        { name: "finish_task", arguments: { summary: "Verified downstream read from fresh upstream snapshot." } }
+        { name: "finish_task", arguments: { summary: "Verified downstream read from fresh upstream snapshot." } },
       ]);
     }
 
@@ -1143,7 +1130,7 @@ test("failed upstream verifyCommand blocks downstream and merge, then explicit r
   try {
     const baseEnv = { ...process.env, PLUGIN_DATA: dataDir };
     const verifyCommand = buildNodeVerifyCommand(
-      "const fs = require('node:fs'); const v = fs.existsSync('artifact.txt') ? fs.readFileSync('artifact.txt', 'utf8').trim() : ''; process.exit(v === 'VERIFIED_V2' ? 0 : 1);"
+      "const fs = require('node:fs'); const v = fs.existsSync('artifact.txt') ? fs.readFileSync('artifact.txt', 'utf8').trim() : ''; process.exit(v === 'VERIFIED_V2' ? 0 : 1);",
     );
 
     const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
@@ -1163,18 +1150,18 @@ test("failed upstream verifyCommand blocks downstream and merge, then explicit r
             allowShell: true,
             maxSteps: 2,
             verifyCommand,
-            task: "Create artifact.txt passing verification"
+            task: "Create artifact.txt passing verification",
           },
           {
             name: "consumer",
             role: "author",
             allowWrite: true,
             dependsOn: ["producer"],
-            task: "Read artifact.txt and write consumer-report.txt"
-          }
-        ]
+            task: "Read artifact.txt and write consumer-report.txt",
+          },
+        ],
       },
-      baseEnv
+      baseEnv,
     );
 
     // 1. Upstream verification failure must fail producer, block downstream, and skip snapshot/merge
@@ -1187,14 +1174,11 @@ test("failed upstream verifyCommand blocks downstream and merge, then explicit r
     assert.equal(
       failedProducer?.snapshotCommit,
       failedProducer?.baseCommit,
-      "Failed verification must not commit a snapshot of unverified upstream edits"
+      "Failed verification must not commit a snapshot of unverified upstream edits",
     );
 
     assert.equal(cascadedConsumer?.status, "failed");
-    assert.match(
-      String(cascadedConsumer?.error || ""),
-      /Skipped because upstream dependency "producer" failed/
-    );
+    assert.match(String(cascadedConsumer?.error || ""), /Skipped because upstream dependency "producer" failed/);
     assert.equal(cascadedConsumer?.worktreePath, null, "Blocked downstream must not create a worktree");
     assert.equal(consumerActorCalls, 0, "Blocked downstream must never be unlocked or invoked");
     assert.equal(fs.existsSync(path.join(repoDir, "artifact.txt")), false, "Failed edits must not reach main repo");
@@ -1205,7 +1189,7 @@ test("failed upstream verifyCommand blocks downstream and merge, then explicit r
     assert.deepEqual(preRetryMerge.mergedWorkers, []);
     assert.equal(
       preRetryMerge.skippedWorkers.some((w) => w.name === "producer" && w.status === "failed"),
-      true
+      true,
     );
     assert.equal(fs.existsSync(path.join(repoDir, "artifact.txt")), false);
     assert.equal(fs.existsSync(failedProducer.worktreePath), true);
@@ -1215,7 +1199,7 @@ test("failed upstream verifyCommand blocks downstream and merge, then explicit r
     await retryFailedWorkers(
       swarmId,
       { workers: ["producer"], text: "Update artifact.txt to VERIFIED_V2 so verification passes." },
-      baseEnv
+      baseEnv,
     );
 
     const completedSnap = await waitForSwarmStatus(swarmId, baseEnv, ["completed", "failed"]);
@@ -1229,28 +1213,29 @@ test("failed upstream verifyCommand blocks downstream and merge, then explicit r
     assert.notEqual(
       doneProducer.snapshotCommit,
       doneProducer.baseCommit,
-      "Retried producer must create a new snapshot commit after passing verification"
+      "Retried producer must create a new snapshot commit after passing verification",
     );
     assert.equal(
       doneConsumer?.baseCommit,
       doneProducer.snapshotCommit,
-      "Downstream consumer must stage from the retried producer's new snapshotCommit"
+      "Downstream consumer must stage from the retried producer's new snapshotCommit",
     );
     assert.equal(doneConsumer?.mainBaseCommit, doneProducer.mainBaseCommit);
     assert.equal(consumerActorCalls > 0, true);
-    assert.equal(consumerSawWriteAfterRetry, true, `Expected consumer to read VERIFIED_V2, got: ${consumerReadContent}`);
+    assert.equal(
+      consumerSawWriteAfterRetry,
+      true,
+      `Expected consumer to read VERIFIED_V2, got: ${consumerReadContent}`,
+    );
     assert.equal(
       String(consumerReadContent || "").includes("BROKEN_V1"),
       false,
-      "Downstream consumer must not see stale unverified BROKEN_V1 content"
+      "Downstream consumer must not see stale unverified BROKEN_V1 content",
     );
 
     assert.equal(completedSnap.worktreeMergeSummary?.ok, true);
     assert.deepEqual(completedSnap.worktreeMergeSummary?.conflicts, []);
-    assert.deepEqual(
-      [...(completedSnap.worktreeMergeSummary?.mergedWorkers || [])].sort(),
-      ["consumer", "producer"]
-    );
+    assert.deepEqual([...(completedSnap.worktreeMergeSummary?.mergedWorkers || [])].sort(), ["consumer", "producer"]);
     assert.equal(await fsp.readFile(path.join(repoDir, "artifact.txt"), "utf8"), "VERIFIED_V2\n");
     assert.equal(await fsp.readFile(path.join(repoDir, "consumer-report.txt"), "utf8"), "verified:VERIFIED_V2\n");
     assert.equal(runGitSync(["branch", "--list", "magpie-swarm/*"], repoDir), "");

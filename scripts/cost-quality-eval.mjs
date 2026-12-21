@@ -18,8 +18,8 @@ const MOCK_MODELS = [
       prompt: 0.000003,
       completion: 0.000015,
       input_cache_read: 0.0000003,
-      input_cache_write: 0.00000375
-    }
+      input_cache_write: 0.00000375,
+    },
   },
   {
     id: "openai/gpt-chat-proxy",
@@ -28,8 +28,8 @@ const MOCK_MODELS = [
     pricing: {
       prompt: 0.000002,
       completion: 0.000008,
-      input_cache_read: 0.0000005
-    }
+      input_cache_read: 0.0000005,
+    },
   },
   {
     id: "codex/gpt-6.2-sol",
@@ -40,8 +40,8 @@ const MOCK_MODELS = [
     pricing: {
       prompt: 0.000005,
       completion: 0.000015,
-      input_cache_read: 0.00000125
-    }
+      input_cache_read: 0.00000125,
+    },
   },
   {
     id: "auto/gpt-6.2-sol",
@@ -52,9 +52,9 @@ const MOCK_MODELS = [
     pricing: {
       prompt: 0.000004,
       completion: 0.000012,
-      input_cache_read: 0.000001
-    }
-  }
+      input_cache_read: 0.000001,
+    },
+  },
 ];
 
 function computeCacheHitRate(usage) {
@@ -118,9 +118,9 @@ async function startMockEvalServer() {
               input_tokens: 400,
               cache_read_input_tokens: 1600,
               cache_creation_input_tokens: 200,
-              output_tokens: 1
-            }
-          }
+              output_tokens: 1,
+            },
+          },
         });
         writeSseEvent(res, "content_block_start", {
           type: "content_block_start",
@@ -129,8 +129,8 @@ async function startMockEvalServer() {
             type: "tool_use",
             id: "toolu_eval_1",
             name: "edit_file",
-            input: {}
-          }
+            input: {},
+          },
         });
         writeSseEvent(res, "content_block_delta", {
           type: "content_block_delta",
@@ -140,9 +140,9 @@ async function startMockEvalServer() {
             partial_json: JSON.stringify({
               path: "math.mjs",
               target: "return a - b;",
-              replacement: "return a + b;"
-            })
-          }
+              replacement: "return a + b;",
+            }),
+          },
         });
         // Proxy emits zeroed input/cache fields in message_delta; must not overwrite message_start!
         writeSseEvent(res, "message_delta", {
@@ -153,8 +153,8 @@ async function startMockEvalServer() {
             cache_read_input_tokens: 0,
             cache_creation_input_tokens: 0,
             output_tokens: 60,
-            output_tokens_details: { thinking_tokens: 25 }
-          }
+            output_tokens_details: { thinking_tokens: 25 },
+          },
         });
         writeSseEvent(res, "message_stop", { type: "message_stop" });
         res.end();
@@ -170,19 +170,19 @@ async function startMockEvalServer() {
             input_tokens: 150,
             cache_read_input_tokens: 2100,
             cache_creation_input_tokens: 0,
-            output_tokens: 1
-          }
-        }
+            output_tokens: 1,
+          },
+        },
       });
       writeSseEvent(res, "content_block_start", {
         type: "content_block_start",
         index: 0,
-        content_block: { type: "text", text: "" }
+        content_block: { type: "text", text: "" },
       });
       writeSseEvent(res, "content_block_delta", {
         type: "content_block_delta",
         index: 0,
-        delta: { type: "text_delta", text: "Fixed add(a, b) in math.mjs and verified tests pass." }
+        delta: { type: "text_delta", text: "Fixed add(a, b) in math.mjs and verified tests pass." },
       });
       writeSseEvent(res, "message_delta", {
         type: "message_delta",
@@ -191,8 +191,8 @@ async function startMockEvalServer() {
           input_tokens: 0,
           cache_read_input_tokens: 0,
           output_tokens: 40,
-          output_tokens_details: { thinking_tokens: 15 }
-        }
+          output_tokens_details: { thinking_tokens: 15 },
+        },
       });
       writeSseEvent(res, "message_stop", { type: "message_stop" });
       res.end();
@@ -225,21 +225,21 @@ async function startMockEvalServer() {
                           name: "write_file",
                           arguments: JSON.stringify({
                             path: "hello.txt",
-                            content: "EVAL_SWARM_OK\n"
-                          })
-                        }
-                      }
-                    ]
+                            content: "EVAL_SWARM_OK\n",
+                          }),
+                        },
+                      },
+                    ],
                   },
-                  finish_reason: "tool_calls"
-                }
+                  finish_reason: "tool_calls",
+                },
               ],
               usage: {
                 input_tokens: 400,
                 output_tokens: 50,
                 cached_tokens: 200,
-                reasoning_tokens: 10
-              }
+                reasoning_tokens: 10,
+              },
             });
           } else {
             writeSseEvent(res, null, {
@@ -255,20 +255,20 @@ async function startMockEvalServer() {
                         type: "function",
                         function: {
                           name: "finish_task",
-                          arguments: JSON.stringify({ summary: "Created hello.txt with EVAL_SWARM_OK." })
-                        }
-                      }
-                    ]
+                          arguments: JSON.stringify({ summary: "Created hello.txt with EVAL_SWARM_OK." }),
+                        },
+                      },
+                    ],
                   },
-                  finish_reason: "tool_calls"
-                }
+                  finish_reason: "tool_calls",
+                },
               ],
               usage: {
                 input_tokens: 450,
                 output_tokens: 30,
                 cached_tokens: 350,
-                reasoning_tokens: 5
-              }
+                reasoning_tokens: 5,
+              },
             });
           }
           res.end("data: [DONE]\n\n");
@@ -292,14 +292,14 @@ async function startMockEvalServer() {
                       type: "function",
                       function: {
                         name: "finish_task",
-                        arguments: JSON.stringify({ summary: "Verified hello.txt output." })
-                      }
-                    }
-                  ]
+                        arguments: JSON.stringify({ summary: "Verified hello.txt output." }),
+                      },
+                    },
+                  ],
                 },
-                finish_reason: "tool_calls"
-              }
-            ]
+                finish_reason: "tool_calls",
+              },
+            ],
           });
           res.end("data: [DONE]\n\n");
           return;
@@ -320,15 +320,15 @@ async function startMockEvalServer() {
             {
               index: 0,
               delta: { content: JSON.stringify({ status: "ok", answer: 42 }) },
-              finish_reason: "stop"
-            }
+              finish_reason: "stop",
+            },
           ],
           usage: {
             input_tokens: 300,
             output_tokens: 90,
             cached_tokens: 120,
-            reasoning_tokens: 30
-          }
+            reasoning_tokens: 30,
+          },
         });
         res.end("data: [DONE]\n\n");
         return;
@@ -348,16 +348,16 @@ async function startMockEvalServer() {
             usage: {
               input_tokens: 500,
               output_tokens: 20,
-              input_tokens_details: { cached_tokens: 200 }
-            }
-          }
+              input_tokens_details: { cached_tokens: 200 },
+            },
+          },
         });
         writeSseEvent(res, "response.failed", {
           type: "response.failed",
           response: {
             id: "resp_fail_1",
-            error: { type: "rate_limit_error", message: "Upstream rate limit exceeded" }
-          }
+            error: { type: "rate_limit_error", message: "Upstream rate limit exceeded" },
+          },
         });
         res.end();
         return;
@@ -373,16 +373,16 @@ async function startMockEvalServer() {
             {
               type: "message",
               role: "assistant",
-              content: [{ type: "output_text", text: "FAILOVER_PRIORITY_OK" }]
-            }
+              content: [{ type: "output_text", text: "FAILOVER_PRIORITY_OK" }],
+            },
           ],
           usage: {
             input_tokens: 500,
             output_tokens: 100,
             input_tokens_details: { cached_tokens: 200 },
-            output_tokens_details: { reasoning_tokens: 40 }
-          }
-        }
+            output_tokens_details: { reasoning_tokens: 40 },
+          },
+        },
       });
       res.end();
       return;
@@ -399,13 +399,13 @@ async function startMockEvalServer() {
     getCounters: () => ({
       anthropicTurn,
       chatStreamOptionsRejects,
-      responsesPrimaryFailures
+      responsesPrimaryFailures,
     }),
     close: () =>
       new Promise((resolve) => {
         server.close(() => resolve());
         server.closeAllConnections?.();
-      })
+      }),
   };
 }
 
@@ -418,7 +418,7 @@ async function runOfflineFixtures() {
     MAGPIE_BASE_URL: server.baseUrl,
     MAGPIE_API_KEY: "eval-mock-key",
     PLUGIN_DATA: dataDir,
-    MAGPIE_BRIDGE_DATA_DIR: dataDir
+    MAGPIE_BRIDGE_DATA_DIR: dataDir,
   };
 
   const tasks = [];
@@ -428,15 +428,11 @@ async function runOfflineFixtures() {
     {
       const ws = path.join(tempRoot, "ws-anthropic");
       await fsp.mkdir(ws, { recursive: true });
-      await fsp.writeFile(
-        path.join(ws, "math.mjs"),
-        "export function add(a, b) {\n  return a - b;\n}\n",
-        "utf8"
-      );
+      await fsp.writeFile(path.join(ws, "math.mjs"), "export function add(a, b) {\n  return a - b;\n}\n", "utf8");
       await fsp.writeFile(
         path.join(ws, "math.test.mjs"),
         'import assert from "node:assert/strict";\nimport test from "node:test";\nimport { add } from "./math.mjs";\ntest("add", () => { assert.equal(add(2, 3), 5); });\n',
-        "utf8"
+        "utf8",
       );
 
       const started = Date.now();
@@ -449,14 +445,14 @@ async function runOfflineFixtures() {
           allowWrite: true,
           allowShell: true,
           verifyCommand: "node --test math.test.mjs",
-          inheritWorkspaceRules: false
+          inheritWorkspaceRules: false,
         },
-        env
+        env,
       );
       const latencyMs = Date.now() - started;
       const updatedCode = await fsp.readFile(path.join(ws, "math.mjs"), "utf8");
       const persistedAgent = JSON.parse(
-        await fsp.readFile(path.join(dataDir, "agents", `${res.agentId}.json`), "utf8")
+        await fsp.readFile(path.join(dataDir, "agents", `${res.agentId}.json`), "utf8"),
       );
 
       const qualityChecks = [
@@ -471,8 +467,8 @@ async function runOfflineFixtures() {
           passed:
             persistedAgent.usage?.cachedTokens === 3700 &&
             typeof persistedAgent.estimatedCostUsd === "number" &&
-            persistedAgent.estimatedCostUsd > 0
-        }
+            persistedAgent.estimatedCostUsd > 0,
+        },
       ];
 
       tasks.push({
@@ -484,7 +480,7 @@ async function runOfflineFixtures() {
         latencyMs,
         usage: res.usage,
         cacheHitRate: computeCacheHitRate(res.usage),
-        estimatedCostUsd: res.estimatedCostUsd
+        estimatedCostUsd: res.estimatedCostUsd,
       });
     }
 
@@ -496,16 +492,16 @@ async function runOfflineFixtures() {
           prompt: "Return JSON status ok.",
           model: "openai/gpt-chat-proxy",
           endpoint: "chat",
-          sessionId: "eval-chat-session"
+          sessionId: "eval-chat-session",
         },
-        env
+        env,
       );
       const latencyMs = Date.now() - started;
       const acc = createUsageAccumulator();
       acc.recordCall(res);
       const usage = acc.getSummary();
       const persistedSession = JSON.parse(
-        await fsp.readFile(path.join(dataDir, "sessions", "eval-chat-session.json"), "utf8")
+        await fsp.readFile(path.join(dataDir, "sessions", "eval-chat-session.json"), "utf8"),
       );
 
       let parsedJson = null;
@@ -525,8 +521,8 @@ async function runOfflineFixtures() {
           passed:
             persistedSession.usage?.promptTokens === 300 &&
             typeof persistedSession.estimatedCostUsd === "number" &&
-            persistedSession.estimatedCostUsd > 0
-        }
+            persistedSession.estimatedCostUsd > 0,
+        },
       ];
 
       tasks.push({
@@ -538,7 +534,7 @@ async function runOfflineFixtures() {
         latencyMs,
         usage,
         cacheHitRate: computeCacheHitRate(usage),
-        estimatedCostUsd: usage.estimatedCostUsd
+        estimatedCostUsd: usage.estimatedCostUsd,
       });
     }
 
@@ -550,9 +546,9 @@ async function runOfflineFixtures() {
           prompt: "Run failover check.",
           model: "codex/gpt-6.2-sol",
           endpoint: "responses",
-          serviceTier: "priority"
+          serviceTier: "priority",
         },
-        env
+        env,
       );
       const latencyMs = Date.now() - started;
       const acc = createUsageAccumulator();
@@ -571,8 +567,8 @@ async function runOfflineFixtures() {
             res.estimatedCostUsd > 0 &&
             typeof usage.failedAttemptUsage.estimatedCostUsd === "number" &&
             usage.failedAttemptUsage.estimatedCostUsd > 0 &&
-            usage.estimatedCostUsd > res.estimatedCostUsd
-        }
+            usage.estimatedCostUsd > res.estimatedCostUsd,
+        },
       ];
 
       tasks.push({
@@ -584,7 +580,7 @@ async function runOfflineFixtures() {
         latencyMs,
         usage,
         cacheHitRate: computeCacheHitRate(usage),
-        estimatedCostUsd: usage.estimatedCostUsd
+        estimatedCostUsd: usage.estimatedCostUsd,
       });
     }
 
@@ -608,7 +604,7 @@ async function runOfflineFixtures() {
               model: "openai/gpt-chat-proxy",
               endpoint: "chat",
               allowWrite: true,
-              task: "Write hello.txt with EVAL_SWARM_OK."
+              task: "Write hello.txt with EVAL_SWARM_OK.",
             },
             {
               name: "verifier",
@@ -617,17 +613,15 @@ async function runOfflineFixtures() {
               endpoint: "chat",
               dependsOn: ["author"],
               allowWrite: false,
-              task: "Verify hello.txt exists."
-            }
-          ]
+              task: "Verify hello.txt exists.",
+            },
+          ],
         },
-        env
+        env,
       );
       const latencyMs = Date.now() - started;
       const written = await fsp.readFile(path.join(ws, "hello.txt"), "utf8").catch(() => "");
-      const persistedSwarm = JSON.parse(
-        await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8")
-      );
+      const persistedSwarm = JSON.parse(await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8"));
 
       const authorWorker = snapshot.workers.find((w) => w.name === "author");
       const verifierWorker = snapshot.workers.find((w) => w.name === "verifier");
@@ -640,13 +634,11 @@ async function runOfflineFixtures() {
           passed:
             authorWorker?.tokens?.cached === 550 &&
             typeof authorWorker?.tokens?.estimatedCostUsd === "number" &&
-            authorWorker.tokens.estimatedCostUsd > 0
+            authorWorker.tokens.estimatedCostUsd > 0,
         },
         {
           name: "verifier_missing_usage_flagged",
-          passed:
-            verifierWorker?.tokens?.missingUsageCalls === 1 &&
-            verifierWorker?.tokens?.reportedUsageCalls === 0
+          passed: verifierWorker?.tokens?.missingUsageCalls === 1 && verifierWorker?.tokens?.reportedUsageCalls === 0,
         },
         {
           name: "persisted_swarm_usage_complete",
@@ -654,8 +646,8 @@ async function runOfflineFixtures() {
             persistedSwarm.usage?.missingUsageCalls === 1 &&
             persistedSwarm.usage?.cachedTokens === 550 &&
             typeof persistedSwarm.estimatedCostUsd === "number" &&
-            persistedSwarm.estimatedCostUsd > 0
-        }
+            persistedSwarm.estimatedCostUsd > 0,
+        },
       ];
 
       tasks.push({
@@ -667,7 +659,7 @@ async function runOfflineFixtures() {
         latencyMs,
         usage: snapshot.usage,
         cacheHitRate: computeCacheHitRate(snapshot.usage),
-        estimatedCostUsd: snapshot.estimatedCostUsd
+        estimatedCostUsd: snapshot.estimatedCostUsd,
       });
     }
   } finally {
@@ -686,9 +678,9 @@ async function runLiveFixtures(options = {}) {
     {
       prompt: 'Respond with valid JSON only: {"status":"ok","value":2}',
       model,
-      responseFormat: "json"
+      responseFormat: "json",
     },
-    process.env
+    process.env,
   );
   const latencyMs = Date.now() - started;
   const acc = createUsageAccumulator();
@@ -704,7 +696,7 @@ async function runLiveFixtures(options = {}) {
 
   const qualityChecks = [
     { name: "valid_json_response", passed: parsed?.status === "ok" && parsed?.value === 2 },
-    { name: "usage_reported_or_flagged", passed: usage.reportedUsageCalls + usage.missingUsageCalls >= 1 }
+    { name: "usage_reported_or_flagged", passed: usage.reportedUsageCalls + usage.missingUsageCalls >= 1 },
   ];
 
   return [
@@ -717,8 +709,8 @@ async function runLiveFixtures(options = {}) {
       latencyMs,
       usage,
       cacheHitRate: computeCacheHitRate(usage),
-      estimatedCostUsd: usage.estimatedCostUsd
-    }
+      estimatedCostUsd: usage.estimatedCostUsd,
+    },
   ];
 }
 
@@ -745,7 +737,7 @@ export async function runCostQualityEvaluation(options = {}) {
     totalUsage,
     totalEstimatedCostUsd,
     costPerCompletedTaskUsd,
-    tasks
+    tasks,
   };
 }
 
@@ -757,13 +749,13 @@ function formatReportText(report) {
     `Cache Hit Rate: ${(report.overallCacheHitRate * 100).toFixed(1)}%`,
     `Total Estimated Cost: ${report.totalEstimatedCostUsd !== null ? `$${report.totalEstimatedCostUsd}` : "N/A"}`,
     `Cost per Completed Task: ${report.costPerCompletedTaskUsd !== null ? `$${report.costPerCompletedTaskUsd}` : "N/A"}`,
-    ""
+    "",
   ];
   for (const t of report.tasks) {
     const status = t.passed ? "PASS" : "FAIL";
     const costStr = t.estimatedCostUsd !== null ? `$${t.estimatedCostUsd}` : "N/A";
     lines.push(
-      `- [${status}] ${t.id} (${t.protocol}) | ${t.usage.promptTokens}in/${t.usage.completionTokens}out | cache=${(t.cacheHitRate * 100).toFixed(1)}% | est=${costStr} | ${t.latencyMs}ms`
+      `- [${status}] ${t.id} (${t.protocol}) | ${t.usage.promptTokens}in/${t.usage.completionTokens}out | cache=${(t.cacheHitRate * 100).toFixed(1)}% | est=${costStr} | ${t.latencyMs}ms`,
     );
     for (const c of t.qualityChecks) {
       if (!c.passed) {

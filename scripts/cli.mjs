@@ -39,14 +39,14 @@ export const GLOBAL_OPTIONS = [
   {
     name: "json",
     type: "boolean",
-    description: "Emit structured JSON output on stdout for scripts and CI pipelines."
+    description: "Emit structured JSON output on stdout for scripts and CI pipelines.",
   },
   {
     name: "help",
     short: "h",
     type: "boolean",
-    description: "Show usage help for this command and exit."
-  }
+    description: "Show usage help for this command and exit.",
+  },
 ];
 
 export const CLI_COMMANDS = [
@@ -54,7 +54,7 @@ export const CLI_COMMANDS = [
     name: "doctor",
     summary: "Check gateway connectivity, latency, and ToS guardrail status.",
     positionals: null,
-    options: []
+    options: [],
   },
   {
     name: "models",
@@ -65,20 +65,20 @@ export const CLI_COMMANDS = [
         name: "provider",
         type: "string",
         placeholder: "<name>",
-        description: "Filter models by upstream provider name."
+        description: "Filter models by upstream provider name.",
       },
       {
         name: "search",
         type: "string",
         placeholder: "<kw>",
-        description: "Filter models by keyword in ID, display name, or provider."
+        description: "Filter models by keyword in ID, display name, or provider.",
       },
       {
         name: "refresh",
         type: "boolean",
-        description: "Bypass cache and force a live /v1/models fetch."
-      }
-    ]
+        description: "Bypass cache and force a live /v1/models fetch.",
+      },
+    ],
   },
   {
     name: "ask",
@@ -87,7 +87,7 @@ export const CLI_COMMANDS = [
       name: "<prompt>",
       multiple: true,
       optional: true,
-      description: "Prompt text (optional when --prompt-file is used). Use -- before prompts starting with '-'."
+      description: "Prompt text (optional when --prompt-file is used). Use -- before prompts starting with '-'.",
     },
     options: [
       {
@@ -95,20 +95,20 @@ export const CLI_COMMANDS = [
         short: "m",
         type: "string",
         placeholder: "<id>",
-        description: "Target model ID or short alias."
+        description: "Target model ID or short alias.",
       },
       {
         name: "effort",
         short: "e",
         type: "string",
         placeholder: "<lvl>",
-        description: "Explicit reasoning effort override (omit for model default)."
+        description: "Explicit reasoning effort override (omit for model default).",
       },
       {
         name: "tier",
         type: "string",
         placeholder: "<priority|ultrafast>",
-        description: "Explicit service tier override (omit for standard 1x tier)."
+        description: "Explicit service tier override (omit for standard 1x tier).",
       },
       {
         name: "file",
@@ -116,33 +116,33 @@ export const CLI_COMMANDS = [
         type: "string",
         multiple: true,
         placeholder: "<path>",
-        description: "Workspace file or slice (path:start-end); repeatable."
+        description: "Workspace file or slice (path:start-end); repeatable.",
       },
       {
         name: "cwd",
         type: "string",
         placeholder: "<dir>",
-        description: "Base directory for resolving relative file paths."
+        description: "Base directory for resolving relative file paths.",
       },
       {
         name: "session",
         type: "string",
         placeholder: "<id>",
-        description: "Multi-turn session ID to continue or create."
+        description: "Multi-turn session ID to continue or create.",
       },
       {
         name: "out",
         type: "string",
         placeholder: "<path>",
-        description: "Save full model response to a file path."
+        description: "Save full model response to a file path.",
       },
       {
         name: "prompt-file",
         type: "string",
         placeholder: "<path>",
-        description: "Read the prompt text from a file."
-      }
-    ]
+        description: "Read the prompt text from a file.",
+      },
+    ],
   },
   {
     name: "council",
@@ -151,7 +151,7 @@ export const CLI_COMMANDS = [
       name: "<prompt>",
       multiple: true,
       optional: false,
-      description: "Prompt text. Use -- before prompts starting with '-'."
+      description: "Prompt text. Use -- before prompts starting with '-'.",
     },
     options: [
       {
@@ -159,20 +159,20 @@ export const CLI_COMMANDS = [
         short: "m",
         type: "string",
         placeholder: "<m1,m2,...>",
-        description: "Comma-separated list of model IDs or aliases."
+        description: "Comma-separated list of model IDs or aliases.",
       },
       {
         name: "effort",
         short: "e",
         type: "string",
         placeholder: "<lvl>",
-        description: "Explicit reasoning effort override."
+        description: "Explicit reasoning effort override.",
       },
       {
         name: "tier",
         type: "string",
         placeholder: "<priority|ultrafast>",
-        description: "Explicit service tier override."
+        description: "Explicit service tier override.",
       },
       {
         name: "file",
@@ -180,15 +180,15 @@ export const CLI_COMMANDS = [
         type: "string",
         multiple: true,
         placeholder: "<path>",
-        description: "Shared workspace file or slice; repeatable."
+        description: "Shared workspace file or slice; repeatable.",
       },
       {
         name: "cwd",
         type: "string",
         placeholder: "<dir>",
-        description: "Base directory for resolving relative file paths."
-      }
-    ]
+        description: "Base directory for resolving relative file paths.",
+      },
+    ],
   },
   {
     name: "agent",
@@ -197,7 +197,7 @@ export const CLI_COMMANDS = [
       name: "<task>",
       multiple: true,
       optional: true,
-      description: "Task instructions (optional when --prompt-file is used). Use -- before text starting with '-'."
+      description: "Task instructions (optional when --prompt-file is used). Use -- before text starting with '-'.",
     },
     options: [
       {
@@ -205,95 +205,95 @@ export const CLI_COMMANDS = [
         short: "r",
         type: "string",
         placeholder: "<agentId>",
-        description: "Resume a previously saved subagent session."
+        description: "Resume a previously saved subagent session.",
       },
       {
         name: "agent-id",
         type: "string",
         placeholder: "<id>",
-        description: "Assign a custom persistent agentId."
+        description: "Assign a custom persistent agentId.",
       },
       {
         name: "model",
         short: "m",
         type: "string",
         placeholder: "<id>",
-        description: "Target model ID or short alias."
+        description: "Target model ID or short alias.",
       },
       {
         name: "endpoint",
         type: "string",
         placeholder: "<auto|chat|responses|messages>",
-        description: "Wire protocol endpoint selection."
+        description: "Wire protocol endpoint selection.",
       },
       {
         name: "cwd",
         type: "string",
         placeholder: "<dir>",
-        description: "Workspace root directory for the agent."
+        description: "Workspace root directory for the agent.",
       },
       {
         name: "seed",
         type: "string",
         multiple: true,
         placeholder: "<path>",
-        description: "Seed workspace file to preload into context; repeatable."
+        description: "Seed workspace file to preload into context; repeatable.",
       },
       {
         name: "write",
         type: "boolean",
-        description: "Grant file write/edit permissions to the agent."
+        description: "Grant file write/edit permissions to the agent.",
       },
       {
         name: "shell",
         type: "boolean",
-        description: "Grant shell command execution permissions to the agent."
+        description: "Grant shell command execution permissions to the agent.",
       },
       {
         name: "no-rules",
         type: "boolean",
-        description: "Disable automatic inheritance of workspace AGENTS.md / GEMINI.md / .agents/rules."
+        description: "Disable automatic inheritance of workspace AGENTS.md / GEMINI.md / .agents/rules.",
       },
       {
         name: "verify",
         type: "string",
         placeholder: "<cmd>",
-        description: "Verification command to run for self-healing checks."
+        description: "Verification command to run for self-healing checks.",
       },
       {
         name: "max-steps",
         type: "string",
         placeholder: "<n>",
         validate: (v) => parsePositiveInt(v, "--max-steps"),
-        description: "Maximum tool-calling steps per turn (positive integer)."
+        description: "Maximum tool-calling steps per turn (positive integer).",
       },
       {
         name: "effort",
         short: "e",
         type: "string",
         placeholder: "<lvl>",
-        description: "Explicit reasoning effort override."
+        description: "Explicit reasoning effort override.",
       },
       {
         name: "tier",
         type: "string",
         placeholder: "<priority|ultrafast>",
-        description: "Explicit service tier override."
+        description: "Explicit service tier override.",
       },
       {
         name: "prompt-file",
         type: "string",
         placeholder: "<path>",
-        description: "Read the task prompt from a file."
-      }
-    ]
+        description: "Read the task prompt from a file.",
+      },
+    ],
   },
   {
     name: "agent-list",
     aliases: ["agents"],
     summary: "List saved resumable Magpie subagent sessions.",
     positionals: null,
-    options: []
+    options: [],
   },
   {
     name: "swarm",
@@ -306,15 +306,15 @@ export const CLI_COMMANDS = [
         type: "string",
         required: true,
         placeholder: "<swarm-spec.json>",
-        description: "Path to the JSON swarm specification file."
+        description: "Path to the JSON swarm specification file.",
       },
       {
         name: "background",
         aliases: ["bg"],
         type: "boolean",
-        description: "Start the swarm asynchronously in the background."
-      }
-    ]
+        description: "Start the swarm asynchronously in the background.",
+      },
+    ],
   },
   {
     name: "swarm-status",
@@ -323,7 +323,7 @@ export const CLI_COMMANDS = [
       name: "[swarmId]",
       multiple: false,
       optional: true,
-      description: "Optional swarm ID (defaults to the most recent swarm)."
+      description: "Optional swarm ID (defaults to the most recent swarm).",
     },
     options: [
       {
@@ -331,21 +331,21 @@ export const CLI_COMMANDS = [
         aliases: ["swarm"],
         type: "string",
         placeholder: "<swarmId>",
-        description: "Target swarm ID."
+        description: "Target swarm ID.",
       },
       {
         name: "board",
         type: "boolean",
-        description: "Display board messages instead of swarm summary."
+        description: "Display board messages instead of swarm summary.",
       },
       {
         name: "since",
         type: "string",
         placeholder: "<seq>",
         validate: (v) => parseNonNegativeInt(v, "--since"),
-        description: "Only show board messages with sequence number > seq."
-      }
-    ]
+        description: "Only show board messages with sequence number > seq.",
+      },
+    ],
   },
   {
     name: "swarm-send",
@@ -354,7 +354,7 @@ export const CLI_COMMANDS = [
       name: "<text>",
       multiple: true,
       optional: true,
-      description: "Message body (optional when --text is used). Use -- before text starting with '-'."
+      description: "Message body (optional when --text is used). Use -- before text starting with '-'.",
     },
     options: [
       {
@@ -362,27 +362,27 @@ export const CLI_COMMANDS = [
         aliases: ["swarm"],
         type: "string",
         placeholder: "<swarmId>",
-        description: "Target swarm ID."
+        description: "Target swarm ID.",
       },
       {
         name: "to",
         type: "string",
         placeholder: "<@target>",
-        description: "Recipient mention(s) (default: @all)."
+        description: "Recipient mention(s) (default: @all).",
       },
       {
         name: "kind",
         type: "string",
         placeholder: "<message|fix_request|review|handoff|system>",
-        description: "Message kind (default: message)."
+        description: "Message kind (default: message).",
       },
       {
         name: "text",
         type: "string",
         placeholder: "<text>",
-        description: "Explicit message text."
-      }
-    ]
+        description: "Explicit message text.",
+      },
+    ],
   },
   {
     name: "swarm-retry",
@@ -391,7 +391,7 @@ export const CLI_COMMANDS = [
       name: "[swarmId]",
       multiple: false,
       optional: true,
-      description: "Optional swarm ID (defaults to the most recent swarm)."
+      description: "Optional swarm ID (defaults to the most recent swarm).",
     },
     options: [
       {
@@ -399,7 +399,7 @@ export const CLI_COMMANDS = [
         aliases: ["swarm"],
         type: "string",
         placeholder: "<swarmId>",
-        description: "Target swarm ID."
+        description: "Target swarm ID.",
       },
       {
         name: "workers",
@@ -407,15 +407,15 @@ export const CLI_COMMANDS = [
         type: "string",
         multiple: true,
         placeholder: "<name[,name...]>",
-        description: "Optional failed worker name(s) to retry (repeatable or comma-separated)."
+        description: "Optional failed worker name(s) to retry (repeatable or comma-separated).",
       },
       {
         name: "text",
         type: "string",
         placeholder: "<note>",
-        description: "Optional board note to attach when retrying failed workers."
-      }
-    ]
+        description: "Optional board note to attach when retrying failed workers.",
+      },
+    ],
   },
   {
     name: "swarm-stop",
@@ -424,7 +424,7 @@ export const CLI_COMMANDS = [
       name: "[swarmId]",
       multiple: false,
       optional: true,
-      description: "Optional swarm ID."
+      description: "Optional swarm ID.",
     },
     options: [
       {
@@ -432,20 +432,20 @@ export const CLI_COMMANDS = [
         aliases: ["swarm"],
         type: "string",
         placeholder: "<swarmId>",
-        description: "Target swarm ID."
+        description: "Target swarm ID.",
       },
       {
         name: "keep-worktrees",
         type: "boolean",
-        description: "Preserve unmerged isolated git worktrees when stopping."
-      }
-    ]
+        description: "Preserve unmerged isolated git worktrees when stopping.",
+      },
+    ],
   },
   {
     name: "swarm-list",
     summary: "List persisted Magpie swarms.",
     positionals: null,
-    options: []
+    options: [],
   },
   {
     name: "swarm-merge",
@@ -454,7 +454,7 @@ export const CLI_COMMANDS = [
       name: "[swarmId]",
       multiple: false,
       optional: true,
-      description: "Optional swarm ID."
+      description: "Optional swarm ID.",
     },
     options: [
       {
@@ -462,9 +462,9 @@ export const CLI_COMMANDS = [
         aliases: ["swarm"],
         type: "string",
         placeholder: "<swarmId>",
-        description: "Target swarm ID."
-      }
-    ]
+        description: "Target swarm ID.",
+      },
+    ],
   },
   {
     name: "config",
@@ -475,39 +475,39 @@ export const CLI_COMMANDS = [
         name: "url",
         type: "string",
         placeholder: "<url>",
-        description: "Persist a new Magpie gateway base URL."
+        description: "Persist a new Magpie gateway base URL.",
       },
       {
         name: "key",
         type: "string",
         placeholder: "<key>",
-        description: "Persist a new Magpie gateway API key."
+        description: "Persist a new Magpie gateway API key.",
       },
       {
         name: "default-model",
         type: "string",
         placeholder: "<id>",
-        description: "Persist a new default external model ID."
+        description: "Persist a new default external model ID.",
       },
       {
         name: "default-effort",
         type: "string",
         placeholder: "<lvl|default>",
-        description: "Persist a default reasoning effort (or 'default' to clear)."
+        description: "Persist a default reasoning effort (or 'default' to clear).",
       },
       {
         name: "list-agents",
         type: "boolean",
-        description: "List saved resumable subagent sessions."
+        description: "List saved resumable subagent sessions.",
       },
       {
         name: "clear-agent",
         type: "string",
         placeholder: "<agentId>",
-        description: "Delete a saved resumable subagent session."
-      }
-    ]
-  }
+        description: "Delete a saved resumable subagent session.",
+      },
+    ],
+  },
 ];
 
 const COMMAND_MAP = new Map();
@@ -564,7 +564,7 @@ export function renderTopLevelHelp(version) {
     "  node scripts/mcp-server.mjs --cli <command> [options] [-- <positionals...>]",
     "  node scripts/mcp-server.mjs --cli <command> --help",
     "",
-    "Commands:"
+    "Commands:",
   ];
   for (const def of CLI_COMMANDS) {
     lines.push(`  ${formatCommandSynopsis(def)}`);
@@ -589,7 +589,7 @@ export function renderSubcommandHelp(def, version) {
     def.summary,
     "",
     "Usage:",
-    `  ${formatCommandSynopsis(def)}`
+    `  ${formatCommandSynopsis(def)}`,
   ];
   if (def.aliases?.length) {
     lines.push(`  Aliases: ${def.aliases.join(", ")}`);
@@ -659,11 +659,14 @@ export function parseCliCommand(argv, version = "0.0.0") {
       args: rawArgv.slice(1),
       options: parseOptions,
       allowPositionals: Boolean(def.positionals),
-      strict: true
+      strict: true,
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    throw new CliUsageError(`${msg}\nRun \`node scripts/mcp-server.mjs --cli ${def.name} --help\` for usage.`, def.name);
+    throw new CliUsageError(
+      `${msg}\nRun \`node scripts/mcp-server.mjs --cli ${def.name} --help\` for usage.`,
+      def.name,
+    );
   }
 
   if (parsed.values.help) {
@@ -673,7 +676,7 @@ export function parseCliCommand(argv, version = "0.0.0") {
   if (def.positionals && !def.positionals.multiple && parsed.positionals.length > 1) {
     throw new CliUsageError(
       `Unexpected positional argument "${parsed.positionals[1]}" for --cli ${def.name}.\nRun \`node scripts/mcp-server.mjs --cli ${def.name} --help\` for usage.`,
-      def.name
+      def.name,
     );
   }
 
@@ -703,7 +706,7 @@ export function parseCliCommand(argv, version = "0.0.0") {
       if (val === undefined || (typeof val === "string" && !val.trim())) {
         throw new CliUsageError(
           `--${opt.name} ${opt.placeholder || "<value>"} is required for --cli ${def.name}.\nRun \`node scripts/mcp-server.mjs --cli ${def.name} --help\` for usage.`,
-          def.name
+          def.name,
         );
       }
     }
@@ -720,7 +723,7 @@ export function parseCliCommand(argv, version = "0.0.0") {
     command: def.name,
     options: resolved,
     positionals: parsed.positionals,
-    json: Boolean(resolved.json)
+    json: Boolean(resolved.json),
   };
 }
 
@@ -737,8 +740,8 @@ async function resolveToolInvocation(parsed) {
       toolArgs: {
         provider: opts.provider,
         search: opts.search,
-        refresh: Boolean(opts.refresh)
-      }
+        refresh: Boolean(opts.refresh),
+      },
     };
   }
 
@@ -754,8 +757,8 @@ async function resolveToolInvocation(parsed) {
       toolArgs: {
         action: opts.board ? "board" : "status",
         swarmId: opts.id ?? positionals[0],
-        sinceSeq: opts.since
-      }
+        sinceSeq: opts.since,
+      },
     };
   }
 
@@ -768,8 +771,8 @@ async function resolveToolInvocation(parsed) {
         swarmId: opts.id,
         to: opts.to ?? "@all",
         kind: opts.kind ?? "message",
-        text
-      }
+        text,
+      },
     };
   }
 
@@ -785,34 +788,34 @@ async function resolveToolInvocation(parsed) {
     }
     const toolArgs = {
       action: "retry",
-      swarmId: opts.id ?? positionals[0]
+      swarmId: opts.id ?? positionals[0],
     };
     if (workerList.length > 0) toolArgs.workers = workerList;
     if (opts.text !== undefined) toolArgs.text = opts.text;
     return {
       toolName: "magpie_swarm_control",
-      toolArgs
+      toolArgs,
     };
   }
 
   if (command === "swarm-stop") {
     const toolArgs = {
       action: "stop",
-      swarmId: opts.id ?? positionals[0]
+      swarmId: opts.id ?? positionals[0],
     };
     if (opts["keep-worktrees"]) {
       toolArgs.cleanupWorktrees = false;
     }
     return {
       toolName: "magpie_swarm_control",
-      toolArgs
+      toolArgs,
     };
   }
 
   if (command === "swarm-list") {
     return {
       toolName: "magpie_swarm_control",
-      toolArgs: { action: "list" }
+      toolArgs: { action: "list" },
     };
   }
 
@@ -821,8 +824,8 @@ async function resolveToolInvocation(parsed) {
       toolName: "magpie_swarm_control",
       toolArgs: {
         action: "merge",
-        swarmId: opts.id ?? positionals[0]
-      }
+        swarmId: opts.id ?? positionals[0],
+      },
     };
   }
 
@@ -840,8 +843,8 @@ async function resolveToolInvocation(parsed) {
         cwd: opts.cwd,
         sessionId: opts.session,
         saveToFile: opts.out,
-        prompt: promptText
-      }
+        prompt: promptText,
+      },
     };
   }
 
@@ -854,8 +857,8 @@ async function resolveToolInvocation(parsed) {
         serviceTier: opts.tier,
         files: opts.file,
         cwd: opts.cwd,
-        prompt: positionals.join(" ")
-      }
+        prompt: positionals.join(" "),
+      },
     };
   }
 
@@ -880,15 +883,15 @@ async function resolveToolInvocation(parsed) {
         maxSteps: opts["max-steps"],
         reasoningEffort: opts.effort,
         serviceTier: opts.tier,
-        task: taskText
-      }
+        task: taskText,
+      },
     };
   }
 
   if (command === "agent-list") {
     return {
       toolName: "magpie_config",
-      toolArgs: { action: "list_agents" }
+      toolArgs: { action: "list_agents" },
     };
   }
 
@@ -898,14 +901,14 @@ async function resolveToolInvocation(parsed) {
         toolName: "magpie_config",
         toolArgs: {
           action: "clear_agent",
-          agentId: opts["clear-agent"]
-        }
+          agentId: opts["clear-agent"],
+        },
       };
     }
     if (opts["list-agents"]) {
       return {
         toolName: "magpie_config",
-        toolArgs: { action: "list_agents" }
+        toolArgs: { action: "list_agents" },
       };
     }
     const hasMutation =
@@ -920,8 +923,8 @@ async function resolveToolInvocation(parsed) {
         baseUrl: opts.url,
         apiKey: opts.key,
         defaultModel: opts["default-model"],
-        defaultReasoningEffort: opts["default-effort"]
-      }
+        defaultReasoningEffort: opts["default-effort"],
+      },
     };
   }
 
@@ -930,13 +933,7 @@ async function resolveToolInvocation(parsed) {
 
 export async function runCli(
   argv,
-  {
-    server,
-    version = "0.0.0",
-    extractToolText,
-    stdout = process.stdout,
-    stderr = process.stderr
-  }
+  { server, version = "0.0.0", extractToolText, stdout = process.stdout, stderr = process.stderr },
 ) {
   let parsed;
   try {
@@ -964,10 +961,8 @@ export async function runCli(
       const payload = {
         ok: !failed,
         command: parsed.command,
-        data: result && typeof result === "object" && "structuredContent" in result
-          ? result.structuredContent
-          : null,
-        text
+        data: result && typeof result === "object" && "structuredContent" in result ? result.structuredContent : null,
+        text,
       };
       stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
     } else {
@@ -978,9 +973,7 @@ export async function runCli(
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (parsed.json) {
-      stdout.write(
-        `${JSON.stringify({ ok: false, command: parsed.command, error: message }, null, 2)}\n`
-      );
+      stdout.write(`${JSON.stringify({ ok: false, command: parsed.command, error: message }, null, 2)}\n`);
     } else {
       stderr.write(`Error: ${message}\n`);
     }

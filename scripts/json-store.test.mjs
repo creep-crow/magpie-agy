@@ -7,19 +7,13 @@ import path from "node:path";
 import { describe, it } from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { promisify } from "node:util";
-import {
-  getConfigFilePath,
-  getSessionsDir,
-  readStoredConfigSync,
-  resolveRuntimeConfig,
-  updateStoredConfig
-} from "./config.mjs";
+import { getConfigFilePath, getSessionsDir, readStoredConfigSync, updateStoredConfig } from "./config.mjs";
 import {
   getBackupPath,
   getLockPath,
   JsonStoreCorruptionError,
   withJsonFileLock,
-  writeJsonAtomicWithBackup
+  writeJsonAtomicWithBackup,
 } from "./json-store.mjs";
 import {
   appendSessionTurn,
@@ -27,7 +21,7 @@ import {
   clearStoredSession,
   listStoredSessions,
   loadSessionHistory,
-  saveSessionHistory
+  saveSessionHistory,
 } from "./magpie-client.mjs";
 import { isRecordJsonFile } from "./metadata-index.mjs";
 
@@ -54,7 +48,7 @@ async function withTempDataDir(fn) {
 
 async function runFreshNodeEval(code, env) {
   const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", code], {
-    env
+    env,
   });
   return JSON.parse(stdout.trim());
 }
@@ -95,7 +89,7 @@ async function startMockGateway(handler) {
     close: async () => {
       server.closeAllConnections?.();
       await new Promise((resolve) => server.close(resolve));
-    }
+    },
   };
 }
 
@@ -110,9 +104,9 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
           apiKey: "sk-test-secret-1234",
           baseUrl: "http://127.0.0.1:4123",
           defaultModel: "codex/gpt-6.2-sol",
-          aliases: { fastsol: "codex/gpt-6.2-sol", reviewer: "cpa/claude-opus-5-5" }
+          aliases: { fastsol: "codex/gpt-6.2-sol", reviewer: "cpa/claude-opus-5-5" },
         },
-        env
+        env,
       );
 
       // Verify .bak exists and no stray .tmp/.lock files remain
@@ -136,7 +130,7 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
       const readback = await runFreshNodeEval(
         `import { readStoredConfigSync, resolveRuntimeConfig } from ${JSON.stringify(CONFIG_MODULE_URL)};
          console.log(JSON.stringify({ stored: readStoredConfigSync(process.env), runtime: resolveRuntimeConfig({}, process.env) }));`,
-        env
+        env,
       );
 
       assert.equal(readback.stored.apiKey, "sk-test-secret-1234");
@@ -159,9 +153,9 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
         {
           apiKey: "sk-keep-me",
           baseUrl: "http://127.0.0.1:4124",
-          defaultModel: "codex/gpt-6.2-sol"
+          defaultModel: "codex/gpt-6.2-sol",
         },
-        env
+        env,
       );
 
       // Delete backup and truncate primary file
@@ -178,10 +172,10 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
 
       assert.ok(caught instanceof JsonStoreCorruptionError, "Expected JsonStoreCorruptionError");
       assert.equal(caught.code, "ERR_JSON_STORE_CORRUPT");
-      assert.ok(caught.quarantinePath && caught.quarantinePath.endsWith(".corrupt"));
+      assert.ok(caught.quarantinePath?.endsWith(".corrupt"));
       assert.ok(
         caught.message.includes(caught.quarantinePath),
-        `Expected error message to name quarantined path "${caught.quarantinePath}", got: ${caught.message}`
+        `Expected error message to name quarantined path "${caught.quarantinePath}", got: ${caught.message}`,
       );
 
       // Primary file must NOT have been overwritten
@@ -191,7 +185,10 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
       await assertNoStrayTempOrLockFiles(tmpDir);
 
       // Sync read must also fail closed rather than silently returning {}
-      assert.throws(() => readStoredConfigSync(env), (err) => err?.code === "ERR_JSON_STORE_CORRUPT");
+      assert.throws(
+        () => readStoredConfigSync(env),
+        (err) => err?.code === "ERR_JSON_STORE_CORRUPT",
+      );
     });
   });
 
@@ -199,7 +196,7 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
     await withTempDataDir(async ({ tmpDir, env }) => {
       await Promise.all([
         updateStoredConfig({ baseUrl: "http://127.0.0.1:4000" }, env),
-        updateStoredConfig({ defaultModel: "codex/gpt-6.2-sol" }, env)
+        updateStoredConfig({ defaultModel: "codex/gpt-6.2-sol" }, env),
       ]);
 
       await assertNoStrayTempOrLockFiles(tmpDir);
@@ -207,7 +204,7 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
       const readback = await runFreshNodeEval(
         `import { readStoredConfigSync } from ${JSON.stringify(CONFIG_MODULE_URL)};
          console.log(JSON.stringify(readStoredConfigSync(process.env)));`,
-        env
+        env,
       );
 
       assert.equal(readback.baseUrl, "http://127.0.0.1:4000");
@@ -226,9 +223,9 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
         "codex/gpt-6.2-sol",
         [
           { role: "user", content: "turn 1 question" },
-          { role: "assistant", content: "turn 1 answer" }
+          { role: "assistant", content: "turn 1 answer" },
         ],
-        env
+        env,
       );
 
       // Truncate s1.json and append turn 2
@@ -238,7 +235,7 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
       // Concurrent turn commits on s2
       await Promise.all([
         appendSessionTurn("s2", "codex/gpt-6.2-sol", "s2 qA", "s2 aA", env),
-        appendSessionTurn("s2", "codex/gpt-6.2-sol", "s2 qB", "s2 aB", env)
+        appendSessionTurn("s2", "codex/gpt-6.2-sol", "s2 qB", "s2 aB", env),
       ]);
 
       await assertNoStrayTempOrLockFiles(sessionsDir);
@@ -254,23 +251,20 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
          const s2 = await loadSessionHistory("s2", process.env);
          const list = await listStoredSessions(process.env);
          console.log(JSON.stringify({ s1, s2, list }));`,
-        env
+        env,
       );
 
       assert.equal(readback.s1.messages.length, 4);
       assert.deepEqual(
         readback.s1.messages.map((m) => m.content),
-        ["turn 1 question", "turn 1 answer", "turn 2 question", "turn 2 answer"]
+        ["turn 1 question", "turn 1 answer", "turn 2 question", "turn 2 answer"],
       );
 
       assert.equal(readback.s2.messages.length, 4);
       const s2Contents = new Set(readback.s2.messages.map((m) => m.content));
       assert.deepEqual(s2Contents, new Set(["s2 qA", "s2 aA", "s2 qB", "s2 aB"]));
 
-      assert.deepEqual(
-        readback.list.map((entry) => entry.sessionId).sort(),
-        ["s1", "s2"]
-      );
+      assert.deepEqual(readback.list.map((entry) => entry.sessionId).sort(), ["s1", "s2"]);
     });
   });
 
@@ -284,8 +278,8 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
           res.writeHead(200, { "content-type": "application/json" });
           res.end(
             JSON.stringify({
-              data: [{ id: "auto/gpt-6.2-sol", owned_by: "auto", native_endpoints: ["/v1/chat/completions"] }]
-            })
+              data: [{ id: "auto/gpt-6.2-sol", owned_by: "auto", native_endpoints: ["/v1/chat/completions"] }],
+            }),
           );
           return;
         }
@@ -305,10 +299,10 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
                 {
                   index: 0,
                   message: { role: "assistant", content: `reply:${prompt}` },
-                  finish_reason: "stop"
-                }
-              ]
-            })
+                  finish_reason: "stop",
+                },
+              ],
+            }),
           );
           return;
         }
@@ -320,24 +314,28 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
         const configOverrides = {
           baseUrl: gateway.baseUrl,
           apiKey: "test-key",
-          stream: false
+          stream: false,
         };
 
         const [r1, r2] = await Promise.all([
           askMagpieModel({ prompt: "first prompt", sessionId: "concurrent_chat", configOverrides }, env),
-          askMagpieModel({ prompt: "second prompt", sessionId: "concurrent_chat", configOverrides }, env)
+          askMagpieModel({ prompt: "second prompt", sessionId: "concurrent_chat", configOverrides }, env),
         ]);
 
         assert.equal(r1.content, "reply:first prompt");
         assert.equal(r2.content, "reply:second prompt");
-        assert.equal(maxConcurrentChatCalls, 2, "Expected both network requests to run concurrently without lock serialization");
+        assert.equal(
+          maxConcurrentChatCalls,
+          2,
+          "Expected both network requests to run concurrently without lock serialization",
+        );
 
         const history = await loadSessionHistory("concurrent_chat", env);
         assert.equal(history.messages.length, 4);
         const contents = new Set(history.messages.map((m) => m.content));
         assert.deepEqual(
           contents,
-          new Set(["first prompt", "reply:first prompt", "second prompt", "reply:second prompt"])
+          new Set(["first prompt", "reply:first prompt", "second prompt", "reply:second prompt"]),
         );
         await assertNoStrayTempOrLockFiles(getSessionsDir(env));
       } finally {
@@ -357,9 +355,9 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
         "codex/gpt-6.2-sol",
         [
           { role: "user", content: "u1" },
-          { role: "assistant", content: "a1" }
+          { role: "assistant", content: "a1" },
         ],
-        env
+        env,
       );
 
       // Corrupt both primary and backup
@@ -368,15 +366,15 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
 
       await assert.rejects(
         () => loadSessionHistory("broken", env),
-        (err) => err?.code === "ERR_JSON_STORE_CORRUPT" && err.message.includes(".corrupt")
+        (err) => err?.code === "ERR_JSON_STORE_CORRUPT" && err.message.includes(".corrupt"),
       );
       await assert.rejects(
         () => appendSessionTurn("broken", "codex/gpt-6.2-sol", "u2", "a2", env),
-        (err) => err?.code === "ERR_JSON_STORE_CORRUPT" && err.message.includes(".corrupt")
+        (err) => err?.code === "ERR_JSON_STORE_CORRUPT" && err.message.includes(".corrupt"),
       );
       await assert.rejects(
         () => saveSessionHistory("broken", "codex/gpt-6.2-sol", [{ role: "user", content: "u3" }], env),
-        (err) => err?.code === "ERR_JSON_STORE_CORRUPT" && err.message.includes(".corrupt")
+        (err) => err?.code === "ERR_JSON_STORE_CORRUPT" && err.message.includes(".corrupt"),
       );
 
       // Primary file must still be untouched
@@ -390,7 +388,11 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
       const lockPath = getLockPath(cfgPath);
 
       // Create an artificially stale lockfile (mtime 10 seconds in the past)
-      await fsp.writeFile(lockPath, JSON.stringify({ pid: 999999, createdAt: Date.now() - 10000, token: "stale" }), "utf8");
+      await fsp.writeFile(
+        lockPath,
+        JSON.stringify({ pid: 999999, createdAt: Date.now() - 10000, token: "stale" }),
+        "utf8",
+      );
       const past = new Date(Date.now() - 10_000);
       await fsp.utimes(lockPath, past, past);
 
@@ -400,7 +402,7 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
         async () => {
           ran = true;
         },
-        { staleMs: 500, timeoutMs: 2000 }
+        { staleMs: 500, timeoutMs: 2000 },
       );
       assert.equal(ran, true);
       await assertNoStrayTempOrLockFiles(tmpDir);
@@ -411,14 +413,14 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
           `import { updateStoredConfig } from ${JSON.stringify(CONFIG_MODULE_URL)};
            await updateStoredConfig({ baseUrl: "http://127.0.0.1:4555" }, process.env);
            console.log(JSON.stringify({ ok: true }));`,
-          env
+          env,
         ),
         runFreshNodeEval(
           `import { updateStoredConfig } from ${JSON.stringify(CONFIG_MODULE_URL)};
            await updateStoredConfig({ timeoutMs: 75000, aliases: { crossproc: "codex/gpt-6.2-sol" } }, process.env);
            console.log(JSON.stringify({ ok: true }));`,
-          env
-        )
+          env,
+        ),
       ]);
 
       const stored = readStoredConfigSync(env);
@@ -447,9 +449,9 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
         "codex/gpt-6.2-sol",
         [
           { role: "user", content: "hi" },
-          { role: "assistant", content: "hello" }
+          { role: "assistant", content: "hello" },
         ],
-        env
+        env,
       );
       await fsp.access(bakPath);
 
@@ -486,7 +488,7 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
               "codex/gpt-6.2-sol",
               "single turn prompt",
               "single turn reply",
-              env
+              env,
             );
             break;
           } catch {
@@ -505,7 +507,7 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
         assert.equal(history.messages.length, 2);
         assert.deepEqual(
           history.messages.map((m) => m.content),
-          ["single turn prompt", "single turn reply"]
+          ["single turn prompt", "single turn reply"],
         );
         const sessions = await listStoredSessions(env);
         assert.equal(sessions.find((s) => s.sessionId === "retry_bak_eio")?.turns, 1);
@@ -552,7 +554,7 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
               "codex/gpt-6.2-sol",
               "retry prompt",
               "retry reply",
-              env
+              env,
             );
             break;
           } catch (err) {
@@ -574,10 +576,10 @@ describe("Shared atomic JSON store with backup recovery and serialized updates",
         assert.equal(history.messages.length, 2);
         assert.deepEqual(
           history.messages.map((m) => m.content),
-          ["retry prompt", "retry reply"]
+          ["retry prompt", "retry reply"],
         );
         const bakData = JSON.parse(
-          await fsp.readFile(getBackupPath(path.join(sessionsDir, "retry_primary_eio.json")), "utf8")
+          await fsp.readFile(getBackupPath(path.join(sessionsDir, "retry_primary_eio.json")), "utf8"),
         );
         assert.equal(bakData.messages.length, 2);
         await assertNoStrayTempOrLockFiles(sessionsDir);

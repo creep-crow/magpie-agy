@@ -3,12 +3,8 @@ import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { performance } from "node:perf_hooks";
-import {
-  cleanupSwarmWorktrees,
-  createWorkerWorktree,
-  mergeSwarmWorktrees
-} from "./worktree-manager.mjs";
 import { loadWorkspaceRules } from "./workspace-rules.mjs";
+import { cleanupSwarmWorktrees, createWorkerWorktree, mergeSwarmWorktrees } from "./worktree-manager.mjs";
 
 function runGitSync(args, cwd) {
   const res = spawnSync("git", args, { cwd, encoding: "utf8", windowsHide: true });
@@ -54,23 +50,19 @@ async function benchWorktrees(workerCount, runs = 3) {
           swarmId: `bench-${workerCount}-${run}`,
           workerName: `worker-${i}`,
           workspaceRoot: repoDir,
-          dataDir
+          dataDir,
         });
         await fsp.writeFile(
           path.join(wt.worktreePath, "src", `file-${i}.js`),
           `export const v = ${i + 100};\n`,
-          "utf8"
+          "utf8",
         );
-        await fsp.writeFile(
-          path.join(wt.worktreePath, "src", `added-${i}.js`),
-          `export const a = ${i};\n`,
-          "utf8"
-        );
+        await fsp.writeFile(path.join(wt.worktreePath, "src", `added-${i}.js`), `export const a = ${i};\n`, "utf8");
         workers.push({
           name: `worker-${i}`,
           worktreePath: wt.worktreePath,
           branch: wt.branch,
-          baseCommit: wt.baseCommit
+          baseCommit: wt.baseCommit,
         });
       }
 
@@ -96,7 +88,7 @@ async function benchWorktrees(workerCount, runs = 3) {
   return {
     workerCount,
     mergeMedianMs: median(mergeTimes),
-    cleanupMedianMs: median(cleanupTimes)
+    cleanupMedianMs: median(cleanupTimes),
   };
 }
 
@@ -109,7 +101,7 @@ async function benchRulePreload(workerCount = 8, runs = 3) {
       await fsp.writeFile(
         path.join(rootDir, ".agents", "rules", `rule-${i}.md`),
         `---\ntrigger: glob\nglobs: "src/**/*.js"\ndescription: Rule ${i}\n---\nRule body ${i}\n`,
-        "utf8"
+        "utf8",
       );
     }
 
@@ -130,7 +122,7 @@ async function benchRulePreload(workerCount = 8, runs = 3) {
     return {
       workerCount,
       singleMedianMs: median(singleTimes),
-      repeatedMedianMs: median(repeatedTimes)
+      repeatedMedianMs: median(repeatedTimes),
     };
   } finally {
     await fsp.rm(rootDir, { recursive: true, force: true }).catch(() => {});
@@ -149,7 +141,7 @@ async function main() {
   console.log(`- 8 worktrees mergeSwarmWorktrees:   ${wt8.mergeMedianMs.toFixed(2)} ms`);
   console.log(`- 8 worktrees cleanupSwarmWorktrees: ${wt8.cleanupMedianMs.toFixed(2)} ms`);
   console.log(
-    `- 8 workers loadWorkspaceRules:      1x=${rules8.singleMedianMs.toFixed(2)} ms vs 8x=${rules8.repeatedMedianMs.toFixed(2)} ms`
+    `- 8 workers loadWorkspaceRules:      1x=${rules8.singleMedianMs.toFixed(2)} ms vs 8x=${rules8.repeatedMedianMs.toFixed(2)} ms`,
   );
 }
 

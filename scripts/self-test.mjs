@@ -7,8 +7,8 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import zlib from "node:zlib";
 import { compactMessagesIfNeeded } from "./agent-loop.mjs";
-import { runPostEditSyntaxCheck } from "./code-intel.mjs";
-import { loadWorkspaceRules } from "./workspace-rules.mjs";
+import { runPostEditSyntaxCheck, searchWorkspaceText } from "./code-intel.mjs";
+import { compileGlobMatcher, loadWorkspaceRules } from "./workspace-rules.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SERVER_PATH = path.join(__dirname, "mcp-server.mjs");
@@ -342,7 +342,127 @@ async function main() {
     assert.equal(badSyn.ok, false);
     assert.ok(badSyn.diagnostic.length > 0, "Expected non-empty syntax diagnostic");
     await fsp.rm(badJsPath, { force: true });
-    console.log("   OK -> Smart 180K sliding compaction & runPostEditSyntaxCheck verified");
+
+    // 4d. compileGlobMatcher matchBasename, brace expansion & caseInsensitive checks
+    const basenameOn = compileGlobMatcher("*.mjs", { matchBasename: true });
+    assert.equal(basenameOn("app.mjs"), true);
+    assert.equal(basenameOn("src/nested/app.mjs"), true);
+    assert.equal(basenameOn("src/nested/app.js"), false);
+
+    const basenameOff = compileGlobMatcher("*.mjs", { matchBasename: false });
+    assert.equal(basenameOff("app.mjs"), true);
+    assert.equal(basenameOff("src/nested/app.mjs"), false);
+
+    const defaultBasename = compileGlobMatcher("*.mjs");
+    assert.equal(defaultBasename("app.mjs"), true);
+    assert.equal(defaultBasename("src/nested/app.mjs"), false);
+
+    const doubleStarBasename = compileGlobMatcher("**", { matchBasename: true });
+    assert.equal(doubleStarBasename("app.mjs"), true);
+    assert.equal(doubleStarBasename("src/nested/app.js"), true);
+
+    const braceBasenameOn = compileGlobMatcher("{*.mjs,src/*.js}", { matchBasename: true });
+    assert.equal(braceBasenameOn("root.mjs"), true);
+    assert.equal(braceBasenameOn("nested/deep.mjs"), true);
+    assert.equal(braceBasenameOn("src/util.js"), true);
+    assert.equal(braceBasenameOn("other/src/util.js"), false);
+    assert.equal(braceBasenameOn("src/sub/util.js"), false);
+
+    const braceBasenameOff = compileGlobMatcher("{*.mjs,src/*.js}", { matchBasename: false });
+    assert.equal(braceBasenameOff("root.mjs"), true);
+    assert.equal(braceBasenameOff("nested/deep.mjs"), false);
+    assert.equal(braceBasenameOff("src/util.js"), true);
+
+    const winCaseInsensitive = compileGlobMatcher("*.mjs", { caseInsensitive: true, matchBasename: true });
+    assert.equal(winCaseInsensitive("SRC/App.MJS"), true);
+    const caseSensitive = compileGlobMatcher("*.mjs", { caseInsensitive: false, matchBasename: true });
+    assert.equal(caseSensitive("SRC/App.MJS"), false);
+
+    const charClassMatcher = compileGlobMatcher("file[0-9].mjs", { matchBasename: true });
+    assert.equal(charClassMatcher("dir/file7.mjs"), true);
+    assert.equal(charClassMatcher("dir/filex.mjs"), false);
+
+    // 4e. searchWorkspaceText fileGlob filtering across js and git-grep engines
+    const tmpGlobSearchDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-glob-search-"));
+    try {
+      runGit(["init"], tmpGlobSearchDir);
+      runGit(["config", "user.email", "selftest@magpie.local"], tmpGlobSearchDir);
+      runGit(["config", "user.name", "Magpie SelfTest"], tmpGlobSearchDir);
+      runGit(["config", "core.autocrlf", "false"], tmpGlobSearchDir);
+      await fsp.mkdir(path.join(tmpGlobSearchDir, "src", "sub"), { recursive: true });
+      await fsp.writeFile(path.join(tmpGlobSearchDir, "root.mjs"), "const FIND_ME = 'root-mjs';\n", "utf8");
+      await fsp.writeFile(path.join(tmpGlobSearchDir, "src", "app.mjs"), "const FIND_ME = 'src-mjs';\n", "utf8");
+      await fsp.writeFile(path.join(tmpGlobSearchDir, "src", "util.js"), "const FIND_ME = 'src-js';\n", "utf8");
+      await fsp.writeFile(path.join(tmpGlobSearchDir, "src", "sub", "deep.js"), "const FIND_ME = 'deep-js';\n", "utf8");
+      await fsp.writeFile(path.join(tmpGlobSearchDir, "notes.txt"), "FIND_ME = 'notes-txt'\n", "utf8");
+      runGit(["add", "."], tmpGlobSearchDir);
+      runGit(["commit", "-m", "init glob search fixtures"], tmpGlobSearchDir);
+
+      for (const engine of ["js", "git-grep"]) {
+        const omittedRes = await searchWorkspaceText({
+          workspaceRoot: tmpGlobSearchDir,
+          query: "FIND_ME",
+          _forceEngine: engine
+        });
+        assert.equal(omittedRes.engine, engine);
+        assert.equal(omittedRes.matchCount, 5, `[${engine}] omitted fileGlob should match all 5 files`);
+
+        for (const emptyGlob of ["", "/", "./"]) {
+          const emptyRes = await searchWorkspaceText({
+            workspaceRoot: tmpGlobSearchDir,
+            query: "FIND_ME",
+            fileGlob: emptyGlob,
+            _forceEngine: engine
+          });
+          assert.equal(emptyRes.engine, engine);
+          assert.equal(
+            emptyRes.matchCount,
+            5,
+            `[${engine}] empty/slash-only fileGlob (${JSON.stringify(emptyGlob)}) should not filter out files`
+          );
+        }
+
+        const slashFreeRes = await searchWorkspaceText({
+          workspaceRoot: tmpGlobSearchDir,
+          query: "FIND_ME",
+          fileGlob: "*.mjs",
+          _forceEngine: engine
+        });
+        assert.equal(slashFreeRes.engine, engine);
+        assert.equal(slashFreeRes.matchCount, 2, `[${engine}] *.mjs should match root.mjs and src/app.mjs`);
+        assert.ok(slashFreeRes.formatted.includes("root.mjs:"));
+        assert.ok(slashFreeRes.formatted.includes("src/app.mjs:"));
+        assert.ok(!slashFreeRes.formatted.includes("src/util.js:"));
+
+        const pathQualifiedRes = await searchWorkspaceText({
+          workspaceRoot: tmpGlobSearchDir,
+          query: "FIND_ME",
+          fileGlob: "src/*.js",
+          _forceEngine: engine
+        });
+        assert.equal(pathQualifiedRes.engine, engine);
+        assert.equal(pathQualifiedRes.matchCount, 1, `[${engine}] src/*.js should match only src/util.js`);
+        assert.ok(pathQualifiedRes.formatted.includes("src/util.js:"));
+        assert.ok(!pathQualifiedRes.formatted.includes("src/sub/deep.js:"));
+
+        const braceQualifiedRes = await searchWorkspaceText({
+          workspaceRoot: tmpGlobSearchDir,
+          query: "FIND_ME",
+          fileGlob: "{*.mjs,src/*.js}",
+          _forceEngine: engine
+        });
+        assert.equal(braceQualifiedRes.engine, engine);
+        assert.equal(braceQualifiedRes.matchCount, 3, `[${engine}] {*.mjs,src/*.js} should match 3 files`);
+        assert.ok(braceQualifiedRes.formatted.includes("root.mjs:"));
+        assert.ok(braceQualifiedRes.formatted.includes("src/app.mjs:"));
+        assert.ok(braceQualifiedRes.formatted.includes("src/util.js:"));
+        assert.ok(!braceQualifiedRes.formatted.includes("src/sub/deep.js:"));
+      }
+    } finally {
+      await fsp.rm(tmpGlobSearchDir, { recursive: true, force: true }).catch(() => {});
+    }
+
+    console.log("   OK -> Smart 180K sliding compaction, runPostEditSyntaxCheck, compileGlobMatcher & searchWorkspaceText verified");
 
     console.log(
       "5. Testing live Subagent Parity on codex/gpt-6.1-terra: native /v1/responses loop, AGENTS.md + glob rule activation, outline_files, git_diff, instant post-edit syntax catch, and resumeAgentId..."

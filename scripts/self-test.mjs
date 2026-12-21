@@ -1162,7 +1162,7 @@ async function main() {
         const swarmsDir = path.join(tmpDataDir, "swarms");
         await fsp.mkdir(swarmsDir, { recursive: true });
 
-        // Case A: UI safe stop (cleanupWorktrees: false) preserves worktree, then merge applies edits cleanly
+        // Case A: UI safe stop (cleanupWorktrees: false) preserves worktrees, then merge applies only done workers and skips stopped workers
         const keepSwarmId = "swarm_safe_stop_keep";
         const wtKeep = await createWorkerWorktree({
           workspaceRoot: tmpStopRepo,
@@ -1170,7 +1170,14 @@ async function main() {
           workerName: "author",
           dataDir: tmpDataDir
         });
+        const wtStopped = await createWorkerWorktree({
+          workspaceRoot: tmpStopRepo,
+          swarmId: keepSwarmId,
+          workerName: "in_progress",
+          dataDir: tmpDataDir
+        });
         await fsp.writeFile(path.join(wtKeep.worktreePath, "preserved.txt"), "kept edit\n", "utf8");
+        await fsp.writeFile(path.join(wtStopped.worktreePath, "partial.txt"), "unfinished edit\n", "utf8");
         const keepSnap = {
           swarmId: keepSwarmId,
           title: "Safe Stop Keep Test",
@@ -1188,7 +1195,7 @@ async function main() {
               task: "Write preserved.txt",
               dependsOn: [],
               phase: 0,
-              status: "working",
+              status: "done",
               isolatedWorktree: true,
               worktreePath: wtKeep.worktreePath,
               baseCommit: wtKeep.baseCommit,
@@ -1198,6 +1205,26 @@ async function main() {
               filesModified: ["preserved.txt"],
               verifyResult: null,
               tokens: { prompt: 100, completion: 50 },
+              lastSummary: "Wrote preserved.txt",
+              error: null
+            },
+            {
+              name: "in_progress",
+              role: "author",
+              model: "codex/gpt-6.2-astra",
+              task: "Write partial.txt",
+              dependsOn: [],
+              phase: 0,
+              status: "working",
+              isolatedWorktree: true,
+              worktreePath: wtStopped.worktreePath,
+              baseCommit: wtStopped.baseCommit,
+              stepsExecuted: 1,
+              wakeups: 0,
+              filesRead: [],
+              filesModified: ["partial.txt"],
+              verifyResult: null,
+              tokens: { prompt: 60, completion: 20 },
               lastSummary: "",
               error: null
             }
@@ -1216,21 +1243,35 @@ async function main() {
         const stoppedKeep = stopKeepRes.structuredContent?.swarm;
         assert.equal(stoppedKeep?.status, "stopped");
         assert.equal(stoppedKeep?.worktreesCleanedUp, false);
-        assert.equal(fs.existsSync(wtKeep.worktreePath), true, "Worktree must remain on disk when cleanupWorktrees=false");
+        assert.equal(fs.existsSync(wtKeep.worktreePath), true, "Done worktree must remain on disk when cleanupWorktrees=false");
+        assert.equal(fs.existsSync(wtStopped.worktreePath), true, "Stopped worktree must remain on disk when cleanupWorktrees=false");
+        assert.equal(stoppedKeep?.workers?.[0]?.status, "done");
         assert.equal(stoppedKeep?.workers?.[0]?.worktreePath, wtKeep.worktreePath);
+        assert.equal(stoppedKeep?.workers?.[1]?.status, "stopped");
+        assert.equal(stoppedKeep?.workers?.[1]?.worktreePath, wtStopped.worktreePath);
 
         const mergeAfterStopRes = await client.request("tools/call", {
           name: "magpie_ui_merge_worktrees",
           arguments: { swarmId: keepSwarmId }
         });
-        assert.ok(!mergeAfterStopRes.isError, "magpie_ui_merge_worktrees should succeed on stopped swarm");
+        assert.ok(!mergeAfterStopRes.isError, "magpie_ui_merge_worktrees should succeed on stopped swarm with a done worker");
         assert.equal(mergeAfterStopRes.structuredContent?.mergeResult?.ok, true);
+        assert.deepEqual(mergeAfterStopRes.structuredContent?.mergeResult?.mergedWorkers, ["author"]);
+        assert.equal(mergeAfterStopRes.structuredContent?.mergeResult?.skippedWorkers?.length, 1);
+        assert.equal(mergeAfterStopRes.structuredContent?.mergeResult?.skippedWorkers?.[0]?.name, "in_progress");
+        assert.equal(mergeAfterStopRes.structuredContent?.mergeResult?.skippedWorkers?.[0]?.status, "stopped");
         assert.equal(
           await fsp.readFile(path.join(tmpStopRepo, "preserved.txt"), "utf8"),
           "kept edit\n",
-          "Preserved worktree edit must merge cleanly after stop"
+          "Preserved done worktree edit must merge cleanly after stop"
         );
-        assert.equal(fs.existsSync(wtKeep.worktreePath), false, "Merged worktree should be cleaned up after merge");
+        assert.equal(
+          fs.existsSync(path.join(tmpStopRepo, "partial.txt")),
+          false,
+          "Stopped worker partial edit must not be merged into main repo"
+        );
+        assert.equal(fs.existsSync(wtKeep.worktreePath), false, "Merged done worktree should be cleaned up after merge");
+        assert.equal(fs.existsSync(wtStopped.worktreePath), true, "Skipped stopped worktree must remain intact on disk");
 
         // Case B: Default stop (cleanupWorktrees omitted) cleans up worktree for CLI backward compatibility
         const delSwarmId = "swarm_safe_stop_default_cleanup";

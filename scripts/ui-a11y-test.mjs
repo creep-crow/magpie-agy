@@ -1813,11 +1813,462 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
   }
 }
 
+export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML_PATH) {
+  const html = fs.readFileSync(htmlPath, "utf8");
+  const { bodyHtml, scriptCode } = extractBodyAndScript(html);
+
+  const document = new MiniDocument();
+  parseHtmlInto(document, document.body, bodyHtml);
+
+  const windowListeners = new Map();
+  const hostCalls = [];
+  const timers = new Set();
+  const intervals = new Set();
+  let nextToolResponses = new Map();
+
+  const mockParent = {
+    postMessage(msg) {
+      hostCalls.push(msg);
+      if (!msg || typeof msg !== "object") return;
+      if (msg.method === "ui/initialize" && msg.id !== undefined) {
+        queueMicrotask(() => {
+          dispatchWindowMessage({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "2026-01-26",
+              hostInfo: { name: "magpie-merge-state-harness", version: "1.0.0" },
+              hostCapabilities: { serverTools: {}, message: {} },
+              hostContext: { theme: "dark" },
+            },
+          });
+        });
+      } else if (msg.method === "tools/call" && msg.id !== undefined) {
+        const toolName = msg.params?.name;
+        const handler = nextToolResponses.get(toolName);
+        const result =
+          typeof handler === "function"
+            ? handler(msg.params?.arguments || {})
+            : { content: [], structuredContent: {} };
+        queueMicrotask(() => {
+          dispatchWindowMessage({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result,
+          });
+        });
+      }
+    },
+  };
+
+  const windowObj = {
+    document,
+    parent: mockParent,
+    innerWidth: 1280,
+    innerHeight: 800,
+    _listeners: windowListeners,
+    addEventListener(type, fn) {
+      if (typeof fn !== "function") return;
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      const set = windowListeners.get(type);
+      if (set) set.delete(fn);
+    },
+    dispatchEvent(ev) {
+      const set = windowListeners.get(ev.type);
+      if (set) {
+        for (const fn of Array.from(set)) {
+          fn.call(windowObj, ev);
+        }
+      }
+      return !ev.defaultPrevented;
+    },
+    matchMedia() {
+      return { matches: true };
+    },
+  };
+  windowObj.window = windowObj;
+  windowObj.self = windowObj;
+  document.defaultView = windowObj;
+
+  function dispatchWindowMessage(data) {
+    const ev = new MiniEvent("message", { data, source: mockParent, origin: "" });
+    windowObj.dispatchEvent(ev);
+  }
+
+  function pushSwarmSnapshot(swarm, mergeResult) {
+    const structuredContent = {
+      swarm,
+      swarms: [
+        {
+          swarmId: swarm.swarmId,
+          title: swarm.title,
+          status: swarm.status,
+          workerCount: (swarm.workers || []).length,
+          doneCount: (swarm.workers || []).filter((w) => w.status === "done").length,
+          boardCount: (swarm.board || []).length,
+        },
+      ],
+      gateway: {
+        online: true,
+        baseUrl: "http://127.0.0.1:3425",
+        defaultModel: "codex/gpt-6.1-terra",
+        models: [{ id: "codex/gpt-6.1-terra", displayName: "GPT-6.1 Terra" }],
+      },
+    };
+    if (mergeResult !== undefined) {
+      structuredContent.mergeResult = mergeResult;
+    }
+    dispatchWindowMessage({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: {
+        content: [],
+        structuredContent,
+      },
+    });
+  }
+
+  class MockResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+
+  const quietConsole = {
+    debug() {},
+    log() {},
+    info() {},
+    warn() {},
+    error: (...args) => console.error(...args),
+  };
+
+  const sandbox = {
+    window: windowObj,
+    self: windowObj,
+    globalThis: null,
+    document,
+    console: quietConsole,
+    Event: MiniEvent,
+    KeyboardEvent: MiniEvent,
+    MessageEvent: MiniEvent,
+    CustomEvent: MiniEvent,
+    Node: MiniNode,
+    Element: MiniElement,
+    HTMLElement: MiniElement,
+    ResizeObserver: MockResizeObserver,
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    AbortController,
+    AbortSignal,
+    queueMicrotask,
+    structuredClone,
+    requestAnimationFrame(fn) {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn(Date.now());
+      }, 0);
+      timers.add(id);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    setTimeout(fn, ms) {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn();
+      }, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    setInterval(fn, ms) {
+      const id = setInterval(fn, Math.max(Number(ms) || 1000, 60000));
+      intervals.add(id);
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+      clearInterval(id);
+    },
+  };
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(scriptCode, sandbox, { filename: "assets/swarm-ui.html" });
+    await flushMicrotasks();
+
+    const mergeBtn = document.getElementById("btn-merge");
+    const discardBtn = document.getElementById("btn-discard-worktrees");
+    const toastEl = document.getElementById("toast");
+    const telemetryEl = document.getElementById("telemetry-region");
+    const alertsAssertiveEl = document.getElementById("alerts-assertive");
+    const confirmPanel = document.getElementById("stop-confirm-panel");
+    assert.ok(mergeBtn && discardBtn && toastEl && telemetryEl && alertsAssertiveEl && confirmPanel);
+
+    // 1. Stopped swarm with zero done isolated workers: hide merge, show discard
+    pushSwarmSnapshot({
+      swarmId: "sw_stopped_zero_done",
+      title: "Stopped Zero Done",
+      status: "stopped",
+      workspaceRoot: "/workspace/magpie-agy",
+      workers: [
+        {
+          name: "worker_a",
+          role: "author",
+          status: "stopped",
+          isolatedWorktree: true,
+          worktreePath: "/tmp/wt/worker_a",
+          phase: 0,
+        },
+      ],
+      board: [],
+    });
+    await flushMicrotasks();
+    assert.equal(mergeBtn.classList.contains("hidden"), true, "Stopped swarm with 0 done workers must hide #btn-merge");
+    assert.equal(discardBtn.classList.contains("hidden"), false, "Stopped swarm with preserved worktrees must show #btn-discard-worktrees");
+
+    // 2. Failed swarm with zero done isolated workers: hide merge, show discard
+    pushSwarmSnapshot({
+      swarmId: "sw_failed_zero_done",
+      title: "Failed Zero Done",
+      status: "failed",
+      workspaceRoot: "/workspace/magpie-agy",
+      workers: [
+        {
+          name: "verifier",
+          role: "verifier",
+          status: "failed",
+          isolatedWorktree: true,
+          worktreePath: "/tmp/wt/verifier",
+          phase: 0,
+        },
+      ],
+      board: [],
+    });
+    await flushMicrotasks();
+    assert.equal(mergeBtn.classList.contains("hidden"), true, "Failed swarm with 0 done workers must hide #btn-merge");
+    assert.equal(discardBtn.classList.contains("hidden"), false, "Failed swarm with preserved worktrees must show #btn-discard-worktrees");
+
+    // 3. Skipped merge summary (ok: false, conflicts: [], reason: ...) renders warning banner with reason and NO retry button
+    const skippedReason = "No completed isolated workers eligible for merge; skipped: verifier (failed).";
+    pushSwarmSnapshot({
+      swarmId: "sw_skipped_merge",
+      title: "Skipped Merge Summary",
+      status: "failed",
+      workspaceRoot: "/workspace/magpie-agy",
+      workers: [
+        {
+          name: "verifier",
+          role: "verifier",
+          status: "failed",
+          isolatedWorktree: true,
+          worktreePath: "/tmp/wt/verifier",
+          phase: 0,
+        },
+      ],
+      worktreeMergeSummary: {
+        ok: false,
+        mergedWorkers: [],
+        conflicts: [],
+        filesApplied: [],
+        skippedWorkers: [{ name: "verifier", status: "failed", reason: 'worker status is "failed"' }],
+        reason: skippedReason,
+      },
+      board: [],
+    });
+    await flushMicrotasks();
+    const skippedBanner = alertsAssertiveEl.querySelector(".banner-warning");
+    assert.ok(skippedBanner, "Skipped merge must render a .banner-warning");
+    assert.ok(skippedBanner.textContent.includes(skippedReason), "Skipped merge banner must display mergeObj.reason");
+    assert.equal(
+      alertsAssertiveEl.querySelector('[data-action="retry-merge"]'),
+      null,
+      "Skipped merge with empty conflicts must NOT render a retry-merge button"
+    );
+
+    // 4. Failed swarm with >= 1 done isolated worker: show BOTH merge and discard
+    const failedMixedSwarm = {
+      swarmId: "sw_failed_mixed",
+      title: "Failed Mixed Swarm",
+      status: "failed",
+      workspaceRoot: "/workspace/magpie-agy",
+      workers: [
+        {
+          name: "author",
+          role: "author",
+          status: "done",
+          isolatedWorktree: true,
+          worktreePath: "/tmp/wt/author",
+          phase: 0,
+        },
+        {
+          name: "verifier",
+          role: "verifier",
+          status: "failed",
+          isolatedWorktree: true,
+          worktreePath: "/tmp/wt/verifier",
+          phase: 1,
+        },
+      ],
+      board: [],
+    };
+    pushSwarmSnapshot(failedMixedSwarm);
+    await flushMicrotasks();
+    assert.equal(mergeBtn.classList.contains("hidden"), false, "Failed swarm with a done isolated worker must show #btn-merge");
+    assert.equal(discardBtn.classList.contains("hidden"), false, "Failed swarm with preserved worktrees must show #btn-discard-worktrees");
+
+    // 4a. Clicking merge when backend returns skipped merge (ok: false, conflicts: [], reason) shows warning toast, NOT conflict toast
+    nextToolResponses.set("magpie_ui_merge_worktrees", () => ({
+      content: [],
+      structuredContent: {
+        swarm: {
+          ...failedMixedSwarm,
+          worktreeMergeSummary: {
+            ok: false,
+            mergedWorkers: [],
+            conflicts: [],
+            filesApplied: [],
+            skippedWorkers: [{ name: "verifier", status: "failed" }],
+            reason: skippedReason,
+          },
+        },
+        mergeResult: {
+          ok: false,
+          mergedWorkers: [],
+          conflicts: [],
+          filesApplied: [],
+          skippedWorkers: [{ name: "verifier", status: "failed" }],
+          reason: skippedReason,
+        },
+      },
+    }));
+    mergeBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.ok(toastEl.classList.contains("t-warning"), "Skipped merge toast must have warning variant");
+    assert.ok(toastEl.textContent.includes(skippedReason), "Skipped merge toast must include mr.reason");
+    assert.equal(toastEl.textContent.includes("冲突"), false, "Skipped merge toast must not mention conflicts");
+
+    // 5. Partial merge (ok: true, non-empty skippedWorkers): partial-merge badge, banner listing skipped workers, discard stays available, merge hides
+    const partialMergeResult = {
+      ok: true,
+      mergedWorkers: ["author"],
+      conflicts: [],
+      filesApplied: ["src/auth.ts", "src/session.ts"],
+      skippedWorkers: [
+        { name: "verifier", status: "failed", reason: 'worker status is "failed" (only "done" workers can be merged)' },
+      ],
+    };
+    const partiallyMergedSwarm = {
+      ...failedMixedSwarm,
+      workers: [
+        {
+          name: "author",
+          role: "author",
+          status: "done",
+          isolatedWorktree: true,
+          worktreePath: null,
+          phase: 0,
+        },
+        {
+          name: "verifier",
+          role: "verifier",
+          status: "failed",
+          isolatedWorktree: true,
+          worktreePath: "/tmp/wt/verifier",
+          phase: 1,
+        },
+      ],
+      worktreeMergeSummary: partialMergeResult,
+    };
+    nextToolResponses.set("magpie_ui_merge_worktrees", () => ({
+      content: [],
+      structuredContent: {
+        swarm: partiallyMergedSwarm,
+        mergeResult: partialMergeResult,
+      },
+    }));
+    mergeBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.ok(toastEl.classList.contains("t-warning"), "Partial merge toast must use warning variant");
+    assert.ok(toastEl.textContent.includes("部分合并"), "Partial merge toast must mention partial merge");
+    const wtBadge = telemetryEl.querySelector(".badge-worktree");
+    assert.ok(wtBadge && wtBadge.textContent.includes("工作树部分合并"), "Telemetry badge must show 工作树部分合并");
+    const partialBanner = alertsAssertiveEl.querySelector(".banner-warning");
+    assert.ok(partialBanner, "Partial merge must render a warning banner");
+    assert.ok(partialBanner.textContent.includes("@verifier"), "Partial merge banner must list skipped worker @verifier");
+    assert.equal(
+      alertsAssertiveEl.querySelector('[data-action="retry-merge"]'),
+      null,
+      "Partial merge banner must not render retry-merge"
+    );
+    const inlineDiscardBtn = partialBanner.querySelector('[data-action="open-discard-confirm"]');
+    assert.ok(inlineDiscardBtn, "Partial merge banner must provide inline discard action");
+    assert.equal(mergeBtn.classList.contains("hidden"), true, "Merge button must hide once all done workers are merged");
+    assert.equal(discardBtn.classList.contains("hidden"), false, "Discard button must stay visible for skipped worktrees");
+
+    // 6. Clicking inline discard opens confirmation panel and confirming calls magpie_ui_stop_swarm(cleanupWorktrees: true) while preserving failed status
+    inlineDiscardBtn.click();
+    await flushMicrotasks();
+    assert.equal(confirmPanel.classList.contains("hidden"), false, "Discard confirmation panel must open on failed swarm");
+    const confirmDiscardBtn = confirmPanel.querySelector('[data-action="confirm-discard-worktrees"]');
+    assert.ok(confirmDiscardBtn, "Expected confirm-discard-worktrees button inside confirm panel");
+
+    nextToolResponses.set("magpie_ui_stop_swarm", (args) => {
+      assert.equal(args.swarmId, "sw_failed_mixed");
+      assert.equal(args.cleanupWorktrees, true);
+      return {
+        content: [],
+        structuredContent: {
+          swarm: {
+            ...partiallyMergedSwarm,
+            status: "failed",
+            worktreesCleanedUp: true,
+            worktreeCleanupErrors: [],
+            workers: partiallyMergedSwarm.workers.map((w) => ({ ...w, worktreePath: null })),
+          },
+        },
+      };
+    });
+    confirmDiscardBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(discardBtn.classList.contains("hidden"), true, "Discard button must hide after remaining worktrees are cleaned up");
+    assert.ok(
+      telemetryEl.querySelector(".badge-worktree")?.textContent.includes("工作树已清理"),
+      "Telemetry badge must update to 工作树已清理 after discard"
+    );
+    assert.ok(
+      toastEl.textContent.includes("已丢弃并清理临时隔离工作树"),
+      "Discard toast on failed swarm must report worktree discard rather than stopping swarm"
+    );
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+    timers.clear();
+    intervals.clear();
+  }
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   runSwarmUiKeyboardRegressionTest()
+    .then(() => runSwarmUiMergeStateRegressionTest())
     .then(() => {
       console.log(
-        "[ui-a11y-test] OK: polling reorder focus/expansion, member removal focus fallback, Escape drawer focus return, preset undo, and clone permission preservation verified."
+        "[ui-a11y-test] OK: polling reorder focus/expansion, member removal focus fallback, Escape drawer focus return, preset undo, clone permission preservation, and merge state/banner alignment verified."
       );
     })
     .catch((err) => {

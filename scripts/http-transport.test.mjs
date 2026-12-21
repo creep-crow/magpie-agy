@@ -1,8 +1,11 @@
 import assert from "node:assert/strict";
+import fsp from "node:fs/promises";
 import http from "node:http";
+import os from "node:os";
+import path from "node:path";
 import test from "node:test";
 import { parseChatCompletionResponse, streamChatCompletion } from "./http-transport.mjs";
-import { invokeMagpieRaw } from "./magpie-client.mjs";
+import { askMagpieModel, invokeMagpieRaw, loadSessionHistory } from "./magpie-client.mjs";
 
 test("parseChatCompletionResponse parses string content, usage, model, and timing passthrough", () => {
   const usage = { prompt_tokens: 120, completion_tokens: 45, total_tokens: 165 };
@@ -461,5 +464,143 @@ test("invokeMagpieRaw returns the 15-field protocol result shape for both stream
   } finally {
     server.close();
     server.closeAllConnections?.();
+  }
+});
+
+test("invokeMagpieRaw non-streaming chat preserves tool_calls responses with message.content null", async () => {
+  const toolCalls = [
+    {
+      id: "call_tool_only_1",
+      type: "function",
+      function: { name: "lookup_status", arguments: '{"id":42}' }
+    }
+  ];
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/v1/chat/completions") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          model: "openai/gpt-5",
+          choices: [
+            {
+              finish_reason: "tool_calls",
+              message: {
+                role: "assistant",
+                content: null,
+                tool_calls: toolCalls
+              }
+            }
+          ],
+          usage: { prompt_tokens: 100, completion_tokens: 20 }
+        })
+      );
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const res = await invokeMagpieRaw({
+      config: {
+        baseUrl,
+        apiKey: "test-key",
+        timeoutMs: 5000,
+        stream: false,
+        tosBlockedProviders: ["agy"]
+      },
+      modelId: "openai/gpt-5",
+      modelMeta: { id: "openai/gpt-5", owned_by: "openai" },
+      messages: [{ role: "user", content: "check status" }],
+      endpoint: "chat"
+    });
+
+    assert.equal(res.content, "");
+    assert.equal(res.finishReason, "tool_calls");
+    assert.deepEqual(res.toolCalls, toolCalls);
+    assert.deepEqual(res.assistantMessage, {
+      role: "assistant",
+      content: null,
+      tool_calls: toolCalls
+    });
+  } finally {
+    server.close();
+    server.closeAllConnections?.();
+  }
+});
+
+test("askMagpieModel rejects non-streaming JSON null without modifying saveToFile or session history", async () => {
+  const server = http.createServer((req, res) => {
+    if (req.url === "/v1/models") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "openai/gpt-5",
+              owned_by: "openai"
+            }
+          ]
+        })
+      );
+      return;
+    }
+    if (req.url === "/v1/chat/completions") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("null");
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-null-chat-test-"));
+  const dataDir = path.join(tmpDir, "data");
+  const outFile = path.join(tmpDir, "output.txt");
+  const sessionId = "null-payload-session";
+  const env = { PLUGIN_DATA: dataDir };
+
+  await fsp.writeFile(outFile, "keep", "utf8");
+
+  try {
+    await assert.rejects(
+      () =>
+        askMagpieModel(
+          {
+            model: "openai/gpt-5",
+            prompt: "hello",
+            endpoint: "chat",
+            sessionId,
+            saveToFile: outFile,
+            configOverrides: {
+              baseUrl,
+              apiKey: "test-key",
+              timeoutMs: 5000,
+              stream: false
+            }
+          },
+          env
+        ),
+      /Invalid JSON chat completion payload/
+    );
+
+    const fileContent = await fsp.readFile(outFile, "utf8");
+    assert.equal(fileContent, "keep");
+    assert.equal(Buffer.byteLength(fileContent, "utf8"), 4);
+
+    const session = await loadSessionHistory(sessionId, env);
+    assert.deepEqual(session.messages, []);
+  } finally {
+    server.close();
+    server.closeAllConnections?.();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
   }
 });

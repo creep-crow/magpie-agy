@@ -623,6 +623,11 @@ async function executeProtocolAttempt({
     body,
     timeoutMs: cfg.timeoutMs
   });
+  if (!data || typeof data !== "object" || Array.isArray(data)) {
+    throw new Error(
+      `Invalid JSON chat completion payload from ${cfg.baseUrl}/v1/chat/completions: expected an object.`
+    );
+  }
   const latencyMs = Date.now() - startedAt;
   const parsed = parseChatCompletionResponse(data, modelId, {
     ttftMs: latencyMs,

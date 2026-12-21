@@ -32,6 +32,8 @@ export { canonicalizeExistingPath };
 
 const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const MAX_SHELL_OUTPUT_CHARS = 16_000;
+const SHELL_KILL_ESCALATION_MS = 250;
+const SHELL_FORCE_SETTLE_MS = 1_000;
 const DEFAULT_MAX_STEPS = 16;
 const MAX_ALLOWED_STEPS = 50;
 
@@ -135,13 +137,18 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
         })
       : spawn("sh", ["-lc", command], {
           cwd,
-          stdio: ["ignore", "pipe", "pipe"]
+          stdio: ["ignore", "pipe", "pipe"],
+          detached: true
         });
 
     let stdout = "";
     let stderr = "";
     let timedOut = false;
     let aborted = false;
+    let settled = false;
+    let killing = false;
+    let escalationTimer = null;
+    let fallbackTimer = null;
 
     const appendBounded = (prev, chunk) => {
       if (prev.length >= MAX_SHELL_OUTPUT_CHARS) return prev;
@@ -158,12 +165,132 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
       stderr = appendBounded(stderr, c);
     });
 
-    const killChild = () => {
+    const destroyStreams = () => {
       try {
-        child.kill("SIGKILL");
+        child.stdout?.destroy();
       } catch {
         // ignore
       }
+      try {
+        child.stderr?.destroy();
+      } catch {
+        // ignore
+      }
+    };
+
+    const signalPosixTree = (sig) => {
+      const pid = child.pid;
+      if (typeof pid !== "number" || pid <= 0) {
+        try {
+          child.kill(sig);
+        } catch {
+          // ignore
+        }
+        return;
+      }
+      try {
+        process.kill(-pid, sig);
+      } catch (err) {
+        if (err?.code === "ESRCH") {
+          return;
+        }
+        if (err?.code === "EPERM") {
+          try {
+            child.kill(sig);
+          } catch {
+            // ignore
+          }
+          return;
+        }
+        try {
+          child.kill(sig);
+        } catch {
+          // ignore
+        }
+      }
+    };
+
+    const killChild = () => {
+      if (settled || killing) return;
+      killing = true;
+
+      if (isWin) {
+        const pid = child.pid;
+        if (typeof pid === "number" && pid > 0) {
+          try {
+            const killer = spawn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+              stdio: "ignore",
+              windowsHide: true
+            });
+            killer.on("error", () => {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                // ignore
+              }
+              destroyStreams();
+            });
+            killer.on("close", (code) => {
+              if (code !== 0 && !settled) {
+                try {
+                  child.kill("SIGKILL");
+                } catch {
+                  // ignore
+                }
+              }
+              destroyStreams();
+            });
+            killer.unref?.();
+          } catch {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // ignore
+            }
+            destroyStreams();
+          }
+        } else {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+          destroyStreams();
+        }
+      } else {
+        signalPosixTree("SIGTERM");
+        escalationTimer = setTimeout(() => {
+          escalationTimer = null;
+          if (settled) return;
+          signalPosixTree("SIGKILL");
+          destroyStreams();
+        }, SHELL_KILL_ESCALATION_MS);
+        escalationTimer.unref?.();
+      }
+
+      fallbackTimer = setTimeout(() => {
+        fallbackTimer = null;
+        if (settled) return;
+        if (!isWin) {
+          signalPosixTree("SIGKILL");
+        } else {
+          try {
+            child.kill("SIGKILL");
+          } catch {
+            // ignore
+          }
+        }
+        destroyStreams();
+        settle({
+          exitCode: aborted ? 130 : timedOut ? 124 : -1,
+          timedOut,
+          aborted,
+          durationMs: Date.now() - startedAt,
+          stdout: stdout.trim(),
+          stderr: stderr.trim()
+        });
+      }, SHELL_FORCE_SETTLE_MS);
+      fallbackTimer.unref?.();
     };
 
     const onAbort = () => {
@@ -182,14 +309,28 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
 
     const cleanup = () => {
       clearTimeout(timer);
+      if (escalationTimer) {
+        clearTimeout(escalationTimer);
+        escalationTimer = null;
+      }
+      if (fallbackTimer) {
+        clearTimeout(fallbackTimer);
+        fallbackTimer = null;
+      }
       if (signal) {
         signal.removeEventListener("abort", onAbort);
       }
     };
 
-    child.on("error", (err) => {
+    const settle = (result) => {
+      if (settled) return;
+      settled = true;
       cleanup();
-      resolve({
+      resolve(result);
+    };
+
+    child.on("error", (err) => {
+      settle({
         exitCode: -1,
         timedOut: false,
         aborted,
@@ -200,8 +341,10 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
     });
 
     child.on("close", (code) => {
-      cleanup();
-      resolve({
+      if (killing && !isWin) {
+        signalPosixTree("SIGKILL");
+      }
+      settle({
         exitCode: aborted ? 130 : timedOut ? 124 : (code ?? -1),
         timedOut,
         aborted,

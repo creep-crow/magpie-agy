@@ -514,3 +514,149 @@ test("cost-quality evaluation harness runs offline deterministically and reports
     await fsp.rm(mockPluginDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("concurrent askMagpieModel requests on the same sessionId accumulate usage and messages atomically without overwriting", async () => {
+  let activeRequests = 0;
+  let releaseBoth;
+  const bothArrived = new Promise((resolve) => {
+    releaseBoth = resolve;
+  });
+
+  const server = http.createServer(async (req, res) => {
+    if (req.url === "/v1/models" && req.method === "GET") {
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "codex/gpt-6.2-sol",
+              owned_by: "codex",
+              native_endpoints: ["/v1/responses"],
+              service_tiers: [{ id: "priority", multiplier: 2 }],
+              pricing: {
+                prompt: 0.00001,
+                completion: 0.00002,
+                input_cache_read: 0.000002
+              }
+            }
+          ]
+        })
+      );
+      return;
+    }
+
+    const chunks = [];
+    for await (const chunk of req) chunks.push(chunk);
+    const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    const inputText = JSON.stringify(body.input || body.messages || "");
+    const isReqA = inputText.includes("concurrent-prompt-A");
+
+    activeRequests += 1;
+    if (activeRequests >= 2) {
+      releaseBoth();
+    }
+    await bothArrived;
+
+    const usage = isReqA
+      ? {
+          input_tokens: 1000,
+          output_tokens: 200,
+          total_tokens: 1200,
+          input_tokens_details: { cached_tokens: 400 },
+          output_tokens_details: { reasoning_tokens: 50 }
+        }
+      : {
+          input_tokens: 500,
+          output_tokens: 100,
+          total_tokens: 600,
+          input_tokens_details: { cached_tokens: 100 },
+          output_tokens_details: { reasoning_tokens: 20 }
+        };
+
+    res.writeHead(200, { "content-type": "text/event-stream" });
+    res.write(
+      `event: response.completed\ndata: ${JSON.stringify({
+        type: "response.completed",
+        response: {
+          model: "codex/gpt-6.2-sol",
+          status: "completed",
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: isReqA ? "reply-A" : "reply-B" }]
+            }
+          ],
+          usage
+        }
+      })}\n\n`
+    );
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+  const tempRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-concurrent-sess-"));
+  const dataDir = path.join(tempRoot, "data");
+  const testEnv = {
+    ...process.env,
+    MAGPIE_BASE_URL: baseUrl,
+    MAGPIE_API_KEY: "test-key",
+    PLUGIN_DATA: dataDir,
+    MAGPIE_BRIDGE_DATA_DIR: dataDir
+  };
+
+  try {
+    await Promise.all([
+      askMagpieModel(
+        {
+          prompt: "concurrent-prompt-A",
+          model: "codex/gpt-6.2-sol",
+          endpoint: "responses",
+          serviceTier: "priority",
+          sessionId: "sess-concurrent"
+        },
+        testEnv
+      ),
+      askMagpieModel(
+        {
+          prompt: "concurrent-prompt-B",
+          model: "codex/gpt-6.2-sol",
+          endpoint: "responses",
+          serviceTier: "priority",
+          sessionId: "sess-concurrent"
+        },
+        testEnv
+      )
+    ]);
+
+    const saved = JSON.parse(
+      await fsp.readFile(path.join(dataDir, "sessions", "sess-concurrent.json"), "utf8")
+    );
+    assert.equal(saved.messages.length, 4);
+    const contents = saved.messages.map((m) => m.content);
+    assert.ok(contents.includes("concurrent-prompt-A"));
+    assert.ok(contents.includes("reply-A"));
+    assert.ok(contents.includes("concurrent-prompt-B"));
+    assert.ok(contents.includes("reply-B"));
+
+    assert.equal(saved.usage.promptTokens, 1500);
+    assert.equal(saved.usage.completionTokens, 300);
+    assert.equal(saved.usage.totalTokens, 1800);
+    assert.equal(saved.usage.cachedTokens, 500);
+    assert.equal(saved.usage.reasoningTokens, 70);
+    assert.equal(saved.usage.reportedUsageCalls, 2);
+    assert.equal(saved.usage.missingUsageCalls, 0);
+    // Req A: (600*0.00001 + 400*0.000002 + 200*0.00002)*2 = 0.0216
+    // Req B: (400*0.00001 + 100*0.000002 + 100*0.00002)*2 = 0.0124
+    // Total: 0.034
+    assert.equal(saved.usage.estimatedCostUsd, 0.034);
+    assert.equal(saved.estimatedCostUsd, 0.034);
+  } finally {
+    server.close();
+    server.closeAllConnections?.();
+    await fsp.rm(tempRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+

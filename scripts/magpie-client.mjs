@@ -18,6 +18,11 @@ import {
   requestJson,
   streamChatCompletion
 } from "./http-transport.mjs";
+import {
+  readJsonFileWithRecovery,
+  removeJsonFileWithArtifacts,
+  updateJsonFileLocked
+} from "./json-store.mjs";
 import { createMetadataIndex } from "./metadata-index.mjs";
 import {
   invokeAnthropicMessagesEndpoint,
@@ -515,16 +520,18 @@ function sanitizeSessionId(rawId) {
   return cleaned;
 }
 
+function isValidSessionData(val) {
+  return val !== null && typeof val === "object" && !Array.isArray(val) && Array.isArray(val.messages);
+}
+
 export async function loadSessionHistory(sessionId, env = process.env) {
   const safeId = sanitizeSessionId(sessionId);
   const filePath = path.join(getSessionsDir(env), `${safeId}.json`);
-  try {
-    const raw = await fsp.readFile(filePath, "utf8");
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed?.messages) ? parsed : { sessionId: safeId, messages: [] };
-  } catch {
-    return { sessionId: safeId, messages: [] };
-  }
+  const loaded = await readJsonFileWithRecovery(filePath, {
+    validate: isValidSessionData,
+    fallback: () => ({ sessionId: safeId, messages: [] })
+  });
+  return loaded.data;
 }
 
 function stripHeavyMediaForStorage(content) {
@@ -553,21 +560,12 @@ function extractSessionSummary(raw, fileName) {
 
 const sessionIndex = createMetadataIndex({ extractSummary: extractSessionSummary });
 
-export async function saveSessionHistory(
-  sessionId,
-  modelId,
-  messages,
-  env = process.env,
-  usageSummary = null
-) {
-  const safeId = sanitizeSessionId(sessionId);
-  const dir = getSessionsDir(env);
-  await fsp.mkdir(dir, { recursive: true });
+function buildSessionPayload(safeId, modelId, messages, usageSummary = null) {
   const compactMessages = messages.slice(-40).map((m) => ({
     role: m.role,
     content: stripHeavyMediaForStorage(m.content)
   }));
-  const payload = {
+  return {
     sessionId: safeId,
     lastModel: modelId,
     updatedAt: new Date().toISOString(),
@@ -579,9 +577,75 @@ export async function saveSessionHistory(
       : {}),
     messages: compactMessages
   };
+}
+
+export async function saveSessionHistory(
+  sessionId,
+  modelId,
+  messages,
+  env = process.env,
+  usageSummary = null
+) {
+  const safeId = sanitizeSessionId(sessionId);
+  const dir = getSessionsDir(env);
   const fileName = `${safeId}.json`;
-  await fsp.writeFile(path.join(dir, fileName), `${JSON.stringify(payload, null, 2)}\n`, "utf8");
+  const filePath = path.join(dir, fileName);
+  const payload = buildSessionPayload(safeId, modelId, messages, usageSummary);
+  await updateJsonFileLocked(
+    filePath,
+    () => payload,
+    {
+      validate: isValidSessionData,
+      fallback: () => ({ sessionId: safeId, messages: [] })
+    }
+  );
   await sessionIndex.upsert(dir, fileName, extractSessionSummary(payload, fileName));
+}
+
+export async function appendSessionTurn(
+  sessionId,
+  modelId,
+  userContent,
+  assistantContent,
+  env = process.env,
+  turnResult = null
+) {
+  const safeId = sanitizeSessionId(sessionId);
+  const dir = getSessionsDir(env);
+  const fileName = `${safeId}.json`;
+  const filePath = path.join(dir, fileName);
+  const updated = await updateJsonFileLocked(
+    filePath,
+    (current) => {
+      const existingMessages = Array.isArray(current?.messages) ? current.messages : [];
+      let nextUsage = current?.usage || null;
+      if (turnResult) {
+        const sessionUsageAcc = createUsageAccumulator(current?.usage);
+        sessionUsageAcc.recordCall(turnResult);
+        nextUsage = sessionUsageAcc.getSummary();
+      }
+      return buildSessionPayload(
+        safeId,
+        modelId,
+        [
+          ...existingMessages,
+          { role: "user", content: userContent },
+          { role: "assistant", content: assistantContent }
+        ],
+        nextUsage
+      );
+    },
+    {
+      validate: isValidSessionData,
+      fallback: () => ({ sessionId: safeId, messages: [] })
+    }
+  );
+  await sessionIndex.upsert(dir, fileName, extractSessionSummary(updated.data, fileName));
+  Object.defineProperties(updated.data, {
+    backupRefreshed: { value: updated.backupRefreshed, enumerable: false },
+    backupError: { value: updated.backupError, enumerable: false }
+  });
+  return updated.data;
 }
 
 export async function listStoredSessions(env = process.env) {
@@ -601,7 +665,7 @@ export async function clearStoredSession(sessionId, env = process.env) {
   }
   const safeId = sanitizeSessionId(sessionId);
   const fileName = `${safeId}.json`;
-  await fsp.rm(path.join(dir, fileName), { force: true });
+  await removeJsonFileWithArtifacts(path.join(dir, fileName));
   await sessionIndex.remove(dir, fileName);
   return { cleared: safeId };
 }
@@ -979,16 +1043,19 @@ export async function askMagpieModel(params = {}, env = process.env) {
   });
 
   const postWrites = [];
+  let sessionAppendResult = null;
   if (params.sessionId) {
-    const sessionUsageAcc = createUsageAccumulator(priorHistory?.usage);
-    sessionUsageAcc.recordCall(result);
-    const updatedMessages = [
-      ...(priorHistory ? priorHistory.messages : []),
-      { role: "user", content: userContent },
-      { role: "assistant", content: result.content }
-    ];
     postWrites.push(
-      saveSessionHistory(params.sessionId, resolved.modelId, updatedMessages, env, sessionUsageAcc.getSummary())
+      appendSessionTurn(
+        params.sessionId,
+        resolved.modelId,
+        userContent,
+        result.content,
+        env,
+        result
+      ).then((saved) => {
+        sessionAppendResult = saved;
+      })
     );
   }
 
@@ -1004,8 +1071,20 @@ export async function askMagpieModel(params = {}, env = process.env) {
     await Promise.all(postWrites);
   }
 
+  const finalNotes = Array.isArray(result.notes) ? [...result.notes] : [];
+  if (sessionAppendResult?.backupRefreshed === false) {
+    const reason =
+      sessionAppendResult.backupError instanceof Error
+        ? sessionAppendResult.backupError.message
+        : String(sessionAppendResult.backupError || "unknown error");
+    finalNotes.push(
+      `Session "${params.sessionId}" saved, but backup refresh failed (${reason}).`
+    );
+  }
+
   return {
     ...result,
+    notes: finalNotes,
     requestedModel: params.model || cfg.defaultModel,
     resolvedModel: resolved.modelId,
     matchKind: resolved.matchKind,

@@ -1,11 +1,11 @@
 import crypto from "node:crypto";
 import { spawn } from "node:child_process";
-import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
 import { loadContextFiles, parseFileSpec } from "./context-loader.mjs";
 import {
+  assertNotTosBlocked,
   fetchMagpieModels,
   getModelInputModalities,
   invokeMagpieRaw,
@@ -18,21 +18,16 @@ import {
   runPostEditSyntaxCheck,
   searchWorkspaceText
 } from "./code-intel.mjs";
+import {
+  IGNORED_DIRS,
+  SENSITIVE_BASENAME_RE,
+  canonicalizeExistingPath,
+  resolveConfinedPath
+} from "./workspace-paths.mjs";
 
-const IGNORED_DIRS = new Set([
-  ".git",
-  "node_modules",
-  ".venv",
-  "venv",
-  "__pycache__",
-  ".next",
-  "dist",
-  "build",
-  ".cache"
-]);
+export { canonicalizeExistingPath };
 
 const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
-const SENSITIVE_BASENAME_RE = /^\.env(?:\..+)?$/i;
 const MAX_SHELL_OUTPUT_CHARS = 16_000;
 const DEFAULT_MAX_STEPS = 16;
 const MAX_ALLOWED_STEPS = 50;
@@ -55,56 +50,6 @@ const READ_ONLY_BUILTIN_TOOLS = new Set([
 ]);
 
 let tmpAgentWriteCounter = 0;
-
-export function canonicalizeExistingPath(targetPath) {
-  const abs = path.resolve(targetPath);
-  try {
-    return typeof fs.realpathSync.native === "function"
-      ? fs.realpathSync.native(abs)
-      : fs.realpathSync(abs);
-  } catch {
-    return abs;
-  }
-}
-
-function isSameOrInside(candidateAbs, rootAbs) {
-  const ci = process.platform === "win32" || process.platform === "darwin";
-  const c = ci ? candidateAbs.toLowerCase() : candidateAbs;
-  const r = ci ? rootAbs.toLowerCase() : rootAbs;
-  const rel = path.relative(r, c);
-  return rel === "" || (rel !== ".." && !rel.startsWith(`..${path.sep}`) && !path.isAbsolute(rel));
-}
-
-function resolveConfinedPath(rawRelOrAbs, workspaceRoot, forWrite = false) {
-  const raw = String(rawRelOrAbs || ".").trim();
-  const resolved = path.isAbsolute(raw) ? path.resolve(raw) : path.resolve(workspaceRoot, raw);
-
-  let probe = resolved;
-  while (!fs.existsSync(probe)) {
-    const parent = path.dirname(probe);
-    if (parent === probe) break;
-    probe = parent;
-  }
-  const realProbe = canonicalizeExistingPath(probe);
-  const tail = path.relative(probe, resolved);
-  const effectivePath = tail ? path.join(realProbe, tail) : realProbe;
-
-  if (!isSameOrInside(effectivePath, workspaceRoot)) {
-    throw new Error(`Path "${raw}" escapes workspace boundary (${workspaceRoot}).`);
-  }
-
-  const base = path.basename(effectivePath);
-  if (SENSITIVE_BASENAME_RE.test(base)) {
-    throw new Error(`Access to "${base}" is restricted in autonomous agent mode.`);
-  }
-  if (forWrite) {
-    const relSegments = path.relative(workspaceRoot, effectivePath).split(/[\\/]/);
-    if (relSegments.includes(".git")) {
-      throw new Error("Writing inside .git directory is forbidden.");
-    }
-  }
-  return effectivePath;
-}
 
 export async function walkWorkspaceFiles(rootDir, currentDir, out, maxEntries = 200) {
   if (out.length >= maxEntries) return;
@@ -515,7 +460,7 @@ async function readSingleConfinedSlice(
   workspaceRules,
   activatedGlobRules
 ) {
-  const filePath = resolveConfinedPath(rawPath, workspaceRoot, false);
+  const filePath = resolveConfinedPath(rawPath, workspaceRoot, { forWrite: false });
   const rel = path.relative(workspaceRoot, filePath).replace(/\\/g, "/");
   const raw = await fsp.readFile(filePath, "utf8");
   const lines = raw.split(/\r?\n/);
@@ -601,7 +546,7 @@ async function executeAgentToolCall(
     }
     const confinedRels = [];
     for (const p of rawPaths) {
-      const abs = resolveConfinedPath(p, workspaceRoot, false);
+      const abs = resolveConfinedPath(p, workspaceRoot, { forWrite: false });
       confinedRels.push(path.relative(workspaceRoot, abs).replace(/\\/g, "/"));
     }
     const res = await outlineWorkspaceFiles({
@@ -625,7 +570,7 @@ async function executeAgentToolCall(
   }
 
   if (name === "list_files") {
-    const targetDir = resolveConfinedPath(args.subDir || ".", workspaceRoot, false);
+    const targetDir = resolveConfinedPath(args.subDir || ".", workspaceRoot, { forWrite: false });
     const cap = Math.max(1, Math.min(300, Number(args.maxEntries) || 120));
     const files = [];
     await walkWorkspaceFiles(workspaceRoot, targetDir, files, cap * 2);
@@ -639,7 +584,7 @@ async function executeAgentToolCall(
   if (name === "search_text") {
     const query = String(args.query || "");
     if (!query) return "Error: query must not be empty.";
-    const targetDir = resolveConfinedPath(args.subDir || ".", workspaceRoot, false);
+    const targetDir = resolveConfinedPath(args.subDir || ".", workspaceRoot, { forWrite: false });
     const relSubDir = path.relative(workspaceRoot, targetDir).replace(/\\/g, "/") || ".";
     const maxMatches = Math.max(1, Math.min(150, Number(args.maxMatches) || 60));
     const res = await searchWorkspaceText({
@@ -662,7 +607,7 @@ async function executeAgentToolCall(
         ? [args.paths]
         : [];
     const confinedPaths = rawPaths.map((p) => {
-      const abs = resolveConfinedPath(p, workspaceRoot, false);
+      const abs = resolveConfinedPath(p, workspaceRoot, { forWrite: false });
       return path.relative(workspaceRoot, abs).replace(/\\/g, "/") || ".";
     });
     const res = await getWorkspaceGitDiff({
@@ -691,7 +636,7 @@ async function executeAgentToolCall(
     }
     const confinedRels = [];
     for (const rawP of rawPaths) {
-      const abs = resolveConfinedPath(rawP, workspaceRoot, false);
+      const abs = resolveConfinedPath(rawP, workspaceRoot, { forWrite: false });
       const ext = path.extname(abs).toLowerCase();
       if (!ALLOWED_IMAGE_EXTS.has(ext)) {
         return `Error: "${rawP}" is not a supported image file (.png, .jpg, .jpeg, .webp, .gif).`;
@@ -729,7 +674,7 @@ async function executeAgentToolCall(
 
   if (name === "apply_edits") {
     if (!allowWrite) return "Error: apply_edits is disabled because allowWrite=false.";
-    const filePath = resolveConfinedPath(args.path, workspaceRoot, true);
+    const filePath = resolveConfinedPath(args.path, workspaceRoot, { forWrite: true });
     const rel = path.relative(workspaceRoot, filePath).replace(/\\/g, "/");
     const hunks = Array.isArray(args.hunks) ? args.hunks : [];
     if (hunks.length === 0) return "Error: hunks must be a non-empty array.";
@@ -763,7 +708,7 @@ async function executeAgentToolCall(
 
   if (name === "write_file") {
     if (!allowWrite) return "Error: write_file is disabled because allowWrite=false.";
-    const filePath = resolveConfinedPath(args.path, workspaceRoot, true);
+    const filePath = resolveConfinedPath(args.path, workspaceRoot, { forWrite: true });
     const rel = path.relative(workspaceRoot, filePath).replace(/\\/g, "/");
     const contentStr = String(args.content ?? "");
     await fsp.mkdir(path.dirname(filePath), { recursive: true });
@@ -781,7 +726,7 @@ async function executeAgentToolCall(
 
   if (name === "edit_file") {
     if (!allowWrite) return "Error: edit_file is disabled because allowWrite=false.";
-    const filePath = resolveConfinedPath(args.path, workspaceRoot, true);
+    const filePath = resolveConfinedPath(args.path, workspaceRoot, { forWrite: true });
     const rel = path.relative(workspaceRoot, filePath).replace(/\\/g, "/");
     const existing = await fsp.readFile(filePath, "utf8");
     const target = String(args.target ?? "");
@@ -814,7 +759,7 @@ async function executeAgentToolCall(
     const cmd = String(args.command || "").trim();
     if (!cmd) return "Error: command must not be empty.";
     const execCwd = args.subDir
-      ? resolveConfinedPath(args.subDir, workspaceRoot, false)
+      ? resolveConfinedPath(args.subDir, workspaceRoot, { forWrite: false })
       : workspaceRoot;
     const res = await runBoundedShellCommand(cmd, execCwd, args.timeoutSec || 60, signal);
     tracker.commandsRun.push({ command: cmd, exitCode: res.exitCode, durationMs: res.durationMs });
@@ -1070,6 +1015,8 @@ function raceWithSignal(promise, signal) {
 export async function createMagpieAgentActor(params = {}, env = process.env) {
   const priorSession = params.priorSession && typeof params.priorSession === "object" ? params.priorSession : null;
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
+  const requestedModel = params.model || priorSession?.model;
+  assertNotTosBlocked(requestedModel, cfg);
   const workspaceRoot = canonicalizeExistingPath(
     params.workspaceRoot || priorSession?.workspaceRoot || process.cwd()
   );
@@ -1103,7 +1050,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     ? params.seedFiles.filter((spec) => {
         try {
           const parsed = parseFileSpec(spec, workspaceRoot);
-          resolveConfinedPath(parsed.filePath, workspaceRoot, false);
+          resolveConfinedPath(parsed.filePath, workspaceRoot, { forWrite: false });
           return true;
         } catch {
           return false;
@@ -1126,7 +1073,6 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
       : Promise.resolve(null)
   ]);
 
-  const requestedModel = params.model || priorSession?.model;
   const resolved = resolveModelSelection(requestedModel, allowedModels, cfg);
   if (resolved.meta && resolved.meta.tool_call === false) {
     throw new Error(`Model "${resolved.modelId}" does not advertise tool_call support.`);

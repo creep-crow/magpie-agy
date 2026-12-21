@@ -377,7 +377,6 @@ node ./scripts/build-ui.mjs --clean
     ├── mcp-server.mjs         # Dual-mode stdio MCP server, MCP App resources & --cli
     ├── swarm-engine.mjs       # Persistent DAG scheduler & @mention message board engine
     ├── worktree-manager.mjs   # Isolated Git worktree creation, conflict detection & merge
-    ├── swarm-runner.mjs       # Compatibility wrapper backed by swarm-engine.mjs
     ├── agent-loop.mjs         # Resumable autonomous coding actor loop, vision & compaction
     ├── workspace-rules.mjs    # Project AGENTS.md / GEMINI.md & glob-scoped rules loader
     ├── code-intel.mjs         # Ripgrep search, symbol outliner, git_diff & syntax diagnostics

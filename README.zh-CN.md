@@ -367,7 +367,6 @@ node ./scripts/build-ui.mjs --clean
     ├── mcp-server.mjs         # 双模 Stdio MCP 服务、MCP App 资源与 --cli 入口
     ├── swarm-engine.mjs       # 持久化 DAG 调度与 @mention 留言板核心引擎
     ├── worktree-manager.mjs   # 独立 Git Worktree 创建、冲突检测与安全合并
-    ├── swarm-runner.mjs       # 兼容封装层（底层由 swarm-engine.mjs 驱动）
     ├── agent-loop.mjs         # 可续跑自主编码循环、多模态看图与智能上下文压缩
     ├── workspace-rules.mjs    # 工作区 AGENTS.md / GEMINI.md 与 glob 规则加载器
     ├── code-intel.mjs         # Ripgrep 搜索、多语言符号大纲、git_diff 与即时语法自检

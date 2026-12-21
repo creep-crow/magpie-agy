@@ -1,4 +1,5 @@
 import { requestJson, streamSseRequest } from "./http-transport.mjs";
+import { mergeStreamUsage, normalizeUsage } from "./usage-accounting.mjs";
 
 const ANTHROPIC_API_VERSION = "2023-06-01";
 const DEFAULT_ANTHROPIC_MAX_TOKENS = 16_384;
@@ -139,39 +140,7 @@ export function prepareChatMessages(messages = []) {
  * (`input_tokens`, `output_tokens`) and OpenAI Chat fields (`prompt_tokens`, `completion_tokens`).
  */
 export function normalizeResponsesUsage(rawUsage) {
-  if (!rawUsage || typeof rawUsage !== "object") return null;
-  const inputTokens = Number(rawUsage.input_tokens ?? rawUsage.prompt_tokens ?? 0);
-  const outputTokens = Number(rawUsage.output_tokens ?? rawUsage.completion_tokens ?? 0);
-  const cachedTokens = Number(
-    rawUsage.input_tokens_details?.cached_tokens ??
-      rawUsage.prompt_tokens_details?.cached_tokens ??
-      0
-  );
-  const cacheWriteTokens = Number(
-    rawUsage.input_tokens_details?.cache_write_tokens ??
-      rawUsage.prompt_tokens_details?.cache_write_tokens ??
-      0
-  );
-  const reasoningTokens = Number(
-    rawUsage.output_tokens_details?.reasoning_tokens ??
-      rawUsage.completion_tokens_details?.reasoning_tokens ??
-      0
-  );
-  return {
-    ...rawUsage,
-    prompt_tokens: inputTokens,
-    completion_tokens: outputTokens,
-    total_tokens: Number(rawUsage.total_tokens ?? inputTokens + outputTokens),
-    prompt_tokens_details: {
-      cached_tokens: cachedTokens,
-      cache_write_tokens: cacheWriteTokens,
-      ...(rawUsage.prompt_tokens_details || {})
-    },
-    completion_tokens_details: {
-      reasoning_tokens: reasoningTokens,
-      ...(rawUsage.completion_tokens_details || {})
-    }
-  };
+  return normalizeUsage(rawUsage, { protocol: "responses" });
 }
 
 /**
@@ -179,27 +148,7 @@ export function normalizeResponsesUsage(rawUsage) {
  * tail tokens while `cache_creation_input_tokens` and `cache_read_input_tokens` are reported separately.
  */
 export function normalizeAnthropicUsage(rawUsage) {
-  if (!rawUsage || typeof rawUsage !== "object") return null;
-  const uncachedInput = Number(rawUsage.input_tokens || 0);
-  const cacheWrite = Number(rawUsage.cache_creation_input_tokens || 0);
-  const cacheRead = Number(rawUsage.cache_read_input_tokens || 0);
-  const totalPrompt = uncachedInput + cacheWrite + cacheRead;
-  const outputTokens = Number(rawUsage.output_tokens || 0);
-  const thinkingTokens = Number(rawUsage.output_tokens_details?.thinking_tokens || 0);
-
-  return {
-    ...rawUsage,
-    prompt_tokens: totalPrompt,
-    completion_tokens: outputTokens,
-    total_tokens: totalPrompt + outputTokens,
-    prompt_tokens_details: {
-      cached_tokens: cacheRead,
-      cache_write_tokens: cacheWrite
-    },
-    completion_tokens_details: {
-      reasoning_tokens: thinkingTokens
-    }
-  };
+  return normalizeUsage(rawUsage, { protocol: "anthropic" });
 }
 
 function convertUserContentToResponsesParts(content) {
@@ -584,92 +533,112 @@ export async function invokeResponsesEndpoint({
     streamedReasoningParts: []
   };
 
-  const sseRes = await streamSseRequest(url, {
-    method: "POST",
-    headers,
-    body,
-    startedAt,
-    timeoutMs: cfg.timeoutMs,
-    firstByteTimeoutMs: Math.min(cfg.timeoutMs, 120_000),
-    onEvent: ({ event, data: evt, done, markFirstContent }) => {
-      if (done || !evt || typeof evt !== "object") return;
-      const type = evt.type || event;
+  let sseRes;
+  try {
+    sseRes = await streamSseRequest(url, {
+      method: "POST",
+      headers,
+      body,
+      startedAt,
+      timeoutMs: cfg.timeoutMs,
+      firstByteTimeoutMs: Math.min(cfg.timeoutMs, 120_000),
+      onEvent: ({ event, data: evt, done, markFirstContent }) => {
+        if (done || !evt || typeof evt !== "object") return;
+        const type = evt.type || event;
 
-      if (type === "error" || evt.error) {
-        const eObj = evt.error || evt;
-        const err = new Error(`Responses stream error: ${eObj.message || JSON.stringify(eObj)}`);
-        err.retryable = false;
-        throw err;
-      }
-
-      if (type === "response.failed") {
-        const failErr = evt.response?.error || evt;
-        const err = new Error(`Responses failed: ${failErr.message || JSON.stringify(failErr)}`);
-        err.retryable = false;
-        throw err;
-      }
-
-      if (type === "response.created" || type === "response.in_progress") {
-        if (evt.response?.model) state.model = evt.response.model;
-        return;
-      }
-
-      if (type === "response.output_item.added") {
-        const idx = evt.output_index ?? state.itemsByIndex.length;
-        if (evt.item) {
-          state.itemsByIndex[idx] = structuredClone(evt.item);
-          if (evt.item.type === "function_call") markFirstContent();
+        if (type === "error" || evt.error) {
+          const eObj = evt.error || evt;
+          const err = new Error(`Responses stream error: ${eObj.message || JSON.stringify(eObj)}`);
+          err.retryable =
+            eObj.type === "overloaded_error" ||
+            eObj.type === "rate_limit_error" ||
+            eObj.code === "rate_limit_exceeded";
+          throw err;
         }
-        return;
-      }
 
-      if (type === "response.output_text.delta") {
-        if (typeof evt.delta === "string" && evt.delta) {
-          markFirstContent();
-          state.streamedTextParts.push(evt.delta);
-        }
-        return;
-      }
-
-      if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") {
-        if (typeof evt.delta === "string" && evt.delta) {
-          markFirstContent();
-          state.streamedReasoningParts.push(evt.delta);
-        }
-        return;
-      }
-
-      if (type === "response.function_call_arguments.delta") {
-        if (typeof evt.delta === "string" && evt.delta) {
-          markFirstContent();
-          const idx = evt.output_index ?? 0;
-          state.argDeltasByIndex.set(idx, (state.argDeltasByIndex.get(idx) || "") + evt.delta);
-        }
-        return;
-      }
-
-      if (type === "response.output_item.done") {
-        const idx = evt.output_index ?? state.itemsByIndex.length;
-        if (evt.item) {
-          const itemCopy = structuredClone(evt.item);
-          if (itemCopy.type === "function_call" && !itemCopy.arguments && state.argDeltasByIndex.has(idx)) {
-            itemCopy.arguments = state.argDeltasByIndex.get(idx);
+        if (type === "response.failed") {
+          if (evt.response?.usage) {
+            state.usage = mergeStreamUsage(state.usage, evt.response.usage);
           }
-          state.itemsByIndex[idx] = itemCopy;
+          const failErr = evt.response?.error || evt;
+          const err = new Error(`Responses failed: ${failErr.message || JSON.stringify(failErr)}`);
+          err.retryable =
+            failErr.type === "overloaded_error" ||
+            failErr.type === "rate_limit_error" ||
+            failErr.code === "rate_limit_exceeded";
+          throw err;
         }
-        return;
-      }
 
-      if (type === "response.completed" || type === "response.incomplete" || type === "response.done") {
-        if (evt.response) {
-          state.completedResponse = evt.response;
-          if (evt.response.model) state.model = evt.response.model;
-          if (evt.response.status) state.status = evt.response.status;
-          if (evt.response.usage) state.usage = evt.response.usage;
+        if (type === "response.created" || type === "response.in_progress") {
+          if (evt.response?.model) state.model = evt.response.model;
+          if (evt.response?.usage) {
+            state.usage = mergeStreamUsage(state.usage, evt.response.usage);
+          }
+          return;
+        }
+
+        if (type === "response.output_item.added") {
+          const idx = evt.output_index ?? state.itemsByIndex.length;
+          if (evt.item) {
+            state.itemsByIndex[idx] = structuredClone(evt.item);
+            if (evt.item.type === "function_call") markFirstContent();
+          }
+          return;
+        }
+
+        if (type === "response.output_text.delta") {
+          if (typeof evt.delta === "string" && evt.delta) {
+            markFirstContent();
+            state.streamedTextParts.push(evt.delta);
+          }
+          return;
+        }
+
+        if (type === "response.reasoning_summary_text.delta" || type === "response.reasoning_text.delta") {
+          if (typeof evt.delta === "string" && evt.delta) {
+            markFirstContent();
+            state.streamedReasoningParts.push(evt.delta);
+          }
+          return;
+        }
+
+        if (type === "response.function_call_arguments.delta") {
+          if (typeof evt.delta === "string" && evt.delta) {
+            markFirstContent();
+            const idx = evt.output_index ?? 0;
+            state.argDeltasByIndex.set(idx, (state.argDeltasByIndex.get(idx) || "") + evt.delta);
+          }
+          return;
+        }
+
+        if (type === "response.output_item.done") {
+          const idx = evt.output_index ?? state.itemsByIndex.length;
+          if (evt.item) {
+            const itemCopy = structuredClone(evt.item);
+            if (itemCopy.type === "function_call" && !itemCopy.arguments && state.argDeltasByIndex.has(idx)) {
+              itemCopy.arguments = state.argDeltasByIndex.get(idx);
+            }
+            state.itemsByIndex[idx] = itemCopy;
+          }
+          return;
+        }
+
+        if (type === "response.completed" || type === "response.incomplete" || type === "response.done") {
+          if (evt.response) {
+            state.completedResponse = evt.response;
+            if (evt.response.model) state.model = evt.response.model;
+            if (evt.response.status) state.status = evt.response.status;
+            if (evt.response.usage) state.usage = mergeStreamUsage(state.usage, evt.response.usage);
+          }
         }
       }
+    });
+  } catch (err) {
+    if (err && typeof err === "object" && state.usage && !err.partialUsage) {
+      err.partialUsage = normalizeResponsesUsage(state.usage);
     }
-  });
+    throw err;
+  }
 
   if (!sseRes.isSse) {
     const parsed = finalizeResponsesTurn(sseRes.json, state, modelId);
@@ -1174,74 +1143,82 @@ export async function invokeAnthropicMessagesEndpoint({
   let mergedUsage = null;
   const blocks = [];
 
-  const sseRes = await streamSseRequest(url, {
-    method: "POST",
-    headers,
-    body,
-    startedAt,
-    timeoutMs: cfg.timeoutMs,
-    firstByteTimeoutMs: Math.min(cfg.timeoutMs, 120_000),
-    onEvent: ({ event, data: evt, done, markFirstContent }) => {
-      if (done || !evt || typeof evt !== "object") return;
-      const type = evt.type || event;
+  let sseRes;
+  try {
+    sseRes = await streamSseRequest(url, {
+      method: "POST",
+      headers,
+      body,
+      startedAt,
+      timeoutMs: cfg.timeoutMs,
+      firstByteTimeoutMs: Math.min(cfg.timeoutMs, 120_000),
+      onEvent: ({ event, data: evt, done, markFirstContent }) => {
+        if (done || !evt || typeof evt !== "object") return;
+        const type = evt.type || event;
 
-      if (type === "error" || evt.error) {
-        const errPayload = evt.error || evt;
-        const err = new Error(`Anthropic stream error: ${errPayload.message || JSON.stringify(errPayload)}`);
-        err.retryable = errPayload.type === "overloaded_error" || errPayload.type === "rate_limit_error";
-        throw err;
-      }
-
-      if (type === "message_start") {
-        const msg = evt.message || {};
-        if (msg.model) resolvedModel = msg.model;
-        if (msg.stop_reason) stopReason = msg.stop_reason;
-        if (msg.usage) mergedUsage = { ...(mergedUsage || {}), ...msg.usage };
-        return;
-      }
-
-      if (type === "content_block_start") {
-        const idx = evt.index ?? blocks.length;
-        const cb = evt.content_block || {};
-        blocks[idx] = {
-          ...structuredClone(cb),
-          _partialJson: ""
-        };
-        if (cb.type === "tool_use" || cb.type === "text" || cb.type === "thinking") {
-          markFirstContent();
+        if (type === "error" || evt.error) {
+          const errPayload = evt.error || evt;
+          const err = new Error(`Anthropic stream error: ${errPayload.message || JSON.stringify(errPayload)}`);
+          err.retryable = errPayload.type === "overloaded_error" || errPayload.type === "rate_limit_error";
+          throw err;
         }
-        return;
-      }
 
-      if (type === "content_block_delta") {
-        const idx = evt.index ?? 0;
-        if (!blocks[idx]) {
-          blocks[idx] = { type: "text", text: "", _partialJson: "" };
+        if (type === "message_start") {
+          const msg = evt.message || {};
+          if (msg.model) resolvedModel = msg.model;
+          if (msg.stop_reason) stopReason = msg.stop_reason;
+          if (msg.usage) mergedUsage = mergeStreamUsage(mergedUsage, msg.usage);
+          return;
         }
-        const blk = blocks[idx];
-        const delta = evt.delta || {};
-        if (delta.type === "text_delta" && typeof delta.text === "string") {
-          markFirstContent();
-          blk.text = (blk.text || "") + delta.text;
-        } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
-          markFirstContent();
-          blk.type = "thinking";
-          blk.thinking = (blk.thinking || "") + delta.thinking;
-        } else if (delta.type === "signature_delta" && typeof delta.signature === "string") {
-          blk.signature = (blk.signature || "") + delta.signature;
-        } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
-          markFirstContent();
-          blk._partialJson = (blk._partialJson || "") + delta.partial_json;
-        }
-        return;
-      }
 
-      if (type === "message_delta") {
-        if (evt.delta?.stop_reason) stopReason = evt.delta.stop_reason;
-        if (evt.usage) mergedUsage = { ...(mergedUsage || {}), ...evt.usage };
+        if (type === "content_block_start") {
+          const idx = evt.index ?? blocks.length;
+          const cb = evt.content_block || {};
+          blocks[idx] = {
+            ...structuredClone(cb),
+            _partialJson: ""
+          };
+          if (cb.type === "tool_use" || cb.type === "text" || cb.type === "thinking") {
+            markFirstContent();
+          }
+          return;
+        }
+
+        if (type === "content_block_delta") {
+          const idx = evt.index ?? 0;
+          if (!blocks[idx]) {
+            blocks[idx] = { type: "text", text: "", _partialJson: "" };
+          }
+          const blk = blocks[idx];
+          const delta = evt.delta || {};
+          if (delta.type === "text_delta" && typeof delta.text === "string") {
+            markFirstContent();
+            blk.text = (blk.text || "") + delta.text;
+          } else if (delta.type === "thinking_delta" && typeof delta.thinking === "string") {
+            markFirstContent();
+            blk.type = "thinking";
+            blk.thinking = (blk.thinking || "") + delta.thinking;
+          } else if (delta.type === "signature_delta" && typeof delta.signature === "string") {
+            blk.signature = (blk.signature || "") + delta.signature;
+          } else if (delta.type === "input_json_delta" && typeof delta.partial_json === "string") {
+            markFirstContent();
+            blk._partialJson = (blk._partialJson || "") + delta.partial_json;
+          }
+          return;
+        }
+
+        if (type === "message_delta") {
+          if (evt.delta?.stop_reason) stopReason = evt.delta.stop_reason;
+          if (evt.usage) mergedUsage = mergeStreamUsage(mergedUsage, evt.usage);
+        }
       }
+    });
+  } catch (err) {
+    if (err && typeof err === "object" && mergedUsage && !err.partialUsage) {
+      err.partialUsage = normalizeAnthropicUsage(mergedUsage);
     }
-  });
+    throw err;
+  }
 
   if (!sseRes.isSse) {
     const data = sseRes.json || {};

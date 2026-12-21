@@ -22,6 +22,12 @@ import {
   invokeResponsesEndpoint,
   prepareChatMessages
 } from "./native-protocols.mjs";
+import {
+  createUsageAccumulator,
+  extractNormalizedUsage,
+  resolveServiceTierPricing,
+  summarizeFailedAttempts
+} from "./usage-accounting.mjs";
 import { canonicalizeExistingPath, resolveConfinedPath } from "./workspace-paths.mjs";
 
 const EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max", "ultra"];
@@ -368,42 +374,38 @@ export function adaptServiceTier(rawTier, modelMeta) {
   return { serviceTier: found.id, notes };
 }
 
-export function estimateUsageCostUsd(usage, pricing) {
+export function estimateUsageCostUsd(usage, pricing, options = {}) {
   if (!usage || !pricing) return null;
-  const promptRate = Number(pricing.prompt || 0);
-  const completionRate = Number(pricing.completion || 0);
-  const cacheReadRate = Number(pricing.input_cache_read ?? pricing.prompt ?? 0);
-  const cacheWriteRate = Number(pricing.input_cache_write ?? pricing.prompt ?? 0);
+  const opts = typeof options === "string" ? { serviceTier: options } : options || {};
+  const counts = extractNormalizedUsage(usage, { protocol: opts.protocol });
+  if (!counts) return null;
+
+  const { effectivePricing, multiplier: resolvedMultiplier } = resolveServiceTierPricing(
+    opts.serviceTier ?? usage.service_tier ?? null,
+    pricing,
+    opts.modelMeta || null
+  );
+  const multiplier =
+    typeof opts.serviceTierMultiplier === "number" &&
+    Number.isFinite(opts.serviceTierMultiplier) &&
+    opts.serviceTierMultiplier > 0
+      ? opts.serviceTierMultiplier
+      : resolvedMultiplier;
+
+  const activePricing = effectivePricing || pricing;
+  const promptRate = Number(activePricing.prompt || 0);
+  const completionRate = Number(activePricing.completion || 0);
+  const cacheReadRate = Number(activePricing.input_cache_read ?? activePricing.prompt ?? 0);
+  const cacheWriteRate = Number(activePricing.input_cache_write ?? activePricing.prompt ?? 0);
   if (!Number.isFinite(promptRate) || !Number.isFinite(completionRate)) return null;
 
-  const hasRawAnthropicSplit =
-    usage.prompt_tokens === undefined &&
-    (usage.cache_creation_input_tokens !== undefined || usage.cache_read_input_tokens !== undefined);
-
-  const cached = Number(
-    usage.prompt_tokens_details?.cached_tokens ??
-      usage.input_tokens_details?.cached_tokens ??
-      usage.cache_read_input_tokens ??
-      0
-  );
-  const cacheWrite = Number(
-    usage.prompt_tokens_details?.cache_write_tokens ??
-      usage.input_tokens_details?.cache_write_tokens ??
-      usage.cache_creation_input_tokens ??
-      0
-  );
-  const totalPrompt = hasRawAnthropicSplit
-    ? Number(usage.input_tokens || 0) + cached + cacheWrite
-    : Number(usage.prompt_tokens ?? usage.input_tokens ?? 0);
-
-  const uncachedPrompt = Math.max(0, totalPrompt - cached - cacheWrite);
-  const completion = Number(usage.completion_tokens ?? usage.output_tokens ?? 0);
-
-  const cost =
+  const uncachedPrompt = Math.max(0, counts.promptTokens - counts.cachedTokens - counts.cacheWriteTokens);
+  const baseCost =
     uncachedPrompt * promptRate +
-    cached * cacheReadRate +
-    cacheWrite * cacheWriteRate +
-    completion * completionRate;
+    counts.cachedTokens * cacheReadRate +
+    counts.cacheWriteTokens * cacheWriteRate +
+    counts.completionTokens * completionRate;
+  const cost = baseCost * multiplier;
   return cost > 0 ? Number(cost.toFixed(6)) : 0;
 }
 
@@ -466,7 +468,13 @@ function extractSessionSummary(raw, fileName) {
 
 const sessionIndex = createMetadataIndex({ extractSummary: extractSessionSummary });
 
-export async function saveSessionHistory(sessionId, modelId, messages, env = process.env) {
+export async function saveSessionHistory(
+  sessionId,
+  modelId,
+  messages,
+  env = process.env,
+  usageSummary = null
+) {
   const safeId = sanitizeSessionId(sessionId);
   const dir = getSessionsDir(env);
   await fsp.mkdir(dir, { recursive: true });
@@ -478,6 +486,12 @@ export async function saveSessionHistory(sessionId, modelId, messages, env = pro
     sessionId: safeId,
     lastModel: modelId,
     updatedAt: new Date().toISOString(),
+    ...(usageSummary
+      ? {
+          usage: usageSummary,
+          estimatedCostUsd: usageSummary.estimatedCostUsd ?? null
+        }
+      : {}),
     messages: compactMessages
   };
   const fileName = `${safeId}.json`;
@@ -521,13 +535,55 @@ function buildProtocolAttemptResult(
     toolCalls: res.toolCalls,
     finishReason: res.finishReason,
     usage: res.usage,
-    estimatedCostUsd: estimateUsageCostUsd(res.usage, modelMeta?.pricing),
+    estimatedCostUsd: estimateUsageCostUsd(res.usage, modelMeta?.pricing, {
+      protocol: protocolUsed,
+      serviceTier: resolvedTier,
+      modelMeta
+    }),
     ttftMs: res.ttftMs,
     latencyMs: res.latencyMs,
     appliedEffort: effort,
     appliedServiceTier: resolvedTier,
     notes: [...baseNotes]
   };
+}
+
+function buildFailedAttemptRecord(err, { modelId, provider, protocol, modelMeta, resolvedTier }) {
+  const partialUsage = err?.partialUsage ?? err?.usage ?? null;
+  return {
+    model: modelId,
+    provider,
+    protocol,
+    serviceTier: resolvedTier || null,
+    usage: partialUsage,
+    estimatedCostUsd: partialUsage
+      ? estimateUsageCostUsd(partialUsage, modelMeta?.pricing, {
+          protocol,
+          serviceTier: resolvedTier,
+          modelMeta
+        })
+      : null,
+    status: Number(err?.status || 0) || null,
+    error: String(err?.message || "").slice(0, 200)
+  };
+}
+
+function attachFailedAttemptsToResult(result, failedAttempts) {
+  if (!Array.isArray(failedAttempts) || failedAttempts.length === 0) return result;
+  const combined = [...failedAttempts, ...(Array.isArray(result.failedAttempts) ? result.failedAttempts : [])];
+  result.failedAttempts = combined;
+  result.failedAttemptUsage = summarizeFailedAttempts(combined);
+  return result;
+}
+
+function attachFailedAttemptsToError(err, failedAttempts) {
+  if (!err || typeof err !== "object" || !Array.isArray(failedAttempts) || failedAttempts.length === 0) {
+    return err;
+  }
+  const combined = [...failedAttempts, ...(Array.isArray(err.failedAttempts) ? err.failedAttempts : [])];
+  err.failedAttempts = combined;
+  err.failedAttemptUsage = summarizeFailedAttempts(combined);
+  return err;
 }
 
 async function executeProtocolAttempt({
@@ -696,9 +752,18 @@ async function executeSingleAttempt({
     responseFormat
   };
 
+  const provider = effectiveMeta?.owned_by || String(modelId || "").split("/")[0] || "unknown";
+
   try {
     return await executeProtocolAttempt(attemptArgs);
   } catch (err) {
+    const failedRecord = buildFailedAttemptRecord(err, {
+      modelId,
+      provider,
+      protocol,
+      modelMeta: effectiveMeta,
+      resolvedTier
+    });
     const status = Number(err?.status || 0);
     if (
       isAuto &&
@@ -706,17 +771,28 @@ async function executeSingleAttempt({
       !err?.receivedAnyPayload &&
       PROTOCOL_FALLBACK_STATUSES.has(status)
     ) {
-      const recoveredChat = await executeProtocolAttempt({
-        ...attemptArgs,
-        protocol: "chat"
-      });
-      recoveredChat.notes = [
-        `Auto-protocol fallback from "${protocol}" -> "chat" after HTTP ${status} (${String(err.message || "").slice(0, 140)}).`,
-        ...(recoveredChat.notes || [])
-      ];
-      return recoveredChat;
+      try {
+        const recoveredChat = await executeProtocolAttempt({
+          ...attemptArgs,
+          protocol: "chat"
+        });
+        recoveredChat.notes = [
+          `Auto-protocol fallback from "${protocol}" -> "chat" after HTTP ${status} (${String(err.message || "").slice(0, 140)}).`,
+          ...(recoveredChat.notes || [])
+        ];
+        return attachFailedAttemptsToResult(recoveredChat, [failedRecord]);
+      } catch (chatErr) {
+        const chatFailedRecord = buildFailedAttemptRecord(chatErr, {
+          modelId,
+          provider,
+          protocol: "chat",
+          modelMeta: effectiveMeta,
+          resolvedTier
+        });
+        throw attachFailedAttemptsToError(chatErr, [failedRecord, chatFailedRecord]);
+      }
     }
-    throw err;
+    throw attachFailedAttemptsToError(err, [failedRecord]);
   }
 }
 
@@ -725,20 +801,25 @@ export async function invokeMagpieRaw(options) {
   try {
     return await executeSingleAttempt({ ...options, cfg });
   } catch (err) {
+    const primaryFailedAttempts = Array.isArray(err?.failedAttempts) ? err.failedAttempts : [];
     if (cfg.autoFallback !== false && err?.retryable && Array.isArray(options.allowedModels)) {
       const alt = findFallbackCandidate(options.modelId, options.allowedModels);
       if (alt) {
-        const recovered = await executeSingleAttempt({
-          ...options,
-          cfg,
-          modelId: alt.id,
-          modelMeta: alt
-        });
-        recovered.notes = [
-          `Auto-failover from ${options.modelId} -> ${alt.id} (${err.message.slice(0, 120)}).`,
-          ...(recovered.notes || [])
-        ];
-        return recovered;
+        try {
+          const recovered = await executeSingleAttempt({
+            ...options,
+            cfg,
+            modelId: alt.id,
+            modelMeta: alt
+          });
+          recovered.notes = [
+            `Auto-failover from ${options.modelId} -> ${alt.id} (${err.message.slice(0, 120)}).`,
+            ...(recovered.notes || [])
+          ];
+          return attachFailedAttemptsToResult(recovered, primaryFailedAttempts);
+        } catch (altErr) {
+          throw attachFailedAttemptsToError(altErr, primaryFailedAttempts);
+        }
       }
     }
     throw err;
@@ -800,12 +881,16 @@ export async function askMagpieModel(params = {}, env = process.env) {
 
   const postWrites = [];
   if (params.sessionId) {
+    const sessionUsageAcc = createUsageAccumulator(priorHistory?.usage);
+    sessionUsageAcc.recordCall(result);
     const updatedMessages = [
       ...(priorHistory ? priorHistory.messages : []),
       { role: "user", content: userContent },
       { role: "assistant", content: result.content }
     ];
-    postWrites.push(saveSessionHistory(params.sessionId, resolved.modelId, updatedMessages, env));
+    postWrites.push(
+      saveSessionHistory(params.sessionId, resolved.modelId, updatedMessages, env, sessionUsageAcc.getSummary())
+    );
   }
 
   if (savedFilePath) {

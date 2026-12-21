@@ -500,9 +500,22 @@ function formatAgentTaskMarkdown(res) {
     rulesParts.push(`glob: ${res.activatedGlobRules.map((f) => `\`${f}\``).join(", ")}`);
   }
 
+  const usageExtras = [];
+  if (res.usage?.cachedTokens > 0) usageExtras.push(`cached=${res.usage.cachedTokens}`);
+  if (res.usage?.cacheWriteTokens > 0) usageExtras.push(`cacheWrite=${res.usage.cacheWriteTokens}`);
+  if (res.usage?.reasoningTokens > 0) usageExtras.push(`reasoning=${res.usage.reasoningTokens}`);
+  if (res.usage?.missingUsageCalls > 0) usageExtras.push(`missingUsage=${res.usage.missingUsageCalls}`);
+  if (res.usage?.failedAttemptUsage?.attempts > 0) {
+    usageExtras.push(`failedAttempts=${res.usage.failedAttemptUsage.attempts}`);
+  }
+  if (typeof res.estimatedCostUsd === "number" && res.estimatedCostUsd > 0) {
+    usageExtras.push(`est=$${res.estimatedCostUsd}`);
+  }
+  const usageExtraStr = usageExtras.length > 0 ? ` (${usageExtras.join(", ")})` : "";
+
   const lines = [
     `# Magpie Autonomous Agent Report (\`${res.resolvedModel}\` — \`${res.agentId}\`${resumeBadge})`,
-    `- **Agent ID**: \`${res.agentId}\` | **Mode**: ${modeBits.join("+")}${protoStr} | **Tool Calls**: ${res.stepsExecuted} | **Latency**: ${(res.latencyMs / 1000).toFixed(2)}s | **Tokens**: ${res.totalPromptTokens}in / ${res.totalCompletionTokens}out${compactStr}`,
+    `- **Agent ID**: \`${res.agentId}\` | **Mode**: ${modeBits.join("+")}${protoStr} | **Tool Calls**: ${res.stepsExecuted} | **Latency**: ${(res.latencyMs / 1000).toFixed(2)}s | **Tokens**: ${res.totalPromptTokens}in / ${res.totalCompletionTokens}out${usageExtraStr}${compactStr}`,
     rulesParts.length > 0 ? `- **Workspace Rules**: ${rulesParts.join(" | ")}` : null,
     res.filesRead.length > 0 ? `- **Files Read (${res.filesRead.length})**: ${res.filesRead.map((f) => `\`${f}\``).join(", ")}` : null,
     res.filesModified.length > 0 ? `- **Files Modified (${res.filesModified.length})**: ${res.filesModified.map((f) => `\`${f}\``).join(", ")}` : null,
@@ -1800,7 +1813,11 @@ class MagpieMcpServer {
           filesModified: res.filesModified,
           staticRuleFiles: res.staticRuleFiles || [],
           activatedGlobRules: res.activatedGlobRules || [],
-          verifyResult: trimVerifyResult(res.verifyResult, 2000)
+          verifyResult: trimVerifyResult(res.verifyResult, 2000),
+          totalPromptTokens: res.totalPromptTokens ?? 0,
+          totalCompletionTokens: res.totalCompletionTokens ?? 0,
+          usage: res.usage ?? null,
+          estimatedCostUsd: res.estimatedCostUsd ?? null
         }
       };
     }

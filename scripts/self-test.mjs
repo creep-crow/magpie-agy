@@ -10,6 +10,7 @@ import zlib from "node:zlib";
 import { compactMessagesIfNeeded } from "./agent-loop.mjs";
 import { parseCliCommand } from "./cli.mjs";
 import { runPostEditSyntaxCheck, searchWorkspaceText } from "./code-intel.mjs";
+import { runSwarmUiKeyboardRegressionTest } from "./ui-a11y-test.mjs";
 import * as swarmEngine from "./swarm-engine.mjs";
 import * as swarmRunner from "./swarm-runner.mjs";
 import { compileGlobMatcher, loadWorkspaceRules } from "./workspace-rules.mjs";
@@ -648,7 +649,13 @@ async function main() {
     assert.equal(rulesCheck.globRules.length, 1, "Expected 1 glob rule");
 
     console.log(
-      "5b. Testing standalone --cli validation, --help, -- passthrough, --json output & doctor recovery..."
+      "5b. Testing Swarm UI keyboard regression (polling reorder focus/expansion, member removal fallback, Escape drawer focus return)..."
+    );
+    await runSwarmUiKeyboardRegressionTest();
+    console.log("   OK -> Swarm UI keyboard accessibility regression suite verified");
+
+    console.log(
+      "5c. Testing standalone --cli validation, --help, -- passthrough, --json output & doctor recovery..."
     );
     const cliTmpDataDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-cli-test-"));
     let mockGatewayRequests = 0;
@@ -920,7 +927,9 @@ async function main() {
     console.log("   OK -> Standalone --cli validation, --help, -- passthrough, --json & doctor recovery verified");
 
     if (offline) {
-      console.log("   OK -> loadWorkspaceRules (AGENTS.md + glob rule) verified; skipping live gateway Steps 5c-8");
+      console.log(
+        "   OK -> loadWorkspaceRules (AGENTS.md + glob rule), Swarm UI a11y & standalone --cli verified; skipping live gateway Steps 5d-8"
+      );
       console.log(`\nALL OFFLINE v${EXPECTED_VERSION} SELF-TEST CHECKS PASSED!`);
       return;
     }

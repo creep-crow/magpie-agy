@@ -19,7 +19,12 @@ import {
   enforcePersistedHistoryBudget,
   serializedPrettyJsonBytes
 } from "./history-budget.mjs";
-import { loadSessionHistory, saveSessionHistory } from "./magpie-client.mjs";
+import {
+  appendSessionTurn,
+  askMagpieModel,
+  loadSessionHistory,
+  saveSessionHistory
+} from "./magpie-client.mjs";
 import { buildInitialWorkerPrompt } from "./swarm-engine.mjs";
 
 function assertValidToolCallPairing(messages) {
@@ -71,10 +76,10 @@ async function createMockGatewayServer(handler) {
     req.on("data", (chunk) => {
       rawBody += chunk;
     });
-    req.on("end", () => {
+    req.on("end", async () => {
       const parsed = rawBody ? JSON.parse(rawBody) : {};
       capturedRequests.push({ url: req.url, body: parsed });
-      const reply = handler(parsed, capturedRequests.length, req.url);
+      const reply = await handler(parsed, capturedRequests.length, req.url);
       res.writeHead(200, { "Content-Type": "application/json" });
       res.end(JSON.stringify(reply));
     });
@@ -742,6 +747,229 @@ test("runMagpieAgentTask enforces on-disk byte budget with 1200-char multi-byte 
     const filesAfter = await fsp.readdir(agentsDir);
     assert.deepEqual(filesAfter, filesBefore, "Over-budget agent payload must not be written to disk");
   } finally {
+    await gateway.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("concurrent appendSessionTurn calls serialize under lock, enforce full-payload byte budget, and preserve valid tool-call pairing", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-concurrent-trim-"));
+  const dataDir = path.join(tmpDir, "data");
+  const env = { ...process.env, PLUGIN_DATA: dataDir };
+  const sessionsDir = path.join(dataDir, "sessions");
+
+  try {
+    // 1. Concurrent appends that fit within budget must retain all turns without lost updates
+    await Promise.all([
+      appendSessionTurn("fit-sess", "openai/gpt-test", "fit-u1", "fit-a1", env, { maxBytes: 4096 }),
+      appendSessionTurn("fit-sess", "openai/gpt-test", "fit-u2", "fit-a2", env, { maxBytes: 4096 }),
+      appendSessionTurn("fit-sess", "openai/gpt-test", "fit-u3", "fit-a3", env, { maxBytes: 4096 })
+    ]);
+    const fitLoaded = await loadSessionHistory("fit-sess", env);
+    assert.equal(fitLoaded.messages.length, 6, "All 3 concurrent turns must be preserved when within budget");
+    assert.deepEqual(
+      new Set(fitLoaded.messages.map((m) => m.content)),
+      new Set(["fit-u1", "fit-a1", "fit-u2", "fit-a2", "fit-u3", "fit-a3"])
+    );
+
+    // 2. Seed a session with tool-call/tool-result history, then fire concurrent appends that exceed budget
+    const budget = 2048;
+    await saveSessionHistory(
+      "trim-sess",
+      "openai/gpt-test",
+      [
+        { role: "user", content: "seed-user: " + "S".repeat(300) },
+        {
+          role: "assistant",
+          content: "seed-call",
+          tool_calls: [{ id: "tc_seed_1", type: "function", function: { name: "read_file", arguments: "{}" } }]
+        },
+        { role: "tool", tool_call_id: "tc_seed_1", content: "seed-tool-result: " + "T".repeat(300) },
+        { role: "assistant", content: "seed-final: " + "F".repeat(200) }
+      ],
+      env,
+      { maxBytes: budget }
+    );
+
+    const results = await Promise.all(
+      [1, 2, 3, 4].map((idx) =>
+        appendSessionTurn(
+          "trim-sess",
+          "openai/gpt-test",
+          `并发提问-${idx}-` + "问".repeat(120),
+          `并发回答-${idx}-` + "答".repeat(120),
+          env,
+          { maxBytes: budget }
+        )
+      )
+    );
+
+    for (const saved of results) {
+      assert.equal(saved.backupRefreshed, true);
+      assert.equal(saved.backupError, null);
+      assert.ok(
+        serializedPrettyJsonBytes(saved) <= budget,
+        `Each locked append result must fit <= ${budget} bytes`
+      );
+    }
+
+    const primaryPath = path.join(sessionsDir, "trim-sess.json");
+    const backupPath = `${primaryPath}.bak`;
+    const [primaryStat, backupStat] = await Promise.all([fsp.stat(primaryPath), fsp.stat(backupPath)]);
+    assert.ok(primaryStat.size <= budget, `Expected primary <= ${budget} bytes, got ${primaryStat.size}`);
+    assert.ok(backupStat.size <= budget, `Expected backup <= ${budget} bytes, got ${backupStat.size}`);
+
+    const loaded = await loadSessionHistory("trim-sess", env);
+    assertValidToolCallPairing(loaded.messages);
+    assert.ok(loaded.messages.length >= 2, "Latest turn must remain after concurrent append + trimming");
+    assert.ok(
+      !loaded.messages.some((m) => String(m.content).includes("\uFFFD")),
+      "Trimmed UTF-8 messages must not contain replacement characters"
+    );
+    assert.ok(
+      loaded.messages.some((m) => String(m.content).includes("并发回答-")),
+      "Surviving history must contain committed concurrent turns"
+    );
+
+    const dirEntries = await fsp.readdir(sessionsDir);
+    const stray = dirEntries.filter((name) => name.endsWith(".tmp") || name.endsWith(".lock"));
+    assert.deepEqual(stray, [], `Expected no stray .tmp/.lock files, found: ${stray.join(", ")}`);
+  } finally {
+    await fsp.rm(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test("concurrent askMagpieModel calls with maxSessionHistoryBytes enforce byte budget and preserve post-commit backup refresh failure handling", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-ask-concurrent-trim-"));
+  const dataDir = path.join(tmpDir, "data");
+  const env = { ...process.env, PLUGIN_DATA: dataDir };
+  const sessionsDir = path.join(dataDir, "sessions");
+  const budget = 2048;
+
+  const gateway = await createMockGatewayServer(async (body) => {
+    const lastUser = body?.messages?.[body.messages.length - 1]?.content || "";
+    const tag = String(lastUser).slice(0, 24);
+    await new Promise((r) => setTimeout(r, 15));
+    return {
+      id: `cmpl_${Date.now()}`,
+      model: "openai/gpt-test",
+      choices: [
+        {
+          index: 0,
+          message: { role: "assistant", content: `回复[${tag}]:` + "汉".repeat(160) },
+          finish_reason: "stop"
+        }
+      ],
+      usage: { prompt_tokens: 10, completion_tokens: 5 }
+    };
+  });
+
+  const configOverrides = { baseUrl: gateway.baseUrl, apiKey: "test-key", stream: false };
+  const origRename = fsp.rename;
+
+  try {
+    // 1. Concurrent askMagpieModel calls on the same session with a tight byte budget
+    const [r1, r2, r3] = await Promise.all([
+      askMagpieModel(
+        {
+          model: "openai/gpt-test",
+          endpoint: "chat",
+          sessionId: "ask-trim-sess",
+          prompt: "turn-A " + "A".repeat(220),
+          maxSessionHistoryBytes: budget,
+          configOverrides
+        },
+        env
+      ),
+      askMagpieModel(
+        {
+          model: "openai/gpt-test",
+          endpoint: "chat",
+          sessionId: "ask-trim-sess",
+          prompt: "turn-B " + "B".repeat(220),
+          maxSessionHistoryBytes: budget,
+          configOverrides
+        },
+        env
+      ),
+      askMagpieModel(
+        {
+          model: "openai/gpt-test",
+          endpoint: "chat",
+          sessionId: "ask-trim-sess",
+          prompt: "turn-C " + "C".repeat(220),
+          maxSessionHistoryBytes: budget,
+          configOverrides
+        },
+        env
+      )
+    ]);
+
+    assert.ok(r1.content.includes("turn-A"));
+    assert.ok(r2.content.includes("turn-B"));
+    assert.ok(r3.content.includes("turn-C"));
+
+    const sessionPath = path.join(sessionsDir, "ask-trim-sess.json");
+    const statAfterConcurrent = await fsp.stat(sessionPath);
+    assert.ok(
+      statAfterConcurrent.size <= budget,
+      `Expected ask-trim-sess.json <= ${budget} bytes after concurrent turns, got ${statAfterConcurrent.size}`
+    );
+
+    // 2. Post-commit .bak refresh EIO (Phase 3, after Phase 2 primary commit) during trimmed session append
+    //    must not fail the turn and must emit the backup-refresh warning note.
+    let primaryCommitted = false;
+    let bakFailures = 0;
+    fsp.rename = async (src, dst) => {
+      const target = String(dst);
+      if (target.endsWith("ask-trim-sess.json")) {
+        const res = await origRename(src, dst);
+        primaryCommitted = true;
+        return res;
+      }
+      if (primaryCommitted && target.endsWith("ask-trim-sess.json.bak") && bakFailures === 0) {
+        bakFailures++;
+        throw Object.assign(new Error("simulated backup refresh EIO"), { code: "EIO" });
+      }
+      return origRename(src, dst);
+    };
+
+    const r4 = await askMagpieModel(
+      {
+        model: "openai/gpt-test",
+        endpoint: "chat",
+        sessionId: "ask-trim-sess",
+        prompt: "turn-D-bak-eio " + "D".repeat(260),
+        maxSessionHistoryBytes: budget,
+        configOverrides
+      },
+      env
+    );
+
+    assert.equal(bakFailures, 1);
+    assert.ok(r4.content.includes("turn-D-bak-eio"));
+    assert.ok(
+      r4.notes.some((n) => n.includes('Session "ask-trim-sess" saved, but backup refresh failed') && n.includes("simulated backup refresh EIO")),
+      `Expected backup refresh failure note, got: ${JSON.stringify(r4.notes)}`
+    );
+
+    const statAfterBakEio = await fsp.stat(sessionPath);
+    assert.ok(
+      statAfterBakEio.size <= budget,
+      `Expected primary session <= ${budget} bytes after .bak EIO turn, got ${statAfterBakEio.size}`
+    );
+    const loaded = await loadSessionHistory("ask-trim-sess", env);
+    assert.ok(
+      loaded.messages.some((m) => String(m.content).includes("turn-D-bak-eio")),
+      "Primary session file must contain the committed turn even when post-commit .bak refresh failed"
+    );
+    assertValidToolCallPairing(loaded.messages);
+
+    const dirEntries = await fsp.readdir(sessionsDir);
+    const stray = dirEntries.filter((name) => name.endsWith(".tmp") || name.endsWith(".lock"));
+    assert.deepEqual(stray, [], `Expected no stray .tmp/.lock files, found: ${stray.join(", ")}`);
+  } finally {
+    fsp.rename = origRename;
     await gateway.close();
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }

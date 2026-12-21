@@ -16,6 +16,11 @@ export const IGNORED_DIRS = new Set([
 export const SENSITIVE_BASENAME_RE = /^\.env(?:\..+)?$/i;
 
 const MAX_SYMLINK_HOPS = 40;
+const PATH_SPLIT_RE = process.platform === "win32" ? /[\\/]+/ : /\/+/;
+
+function splitPathSegments(rawPath) {
+  return rawPath ? rawPath.split(PATH_SPLIT_RE).filter(Boolean) : [];
+}
 
 export function canonicalizeExistingPath(targetPath) {
   const abs = path.resolve(targetPath);
@@ -33,7 +38,7 @@ function resolvePathWithSymlinks(targetPath, rawLabel, maxHops = MAX_SYMLINK_HOP
   const parsed = path.parse(absPath);
   let current = parsed.root;
   const rest = absPath.slice(parsed.root.length);
-  const queue = rest ? rest.split(/[\\/]+/).filter(Boolean) : [];
+  const queue = splitPathSegments(rest);
   let hops = 0;
 
   while (queue.length > 0) {
@@ -71,10 +76,10 @@ function resolvePathWithSymlinks(targetPath, rawLabel, maxHops = MAX_SYMLINK_HOP
         const targetParsed = path.parse(linkTarget);
         current = targetParsed.root;
         const targetRest = linkTarget.slice(targetParsed.root.length);
-        const targetSegs = targetRest ? targetRest.split(/[\\/]+/).filter(Boolean) : [];
+        const targetSegs = splitPathSegments(targetRest);
         queue.unshift(...targetSegs);
       } else {
-        const targetSegs = linkTarget.split(/[\\/]+/).filter(Boolean);
+        const targetSegs = splitPathSegments(linkTarget);
         queue.unshift(...targetSegs);
       }
       continue;
@@ -144,7 +149,7 @@ export function resolveConfinedPath(
   }
 
   if (forWrite) {
-    const relSegments = path.relative(canonicalRoot, effectivePath).split(/[\\/]/);
+    const relSegments = splitPathSegments(path.relative(canonicalRoot, effectivePath));
     if (relSegments.includes(".git")) {
       throw new Error("Writing inside .git directory is forbidden.");
     }

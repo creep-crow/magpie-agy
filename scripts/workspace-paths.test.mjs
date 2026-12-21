@@ -158,6 +158,65 @@ test("resolveConfinedPath handles symlinked workspaceRoot (e.g. macOS /var -> /p
   });
 });
 
+test(
+  "resolveConfinedPath distinguishes literal backslash filenames from nested paths on POSIX",
+  { skip: process.platform === "win32" },
+  async () => {
+    await withTempDirs(async ({ workspaceDir, outsideDir }) => {
+      const backslashFile = path.join(workspaceDir, "dir\\file.txt");
+      const nestedDir = path.join(workspaceDir, "dir");
+      const nestedFile = path.join(nestedDir, "file.txt");
+
+      await fsp.mkdir(nestedDir, { recursive: true });
+      await fsp.writeFile(backslashFile, "literal-backslash\n", "utf8");
+      await fsp.writeFile(nestedFile, "nested-path\n", "utf8");
+
+      const resolvedBackslash = resolveConfinedPath("dir\\file.txt", workspaceDir, { forWrite: true });
+      const resolvedNested = resolveConfinedPath("dir/file.txt", workspaceDir, { forWrite: true });
+
+      assert.equal(resolvedBackslash, backslashFile);
+      assert.equal(resolvedNested, nestedFile);
+      assert.notEqual(resolvedBackslash, resolvedNested);
+      assert.equal(await fsp.readFile(resolvedBackslash, "utf8"), "literal-backslash\n");
+      assert.equal(await fsp.readFile(resolvedNested, "utf8"), "nested-path\n");
+
+      // Relative and absolute symlinks targeting each distinct file
+      fs.symlinkSync("dir\\file.txt", path.join(workspaceDir, "rel-link-backslash"));
+      fs.symlinkSync("dir/file.txt", path.join(workspaceDir, "rel-link-nested"));
+      fs.symlinkSync(backslashFile, path.join(workspaceDir, "abs-link-backslash"));
+
+      assert.equal(
+        resolveConfinedPath("rel-link-backslash", workspaceDir, { forWrite: true }),
+        backslashFile
+      );
+      assert.equal(
+        resolveConfinedPath("rel-link-nested", workspaceDir, { forWrite: true }),
+        nestedFile
+      );
+      assert.equal(
+        resolveConfinedPath("abs-link-backslash", workspaceDir, { forWrite: true }),
+        backslashFile
+      );
+
+      // Symlink whose own filename contains a backslash must not be confused with a safe nested file
+      const escapeDir = path.join(workspaceDir, "escape");
+      const safeNested = path.join(escapeDir, "link.txt");
+      await fsp.mkdir(escapeDir, { recursive: true });
+      await fsp.writeFile(safeNested, "safe\n", "utf8");
+      fs.symlinkSync(
+        path.join(outsideDir, "escaped.txt"),
+        path.join(workspaceDir, "escape\\link.txt")
+      );
+
+      assert.equal(resolveConfinedPath("escape/link.txt", workspaceDir, { forWrite: true }), safeNested);
+      assert.throws(
+        () => resolveConfinedPath("escape\\link.txt", workspaceDir, { forWrite: true }),
+        /escapes workspace boundary/
+      );
+    });
+  }
+);
+
 test("writeFileNoFollow writes regular files and refuses symlinks without creating targets", async () => {
   await withTempDirs(async ({ workspaceDir, outsideDir }) => {
     const regularFile = path.join(workspaceDir, "regular.txt");

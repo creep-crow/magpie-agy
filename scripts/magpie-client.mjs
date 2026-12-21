@@ -83,7 +83,7 @@ async function refreshModelsNetwork(cfg) {
   inflightModelsPromise = (async () => {
     const payload = await requestJson(`${cfg.baseUrl}/v1/models`, {
       method: "GET",
-      headers: { Authorization: `Bearer ${cfg.apiKey}` },
+      headers: cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {},
       timeoutMs: Math.min(cfg.timeoutMs, 10_000)
     });
     const rawList = Array.isArray(payload?.data) ? payload.data : [];
@@ -605,9 +605,11 @@ async function executeProtocolAttempt({
   // Native default effort may be medium/high/xhigh depending on upstream model, so allow generous first-byte window
   const firstByteTimeoutMs = Math.min(cfg.timeoutMs, 120_000);
 
+  const authHeaders = cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {};
+
   if (cfg.stream !== false) {
     const streamed = await streamChatCompletion(`${cfg.baseUrl}/v1/chat/completions`, {
-      headers: { Authorization: `Bearer ${cfg.apiKey}` },
+      headers: authHeaders,
       body,
       startedAt,
       timeoutMs: cfg.timeoutMs,
@@ -619,7 +621,7 @@ async function executeProtocolAttempt({
 
   const data = await requestJson(`${cfg.baseUrl}/v1/chat/completions`, {
     method: "POST",
-    headers: { Authorization: `Bearer ${cfg.apiKey}` },
+    headers: authHeaders,
     body,
     timeoutMs: cfg.timeoutMs
   });

@@ -541,7 +541,7 @@ export async function invokeResponsesEndpoint({
   startedAt = Date.now()
 }) {
   const url = `${cfg.baseUrl}/v1/responses`;
-  const headers = { Authorization: `Bearer ${cfg.apiKey}` };
+  const headers = cfg.apiKey ? { Authorization: `Bearer ${cfg.apiKey}` } : {};
   const stream = cfg.stream !== false;
 
   const body = buildResponsesRequestBody({
@@ -1131,8 +1131,7 @@ export async function invokeAnthropicMessagesEndpoint({
 }) {
   const url = `${cfg.baseUrl}/v1/messages`;
   const headers = {
-    "x-api-key": cfg.apiKey,
-    Authorization: `Bearer ${cfg.apiKey}`,
+    ...(cfg.apiKey ? { "x-api-key": cfg.apiKey, Authorization: `Bearer ${cfg.apiKey}` } : {}),
     "anthropic-version": ANTHROPIC_API_VERSION
   };
   const stream = cfg.stream !== false;

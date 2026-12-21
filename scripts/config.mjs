@@ -72,12 +72,98 @@ export function getSessionsDir(env = process.env) {
   return path.join(resolveDataDir(env), "sessions");
 }
 
-export function normalizeBaseUrl(rawUrl) {
-  const trimmed = String(rawUrl || DEFAULT_CONFIG.baseUrl).trim().replace(/\/+$/, "");
-  if (trimmed.endsWith("/v1")) {
-    return trimmed.slice(0, -3);
+const LOOPBACK_HOSTS = new Set(["127.0.0.1", "::1", "localhost"]);
+const ALLOWED_PROTOCOLS = new Set(["http:", "https:"]);
+
+function stripIpv6Brackets(hostname) {
+  return String(hostname || "").trim().replace(/^\[|\]$/g, "").toLowerCase();
+}
+
+export function isLoopbackHost(hostname) {
+  return LOOPBACK_HOSTS.has(stripIpv6Brackets(hostname));
+}
+
+export function parseAllowedHosts(env = process.env) {
+  const raw = String(env?.MAGPIE_ALLOWED_HOSTS || "");
+  if (!raw.trim()) return new Set();
+  const allowed = new Set();
+  for (const part of raw.split(",")) {
+    const trimmed = part.trim().toLowerCase();
+    if (!trimmed || trimmed === "*" || /\s/.test(trimmed) || trimmed.includes("://")) {
+      continue;
+    }
+    allowed.add(trimmed);
+    const bare = stripIpv6Brackets(trimmed);
+    if (bare) allowed.add(bare);
   }
-  return trimmed;
+  return allowed;
+}
+
+export function validateGatewayUrl(rawUrl, env = process.env) {
+  const input = String(rawUrl ?? "").trim();
+  if (!input) {
+    throw new Error("Invalid Magpie gateway URL: value must be a non-empty http:// or https:// URL.");
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(input);
+  } catch {
+    throw new Error(`Invalid Magpie gateway URL "${input}": failed to parse URL.`);
+  }
+
+  if (!ALLOWED_PROTOCOLS.has(parsed.protocol)) {
+    throw new Error(
+      `Invalid Magpie gateway URL "${input}": protocol "${parsed.protocol}" is not allowed (only http: and https: are supported).`
+    );
+  }
+
+  if (parsed.username || parsed.password) {
+    throw new Error(`Invalid Magpie gateway URL "${input}": embedded credentials are not allowed.`);
+  }
+
+  const bareHostname = stripIpv6Brackets(parsed.hostname);
+  const hostWithPort = parsed.host.toLowerCase();
+  if (!bareHostname) {
+    throw new Error(`Invalid Magpie gateway URL "${input}": hostname is required.`);
+  }
+
+  if (!isLoopbackHost(bareHostname)) {
+    const allowedHosts = parseAllowedHosts(env);
+    if (!allowedHosts.has(bareHostname) && !allowedHosts.has(hostWithPort)) {
+      throw new Error(
+        `Blocked non-loopback Magpie gateway host "${parsed.hostname}". ` +
+          `Only loopback hosts (127.0.0.1, ::1, localhost) are allowed by default; ` +
+          `add "${parsed.hostname}" to MAGPIE_ALLOWED_HOSTS to explicitly allow it.`
+      );
+    }
+  }
+
+  return parsed;
+}
+
+export function normalizeBaseUrl(rawUrl, env = process.env) {
+  const candidate =
+    rawUrl === undefined || rawUrl === null || String(rawUrl).trim() === ""
+      ? DEFAULT_CONFIG.baseUrl
+      : String(rawUrl).trim();
+  const parsed = validateGatewayUrl(candidate, env);
+  if (parsed.search || parsed.hash) {
+    throw new Error(`Invalid Magpie gateway baseUrl "${candidate}": query strings and fragments are not allowed.`);
+  }
+  let pathname = parsed.pathname.replace(/\/+$/, "");
+  if (pathname === "/v1" || pathname.endsWith("/v1")) {
+    pathname = pathname.slice(0, -3).replace(/\/+$/, "");
+  }
+  return `${parsed.origin}${pathname}`;
+}
+
+function tryGetNormalizedOrigin(rawUrl, env = process.env) {
+  try {
+    return new URL(normalizeBaseUrl(rawUrl, env)).origin;
+  } catch {
+    return null;
+  }
 }
 
 export function readStoredConfigSync(env = process.env) {
@@ -136,9 +222,45 @@ export function resolveRuntimeConfig(overrides = {}, env = process.env) {
     DEFAULT_CONFIG.defaultReasoningEffort;
   const normalizedEffort = String(rawEffort || "").trim().toLowerCase();
 
+  const baseUrl = normalizeBaseUrl(
+    overrides.baseUrl || env.MAGPIE_BASE_URL || stored.baseUrl || DEFAULT_CONFIG.baseUrl,
+    env
+  );
+  const effectiveUrl = new URL(baseUrl);
+  const effectiveOrigin = effectiveUrl.origin;
+
+  const envApiKey =
+    env.MAGPIE_API_KEY !== undefined && String(env.MAGPIE_API_KEY).trim() !== ""
+      ? String(env.MAGPIE_API_KEY).trim()
+      : null;
+  const storedApiKey =
+    stored.apiKey !== undefined && String(stored.apiKey).trim() !== ""
+      ? String(stored.apiKey).trim()
+      : null;
+
+  let resolvedApiKey = "";
+  if (overrides.apiKey !== undefined) {
+    resolvedApiKey = String(overrides.apiKey);
+  } else if (envApiKey !== null) {
+    const envOrigin = tryGetNormalizedOrigin(env.MAGPIE_BASE_URL || DEFAULT_CONFIG.baseUrl, env);
+    if (envOrigin && envOrigin === effectiveOrigin) {
+      resolvedApiKey = envApiKey;
+    }
+  } else if (storedApiKey !== null) {
+    const storedOrigin =
+      typeof stored.apiKeyOrigin === "string" && stored.apiKeyOrigin.trim()
+        ? stored.apiKeyOrigin.trim()
+        : tryGetNormalizedOrigin(stored.baseUrl || DEFAULT_CONFIG.baseUrl, env);
+    if (storedOrigin && storedOrigin === effectiveOrigin) {
+      resolvedApiKey = storedApiKey;
+    }
+  } else if (isLoopbackHost(effectiveUrl.hostname)) {
+    resolvedApiKey = DEFAULT_CONFIG.apiKey;
+  }
+
   return {
-    baseUrl: normalizeBaseUrl(overrides.baseUrl || env.MAGPIE_BASE_URL || stored.baseUrl || DEFAULT_CONFIG.baseUrl),
-    apiKey: String(overrides.apiKey ?? env.MAGPIE_API_KEY ?? stored.apiKey ?? DEFAULT_CONFIG.apiKey),
+    baseUrl,
+    apiKey: resolvedApiKey,
     defaultModel: String(
       overrides.defaultModel || env.MAGPIE_DEFAULT_MODEL || stored.defaultModel || DEFAULT_CONFIG.defaultModel
     ).trim(),
@@ -159,11 +281,28 @@ export async function updateStoredConfig(patch = {}, env = process.env) {
   const current = readStoredConfigSync(env);
   const next = { ...current };
 
+  const prevOrigin = tryGetNormalizedOrigin(current.baseUrl || DEFAULT_CONFIG.baseUrl, env);
+  let nextOrigin = prevOrigin;
+
   if (patch.baseUrl !== undefined) {
-    next.baseUrl = normalizeBaseUrl(patch.baseUrl);
+    next.baseUrl = normalizeBaseUrl(patch.baseUrl, env);
+    nextOrigin = new URL(next.baseUrl).origin;
   }
-  if (patch.apiKey !== undefined && String(patch.apiKey).trim() !== "") {
+
+  const hasNewApiKey = patch.apiKey !== undefined && String(patch.apiKey).trim() !== "";
+  if (hasNewApiKey) {
     next.apiKey = String(patch.apiKey).trim();
+    if (nextOrigin) {
+      next.apiKeyOrigin = nextOrigin;
+    }
+  } else if (
+    (patch.baseUrl !== undefined && nextOrigin !== prevOrigin) ||
+    (typeof current.apiKeyOrigin === "string" && current.apiKeyOrigin.trim() && nextOrigin && current.apiKeyOrigin.trim() !== nextOrigin)
+  ) {
+    delete next.apiKey;
+    delete next.apiKeyOrigin;
+  } else if (next.apiKey !== undefined && !next.apiKeyOrigin && nextOrigin) {
+    next.apiKeyOrigin = nextOrigin;
   }
   if (patch.defaultModel !== undefined && String(patch.defaultModel).trim() !== "") {
     next.defaultModel = String(patch.defaultModel).trim();

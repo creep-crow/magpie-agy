@@ -83,7 +83,7 @@ test("sequential fetchMagpieModels isolates in-memory cache by apiKey and preser
   t.after(() => gw.close());
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-cache-apikey-"));
-  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 }));
   const cachePath = path.join(tmpDir, "models-cache.json");
 
   const cfgA = makeConfig({ baseUrl: gw.baseUrl, apiKey: "secret-key-alpha", modelsCachePath: cachePath });
@@ -298,7 +298,7 @@ test("disk cache validates baseUrl and SHA-256 apiKeyFingerprint, re-partitions 
   t.after(() => gw.close());
 
   const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-disk-cache-"));
-  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true }));
+  t.after(() => fsp.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 25 }));
   const cachePath = path.join(tmpDir, "models-cache.json");
 
   const cfgA = makeConfig({

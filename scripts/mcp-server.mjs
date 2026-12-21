@@ -36,6 +36,7 @@ import {
   mergeMagpieSwarmWorktrees
 } from "./swarm-engine.mjs";
 import { runCli } from "./cli.mjs";
+import { canonicalizeExistingPath } from "./workspace-paths.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PLUGIN_MANIFEST_PATH = path.resolve(__dirname, "..", "plugin.json");
@@ -2193,6 +2194,7 @@ class MagpieMcpServer {
     const rawTimeout = Number(options?.timeoutMs);
     const timeoutMs =
       Number.isFinite(rawTimeout) && rawTimeout > 0 ? rawTimeout : DEFAULT_SHUTDOWN_TIMEOUT_MS;
+    const drainTimeoutMs = Math.max(0, Math.min(timeoutMs - 500, Math.floor(timeoutMs * 0.6)));
 
     this._shutdownPromise = (async () => {
       let timer;
@@ -2206,7 +2208,7 @@ class MagpieMcpServer {
       });
       try {
         const result = await Promise.race([
-          stopAllActiveMagpieSwarms({ cleanupWorktrees: false, reason }),
+          stopAllActiveMagpieSwarms({ cleanupWorktrees: false, reason, drainTimeoutMs }),
           timeoutPromise
         ]);
         return { reason, timedOut, ...result };
@@ -2249,7 +2251,8 @@ export {
 
 const isMainModule =
   Boolean(process.argv[1]) &&
-  path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+  canonicalizeExistingPath(process.argv[1]) ===
+    canonicalizeExistingPath(fileURLToPath(import.meta.url));
 
 if (isMainModule) {
   if (process.argv[2] === "--cli") {

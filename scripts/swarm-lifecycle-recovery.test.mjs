@@ -18,8 +18,10 @@ import {
   getActiveSwarmIds
 } from "./swarm-engine.mjs";
 import { MagpieMcpServer } from "./mcp-server.mjs";
+import { createWorkerWorktree } from "./worktree-manager.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const SWARM_ENGINE_PATH = path.join(__dirname, "swarm-engine.mjs");
 const MCP_SERVER_PATH = path.join(__dirname, "mcp-server.mjs");
 
 function runGit(args, cwd) {
@@ -614,6 +616,268 @@ test("settled completed, failed, and stopped runtimes are evicted from activeSwa
     await completeGw.close().catch(() => {});
     await failGw.close().catch(() => {});
     await hangGw.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function listSwarmBranches(repoDir) {
+  return runGit(["branch", "--list", "magpie-swarm/*"], repoDir)
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^\*?\s+/, "").trim())
+    .filter(Boolean);
+}
+
+function listWorktreePaths(repoDir) {
+  return runGit(["worktree", "list", "--porcelain"], repoDir)
+    .split(/\r?\n/)
+    .filter((line) => line.startsWith("worktree "))
+    .map((line) => path.resolve(line.slice("worktree ".length).trim()));
+}
+
+async function waitForCondition(checkFn, timeoutMs = 10_000, description = "condition") {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const value = await checkFn();
+    if (value) return value;
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Timed out waiting for ${description}`);
+}
+
+test("stop drain timeout defers runtime eviction until late worker cleanup and disk snapshot settle, then restart recovers cleanly", async () => {
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-timeout-evict-restart-"));
+  const slowWorktreeCreated = createDeferred();
+  const releaseSlowWorktree = createDeferred();
+  let slowWorktreePath = null;
+  let fastWorktreePath = null;
+  const fastWorktreeCreated = createDeferred();
+
+  const gateway = await createMockGateway({ mode: "hang" });
+
+  try {
+    const { repoDir, dataDir } = await initTempGitRepo(tmpRoot);
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key"
+    };
+
+    const { swarmId } = await startMagpieSwarm(
+      {
+        title: "Stop Timeout Deferred Cleanup + Restart Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: true,
+        workers: [
+          { name: "worker_fast", task: "Edit file A", isolatedWorktree: true },
+          { name: "worker_slow", task: "Edit file B", isolatedWorktree: true }
+        ],
+        _createWorkerWorktree: async (args) => {
+          const wt = await createWorkerWorktree(args);
+          if (args.workerName === "worker_fast") {
+            fastWorktreePath = wt.worktreePath;
+            fastWorktreeCreated.resolve();
+            return wt;
+          }
+          slowWorktreePath = wt.worktreePath;
+          slowWorktreeCreated.resolve();
+          await releaseSlowWorktree.promise;
+          return wt;
+        }
+      },
+      env
+    );
+
+    await Promise.all([fastWorktreeCreated.promise, slowWorktreeCreated.promise]);
+    assert.ok(fastWorktreePath && fs.existsSync(fastWorktreePath));
+    assert.ok(slowWorktreePath && fs.existsSync(slowWorktreePath));
+
+    const snapPath = path.join(dataDir, "swarms", `${swarmId}.json`);
+    const stopped = await stopMagpieSwarm(swarmId, env, {
+      cleanupWorktrees: true,
+      drainTimeoutMs: 150
+    });
+
+    assert.equal(stopped.status, "stopped");
+    assert.equal(stopped.ownerPid, null);
+    assert.equal(stopped.ownerStartedAt, null);
+    assert.equal(stopped.worktreesCleanedUp, false);
+    assert.ok(
+      stopped.worktreeCleanupErrors.some(
+        (e) => e.includes("@worker_slow") && e.includes("drain timeout")
+      ),
+      `Expected drain timeout error for @worker_slow, got: ${JSON.stringify(stopped.worktreeCleanupErrors)}`
+    );
+    assert.equal(fs.existsSync(fastWorktreePath), false);
+    assert.equal(fs.existsSync(slowWorktreePath), true);
+
+    // Runtime must NOT be evicted while worker_slow is still active with pending deferred cleanup/persist
+    assert.equal(getActiveSwarmIds().includes(swarmId), true);
+
+    // Release the late worker and wait until the runtime is evicted from activeSwarms
+    releaseSlowWorktree.resolve();
+    await waitForCondition(
+      () => !getActiveSwarmIds().includes(swarmId),
+      10_000,
+      "eviction after deferred cleanup and disk persistence"
+    );
+
+    // Immediately upon eviction, the recovered state must already be persisted on disk
+    const diskSnap = JSON.parse(await fsp.readFile(snapPath, "utf8"));
+    assert.equal(diskSnap.status, "stopped");
+    assert.equal(diskSnap.ownerPid, null);
+    assert.equal(diskSnap.ownerStartedAt, null);
+    assert.equal(diskSnap.worktreesCleanedUp, true);
+    assert.deepEqual(diskSnap.worktreeCleanupErrors, []);
+    assert.equal(diskSnap.workers.find((w) => w.name === "worker_slow")?.worktreePath, null);
+    assert.equal(fs.existsSync(slowWorktreePath), false);
+    assert.deepEqual(listSwarmBranches(repoDir), []);
+    assert.equal(listWorktreePaths(repoDir).length, 1);
+
+    // Fresh process restart (empty activeSwarms) observes the clean persisted state with no re-reconciliation
+    const childScript = `
+      import { pathToFileURL } from "node:url";
+      const mod = await import(pathToFileURL(${JSON.stringify(SWARM_ENGINE_PATH)}).href);
+      const mcp = await import(pathToFileURL(${JSON.stringify(MCP_SERVER_PATH)}).href);
+      const snap = await mod.getMagpieSwarmSnapshot(${JSON.stringify(swarmId)}, process.env);
+      const list = await mod.listMagpieSwarms(process.env);
+      const server = new mcp.MagpieMcpServer();
+      const poll = await server.handleToolCall("magpie_ui_get_swarm", {
+        swarmId: ${JSON.stringify(swarmId)},
+        sinceRevision: ${JSON.stringify(diskSnap.revision)},
+        sinceSeq: ${JSON.stringify(diskSnap.board?.at(-1)?.seq || 0)}
+      });
+      process.stdout.write(JSON.stringify({ snap, list, poll }));
+    `;
+    const childOut = execFileSync(process.execPath, ["--input-type=module", "-e", childScript], {
+      env,
+      encoding: "utf8"
+    });
+    const { snap: restartedSnap, list: restartedList, poll: restartedPoll } = JSON.parse(childOut);
+
+    assert.equal(restartedSnap.status, "stopped");
+    assert.equal(restartedSnap.ownerPid, null);
+    assert.equal(restartedSnap.revision, diskSnap.revision);
+    assert.equal(restartedSnap.worktreesCleanedUp, true);
+    assert.deepEqual(restartedSnap.worktreeCleanupErrors, []);
+    assert.equal(restartedSnap.workers.find((w) => w.name === "worker_slow")?.worktreePath, null);
+    assert.equal(restartedList.find((s) => s.swarmId === swarmId)?.status, "stopped");
+    assert.equal(restartedPoll.structuredContent?.unchanged, true);
+  } finally {
+    releaseSlowWorktree.resolve();
+    await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("safe-stop drain timeout persists late worker worktreePath before eviction so restarted process can inspect and clean up", async () => {
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-safestop-timeout-restart-"));
+  const slowWorktreeCreated = createDeferred();
+  const releaseSlowWorktree = createDeferred();
+  let slowWorktreePath = null;
+
+  const gateway = await createMockGateway({ mode: "hang" });
+
+  try {
+    const { repoDir, dataDir } = await initTempGitRepo(tmpRoot);
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key"
+    };
+
+    const { swarmId } = await startMagpieSwarm(
+      {
+        title: "Safe-Stop Timeout Late Worktree + Restart Cleanup Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: true,
+        workers: [{ name: "worker_slow", task: "Edit file B", isolatedWorktree: true }],
+        _createWorkerWorktree: async (args) => {
+          const wt = await createWorkerWorktree(args);
+          slowWorktreePath = wt.worktreePath;
+          slowWorktreeCreated.resolve();
+          await releaseSlowWorktree.promise;
+          return wt;
+        }
+      },
+      env
+    );
+
+    await slowWorktreeCreated.promise;
+    assert.ok(slowWorktreePath && fs.existsSync(slowWorktreePath));
+
+    const snapPath = path.join(dataDir, "swarms", `${swarmId}.json`);
+    const stopped = await stopMagpieSwarm(swarmId, env, {
+      cleanupWorktrees: false,
+      drainTimeoutMs: 150
+    });
+
+    assert.equal(stopped.status, "stopped");
+    assert.equal(stopped.ownerPid, null);
+    assert.equal(stopped.worktreesCleanedUp, false);
+    assert.equal(stopped.workers[0].worktreePath, null);
+    // Runtime must remain in activeSwarms until worker_slow exits and persists its created worktreePath
+    assert.equal(getActiveSwarmIds().includes(swarmId), true);
+
+    releaseSlowWorktree.resolve();
+    await waitForCondition(
+      () => !getActiveSwarmIds().includes(swarmId),
+      10_000,
+      "eviction after late worker worktreePath persistence"
+    );
+
+    // Immediately upon eviction, disk snapshot must contain the preserved worktreePath
+    const diskSnap = JSON.parse(await fsp.readFile(snapPath, "utf8"));
+    assert.equal(diskSnap.status, "stopped");
+    assert.equal(diskSnap.ownerPid, null);
+    assert.equal(diskSnap.worktreesCleanedUp, false);
+    assert.equal(diskSnap.workers[0].worktreePath, slowWorktreePath);
+    assert.equal(fs.existsSync(slowWorktreePath), true);
+    assert.equal(listSwarmBranches(repoDir).length, 1);
+
+    // Fresh restarted process discovers the persisted worktreePath and cleans it up cleanly
+    const childScript = `
+      import { pathToFileURL } from "node:url";
+      const mod = await import(pathToFileURL(${JSON.stringify(SWARM_ENGINE_PATH)}).href);
+      const before = await mod.getMagpieSwarmSnapshot(${JSON.stringify(swarmId)}, process.env);
+      const cleaned = await mod.stopMagpieSwarm(${JSON.stringify(swarmId)}, process.env, { cleanupWorktrees: true });
+      process.stdout.write(JSON.stringify({ before, cleaned }));
+    `;
+    const childOut = execFileSync(process.execPath, ["--input-type=module", "-e", childScript], {
+      env,
+      encoding: "utf8"
+    });
+    const { before, cleaned } = JSON.parse(childOut);
+
+    assert.equal(before.status, "stopped");
+    assert.equal(before.workers[0].worktreePath, slowWorktreePath);
+    assert.equal(cleaned.status, "stopped");
+    assert.equal(cleaned.worktreesCleanedUp, true);
+    assert.deepEqual(cleaned.worktreeCleanupErrors, []);
+    assert.equal(cleaned.workers[0].worktreePath, null);
+    assert.equal(fs.existsSync(slowWorktreePath), false);
+    assert.deepEqual(listSwarmBranches(repoDir), []);
+    assert.equal(listWorktreePaths(repoDir).length, 1);
+  } finally {
+    releaseSlowWorktree.resolve();
+    await gateway.close().catch(() => {});
     await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });

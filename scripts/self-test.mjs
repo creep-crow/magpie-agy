@@ -10,6 +10,7 @@ import zlib from "node:zlib";
 import { compactMessagesIfNeeded } from "./agent-loop.mjs";
 import { runPostEditSyntaxCheck, searchWorkspaceText } from "./code-intel.mjs";
 import { MagpieMcpServer, MAX_STRUCTURED_SNAPSHOT_BYTES } from "./mcp-server.mjs";
+import { runSwarmUiKeyboardRegressionTest } from "./ui-a11y-test.mjs";
 import * as swarmEngine from "./swarm-engine.mjs";
 import {
   getMagpieSwarmLiveMeta,
@@ -835,8 +836,14 @@ async function main() {
     assert.ok(rulesCheck.staticRulesText.includes("STATIC_RULE_OMEGA"), "Static AGENTS.md rule did not load");
     assert.equal(rulesCheck.globRules.length, 1, "Expected 1 glob rule");
 
+    console.log(
+      "5b. Testing Swarm UI keyboard regression (polling reorder focus/expansion, member removal fallback, Escape drawer focus return)..."
+    );
+    await runSwarmUiKeyboardRegressionTest();
+    console.log("   OK -> Swarm UI keyboard accessibility regression suite verified");
+
     if (offline) {
-      console.log("   OK -> loadWorkspaceRules (AGENTS.md + glob rule) verified; skipping live gateway Steps 5b-8");
+      console.log("   OK -> loadWorkspaceRules (AGENTS.md + glob rule) & Swarm UI a11y verified; skipping live gateway Steps 5c-8");
       console.log(`\nALL OFFLINE v${EXPECTED_VERSION} SELF-TEST CHECKS PASSED!`);
       return;
     }

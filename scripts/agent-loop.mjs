@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import fsp from "node:fs/promises";
 import path from "node:path";
 import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
+import { createMetadataIndex } from "./metadata-index.mjs";
 import { loadContextFiles, parseFileSpec } from "./context-loader.mjs";
 import {
   assertNotTosBlocked,
@@ -920,44 +921,35 @@ export async function loadSavedAgent(agentId, env = process.env) {
   }
 }
 
+function extractAgentSummary(raw, fileName) {
+  if (!raw || typeof raw !== "object") return null;
+  return {
+    agentId: raw.agentId || fileName.slice(0, -5),
+    model: raw.model || "unknown",
+    provider: raw.provider || "unknown",
+    workspaceRoot: raw.workspaceRoot || "",
+    allowWrite: Boolean(raw.allowWrite),
+    allowShell: Boolean(raw.allowShell),
+    turnsExecuted: Number(raw.turnsExecuted || 1),
+    messageCount: Array.isArray(raw.messages) ? raw.messages.length : 0,
+    filesReadCount: Array.isArray(raw.filesRead) ? raw.filesRead.length : 0,
+    filesModifiedCount: Array.isArray(raw.filesModified) ? raw.filesModified.length : 0,
+    createdAt: raw.createdAt || null,
+    updatedAt: raw.updatedAt || null,
+    lastSummary: raw.lastSummary || ""
+  };
+}
+
+const agentIndex = createMetadataIndex({ extractSummary: extractAgentSummary });
+
 export async function listSavedAgents(env = process.env) {
   const dir = getAgentsDir(env);
-  try {
-    const entries = await fsp.readdir(dir);
-    const out = [];
-    await Promise.all(
-      entries
-        .filter((name) => name.endsWith(".json") && !name.includes(".tmp"))
-        .map(async (name) => {
-          try {
-            const raw = JSON.parse(await fsp.readFile(path.join(dir, name), "utf8"));
-            if (!raw || typeof raw !== "object") return;
-            out.push({
-              agentId: raw.agentId || name.slice(0, -5),
-              model: raw.model || "unknown",
-              provider: raw.provider || "unknown",
-              workspaceRoot: raw.workspaceRoot || "",
-              allowWrite: Boolean(raw.allowWrite),
-              allowShell: Boolean(raw.allowShell),
-              turnsExecuted: Number(raw.turnsExecuted || 1),
-              messageCount: Array.isArray(raw.messages) ? raw.messages.length : 0,
-              filesReadCount: Array.isArray(raw.filesRead) ? raw.filesRead.length : 0,
-              filesModifiedCount: Array.isArray(raw.filesModified) ? raw.filesModified.length : 0,
-              createdAt: raw.createdAt || null,
-              updatedAt: raw.updatedAt || null,
-              lastSummary: raw.lastSummary || ""
-            });
-          } catch {
-            // ignore malformed JSON
-          }
-        })
-    );
-    return out.sort((a, b) =>
+  const indexed = await agentIndex.list(dir);
+  return indexed
+    .map((entry) => ({ ...entry }))
+    .sort((a, b) =>
       String(b.updatedAt || b.createdAt || "").localeCompare(String(a.updatedAt || a.createdAt || ""))
     );
-  } catch {
-    return [];
-  }
 }
 
 export async function clearSavedAgent(agentId, env = process.env) {
@@ -973,10 +965,13 @@ export async function clearSavedAgent(agentId, env = process.env) {
     } catch {
       // directory may not exist yet
     }
+    await agentIndex.clear(dir);
     return { cleared: "all" };
   }
   const safeId = sanitizeAgentId(agentId);
-  await fsp.rm(path.join(dir, `${safeId}.json`), { force: true });
+  const fileName = `${safeId}.json`;
+  await fsp.rm(path.join(dir, fileName), { force: true });
+  await agentIndex.remove(dir, fileName);
   return { cleared: safeId };
 }
 
@@ -1620,7 +1615,10 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
   };
 
   if (params.persistSession !== false) {
-    await writeAgentJsonAtomic(getAgentFilePath(agentId, env), persistedPayload);
+    const filePath = getAgentFilePath(agentId, env);
+    await writeAgentJsonAtomic(filePath, persistedPayload);
+    const fileName = path.basename(filePath);
+    await agentIndex.upsert(path.dirname(filePath), fileName, extractAgentSummary(persistedPayload, fileName));
   }
 
   return {

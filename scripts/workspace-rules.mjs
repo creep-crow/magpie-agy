@@ -218,8 +218,8 @@ function escapeRegexChar(ch) {
   return /[.+^$()|\\{}]/.test(ch) ? `\\${ch}` : ch;
 }
 
-function singleBraceFreeGlobToRegexSource(rawGlob) {
-  const pat = String(rawGlob || "")
+function singleBraceFreeGlobToRegexSource(rawGlob, options = {}) {
+  let pat = String(rawGlob || "")
     .replace(/\\/g, "/")
     .replace(/^(?:\.\/)+/, "")
     .replace(/^\/+/, "")
@@ -227,6 +227,10 @@ function singleBraceFreeGlobToRegexSource(rawGlob) {
 
   if (!pat) return null;
   if (pat === "**") return "^.*$";
+
+  if (options.matchBasename && !pat.includes("/")) {
+    pat = `**/${pat}`;
+  }
 
   let regex = "^";
   let i = 0;
@@ -316,7 +320,7 @@ export function compileGlobMatcher(globs, options = {}) {
 
   for (const rawPat of patterns) {
     for (const expanded of expandBraces(rawPat)) {
-      const src = singleBraceFreeGlobToRegexSource(expanded);
+      const src = singleBraceFreeGlobToRegexSource(expanded, options);
       if (src) {
         regexes.push(new RegExp(src, flags));
       }

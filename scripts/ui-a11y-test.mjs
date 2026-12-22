@@ -181,6 +181,7 @@ class MiniEvent {
     this.target = null;
     this.currentTarget = null;
     this.key = init.key ?? "";
+    this.shiftKey = Boolean(init.shiftKey);
     this.data = init.data;
     this.source = init.source;
     this.origin = init.origin ?? "";
@@ -405,6 +406,15 @@ class MiniElement extends MiniNode {
   set disabled(v) {
     if (v) this.setAttribute("disabled", "");
     else this.removeAttribute("disabled");
+  }
+
+  get inert() {
+    return this.hasAttribute("inert");
+  }
+
+  set inert(v) {
+    if (v) this.setAttribute("inert", "");
+    else this.removeAttribute("inert");
   }
 
   get checked() {
@@ -743,6 +753,7 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
   const windowListeners = new Map();
 
   let nextPollStructuredContent = null;
+  let nextToolCallResult = null;
   const hostCalls = [];
 
   const mockParent = {
@@ -763,11 +774,13 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
           });
         });
       } else if (msg.method === "tools/call" && msg.id !== undefined) {
+        const customResult = nextToolCallResult;
+        nextToolCallResult = null;
         queueMicrotask(() => {
           dispatchWindowMessage({
             jsonrpc: "2.0",
             id: msg.id,
-            result: {
+            result: customResult || {
               content: [],
               structuredContent: nextPollStructuredContent || {},
             },
@@ -1132,12 +1145,28 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
 
     const newSwarmBtn = document.getElementById("btn-new-swarm");
     const drawer = document.getElementById("launcher-drawer");
-    assert.ok(newSwarmBtn && drawer, "Expected #btn-new-swarm and #launcher-drawer");
+    const skipLink = document.querySelector(".skip-link");
+    const topbar = document.querySelector("header.topbar");
+    const mainEl = document.getElementById("main-content");
+    const activeView = document.getElementById("active-view");
+    const boardScroll = document.getElementById("board-scroll");
+    assert.ok(newSwarmBtn && drawer && skipLink && topbar && mainEl && activeView && boardScroll);
     assert.equal(newSwarmBtn.getAttribute("aria-controls"), "launcher-drawer");
     assert.equal(newSwarmBtn.getAttribute("aria-expanded"), "false");
     assert.equal(drawer.getAttribute("role"), "dialog");
-    assert.equal(drawer.getAttribute("aria-modal"), "false");
+    assert.equal(drawer.getAttribute("aria-modal"), "true");
     assert.equal(drawer.getAttribute("aria-labelledby"), "launcher-drawer-title");
+    assert.equal(boardScroll.getAttribute("tabindex"), "0");
+    assert.equal(boardScroll.getAttribute("role"), "region");
+    assert.equal(boardScroll.getAttribute("aria-labelledby"), "board-heading");
+    assert.ok(
+      html.includes("#board-scroll:focus-visible"),
+      "Compiled swarm-ui.html must include #board-scroll:focus-visible indicator rules",
+    );
+    assert.ok(
+      html.includes("min-height:24px") || html.includes("min-height: 24px"),
+      "Compiled swarm-ui.html must include 24px minimum target height for .form-error-summary a",
+    );
 
     newSwarmBtn.focus();
     newSwarmBtn.click();
@@ -1154,8 +1183,45 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
       true,
       "Opening #launcher-drawer must move focus inside the drawer",
     );
+    assert.equal(skipLink.hasAttribute("inert"), true, ".skip-link must be inert while #launcher-drawer is open");
+    assert.equal(topbar.hasAttribute("inert"), true, "header.topbar must be inert while #launcher-drawer is open");
+    assert.equal(activeView.hasAttribute("inert"), true, "#active-view must be inert while #launcher-drawer is open");
+    assert.equal(mainEl.hasAttribute("inert"), false, "#main-content must NOT be inert while #launcher-drawer is open");
+    assert.equal(drawer.hasAttribute("inert"), false, "#launcher-drawer must NOT be inert while open");
 
-    // Press Escape on document -> drawer closes and focus returns to #btn-new-swarm
+    // Verify Tab / Shift+Tab focus trap inside #launcher-drawer
+    const drawerCloseBtn = drawer.querySelector('button[data-action="close-drawer"]');
+    const drawerSubmitBtn = drawer.querySelector('button[data-action="submit-launch"]');
+    assert.ok(drawerCloseBtn && drawerSubmitBtn, "Expected close and submit buttons inside #launcher-drawer");
+    drawerCloseBtn.focus();
+    const shiftTabDrawer = new MiniEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Tab",
+      shiftKey: true,
+    });
+    document.dispatchEvent(shiftTabDrawer);
+    assert.equal(shiftTabDrawer.defaultPrevented, true, "Shift+Tab on first drawer control must wrap");
+    assert.strictEqual(
+      document.activeElement,
+      drawerSubmitBtn,
+      "Shift+Tab from first drawer control must wrap to last focusable control",
+    );
+    const tabDrawer = new MiniEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Tab",
+      shiftKey: false,
+    });
+    document.dispatchEvent(tabDrawer);
+    assert.equal(tabDrawer.defaultPrevented, true, "Tab on last drawer control must wrap");
+    assert.strictEqual(
+      document.activeElement,
+      drawerCloseBtn,
+      "Tab from last drawer control must wrap to first focusable control",
+    );
+
+    // Press Escape on document -> drawer closes, inert clears, and focus returns to #btn-new-swarm
     const escEvent = new MiniEvent("keydown", {
       bubbles: true,
       cancelable: true,
@@ -1165,6 +1231,9 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
 
     assert.equal(escEvent.defaultPrevented, true, "Escape handler should call preventDefault()");
     assert.equal(drawer.classList.contains("hidden"), true, "Pressing Escape must hide #launcher-drawer");
+    assert.equal(skipLink.hasAttribute("inert"), false, ".skip-link inert must clear after closing drawer");
+    assert.equal(topbar.hasAttribute("inert"), false, "header.topbar inert must clear after closing drawer");
+    assert.equal(activeView.hasAttribute("inert"), false, "#active-view inert must clear after closing drawer");
     assert.equal(
       newSwarmBtn.getAttribute("aria-expanded"),
       "false",
@@ -1175,6 +1244,111 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
       newSwarmBtn,
       "Closing #launcher-drawer with Escape must return focus to #btn-new-swarm",
     );
+
+    // -------------------------------------------------------------------------
+    // 3b. #stop-confirm-panel focus capture, Tab trap, Escape, cancel & reset
+    // -------------------------------------------------------------------------
+    const stopBtn = document.getElementById("btn-stop");
+    const stopConfirmPanel = document.getElementById("stop-confirm-panel");
+    assert.ok(stopBtn && stopConfirmPanel, "Expected #btn-stop and #stop-confirm-panel");
+    assert.equal(stopBtn.classList.contains("hidden"), false, "#btn-stop must be visible for running swarm");
+
+    stopBtn.focus();
+    stopBtn.click();
+    assert.equal(stopConfirmPanel.classList.contains("hidden"), false, "Clicking #btn-stop must open confirm panel");
+    const stopAlertDialog = stopConfirmPanel.querySelector('[role="alertdialog"]');
+    assert.ok(stopAlertDialog, "Expected role=alertdialog inside #stop-confirm-panel");
+    assert.equal(stopAlertDialog.getAttribute("aria-modal"), "true", "Stop alertdialog must set aria-modal='true'");
+    assert.equal(
+      stopConfirmPanel.contains(document.activeElement),
+      true,
+      "Opening #stop-confirm-panel must move focus inside the dialog",
+    );
+    assert.equal(topbar.hasAttribute("inert"), true, "header.topbar must be inert while #stop-confirm-panel is open");
+    assert.equal(mainEl.hasAttribute("inert"), false, "#main-content must NOT be inert while confirm panel is open");
+
+    const stopButtons = stopConfirmPanel.querySelectorAll("button:not([disabled])");
+    assert.ok(stopButtons.length >= 2, "Expected at least confirm and cancel buttons in stop dialog");
+    stopButtons[0].focus();
+    const shiftTabStop = new MiniEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Tab",
+      shiftKey: true,
+    });
+    document.dispatchEvent(shiftTabStop);
+    assert.equal(shiftTabStop.defaultPrevented, true, "Shift+Tab on first stop dialog button must wrap");
+    assert.strictEqual(
+      document.activeElement,
+      stopButtons[stopButtons.length - 1],
+      "Shift+Tab in stop dialog must wrap to cancel button",
+    );
+    const tabStop = new MiniEvent("keydown", {
+      bubbles: true,
+      cancelable: true,
+      key: "Tab",
+      shiftKey: false,
+    });
+    document.dispatchEvent(tabStop);
+    assert.equal(tabStop.defaultPrevented, true, "Tab on last stop dialog button must wrap");
+    assert.strictEqual(
+      document.activeElement,
+      stopButtons[0],
+      "Tab from last stop dialog button must wrap to first button",
+    );
+
+    // Escape closes stop confirm and returns focus to #btn-stop
+    const escStop = new MiniEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" });
+    document.dispatchEvent(escStop);
+    assert.equal(escStop.defaultPrevented, true, "Escape must dismiss #stop-confirm-panel");
+    assert.equal(stopConfirmPanel.classList.contains("hidden"), true, "Escape must hide #stop-confirm-panel");
+    assert.equal(topbar.hasAttribute("inert"), false, "Closing #stop-confirm-panel must clear inert");
+    assert.strictEqual(
+      document.activeElement,
+      stopBtn,
+      "Dismissing #stop-confirm-panel with Escape must restore focus to #btn-stop",
+    );
+
+    // Reopen and cancel via button -> restores focus to #btn-stop
+    stopBtn.click();
+    const cancelStopBtn = stopConfirmPanel.querySelector('[data-action="cancel-stop-confirm"]');
+    assert.ok(cancelStopBtn, "Expected cancel-stop-confirm button");
+    cancelStopBtn.click();
+    assert.equal(stopConfirmPanel.classList.contains("hidden"), true, "Cancel must hide #stop-confirm-panel");
+    assert.equal(topbar.hasAttribute("inert"), false, "Cancel must clear background inert");
+    assert.strictEqual(
+      document.activeElement,
+      stopBtn,
+      "Canceling #stop-confirm-panel must restore focus to #btn-stop",
+    );
+
+    // Reopen and switch swarms via tool result -> clears inert and avoids hidden focus
+    stopBtn.click();
+    assert.equal(topbar.hasAttribute("inert"), true);
+    const switchedPayload = makeSwarmPayload({ workers: remainingWorkers });
+    switchedPayload.swarm.swarmId = "sw_a11y_02";
+    switchedPayload.swarm.status = "completed";
+    switchedPayload.swarms.push({
+      swarmId: "sw_a11y_02",
+      title: "Completed Swarm",
+      status: "completed",
+      workerCount: remainingWorkers.length,
+      doneCount: remainingWorkers.length,
+      boardCount: 0,
+    });
+    pushToolResult(switchedPayload);
+    await flushMicrotasks();
+    assert.equal(stopConfirmPanel.classList.contains("hidden"), true, "Swarm switch must close #stop-confirm-panel");
+    assert.equal(topbar.hasAttribute("inert"), false, "Swarm switch must remove inert from header.topbar");
+    assert.equal(activeView.hasAttribute("inert"), false, "Swarm switch must remove inert from #active-view");
+    assert.equal(
+      Boolean(document.activeElement?.closest(".hidden")),
+      false,
+      "Swarm switch must not leave focus trapped on a hidden element",
+    );
+    // Restore original running swarm for subsequent tests
+    pushToolResult(makeSwarmPayload({ workers: remainingWorkers }));
+    await flushMicrotasks();
 
     // -------------------------------------------------------------------------
     // 4. Consecutive blank preset switches preserve original draft for Undo
@@ -1271,6 +1445,193 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
       drawerForm.querySelector(".preset-undo-banner"),
       null,
       "Switching between blank presets after explicit dismiss must not resurrect undo banner",
+    );
+
+    // Close drawer from section 4 before testing server-error alerts & Clone/Discard flows
+    document.dispatchEvent(new MiniEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }));
+    assert.equal(drawer.classList.contains("hidden"), true);
+
+    // -------------------------------------------------------------------------
+    // 5. Server rejection announces error inside open dialog while background
+    //    (including #toast) remains inert
+    // -------------------------------------------------------------------------
+    const toastEl = document.getElementById("toast");
+    assert.ok(toastEl, "Expected #toast element");
+
+    // 5a: Server rejects magpie_ui_start_swarm while #launcher-drawer is open
+    newSwarmBtn.focus();
+    newSwarmBtn.click();
+    assert.equal(drawer.classList.contains("hidden"), false, "Drawer must be open before launch error test");
+    assert.equal(toastEl.hasAttribute("inert"), true, "#toast must remain inert while #launcher-drawer is open");
+    const errDrawerForm = drawer.querySelector(".launch-form");
+    const errDrawerRows = errDrawerForm.querySelectorAll(".worker-draft-row");
+    errDrawerRows[0].querySelector('[data-field="task"]').value = "实现核心逻辑";
+    if (errDrawerRows[1]) errDrawerRows[1].querySelector('[data-field="task"]').value = "校验核心逻辑";
+
+    nextToolCallResult = {
+      isError: true,
+      content: [{ type: "text", text: "网关拒绝启动：并发任务数已达上限" }],
+    };
+    const errSubmitBtn = errDrawerForm.querySelector('[data-action="submit-launch"]');
+    errSubmitBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(drawer.classList.contains("hidden"), false, "Drawer must remain open when start fails");
+    assert.equal(toastEl.hasAttribute("inert"), true, "#toast must stay inert after launch failure");
+    assert.equal(topbar.hasAttribute("inert"), true, "header.topbar must stay inert after launch failure");
+    const launchErrSummary = drawer.querySelector(".form-error-summary");
+    assert.ok(launchErrSummary, "Expected .form-error-summary inside #launcher-drawer");
+    assert.equal(launchErrSummary.getAttribute("role"), "alert", "Launch error summary must have role='alert'");
+    assert.equal(
+      launchErrSummary.getAttribute("aria-atomic"),
+      "true",
+      "Launch error summary must be aria-atomic='true'",
+    );
+    assert.equal(launchErrSummary.classList.contains("has-errors"), true, "Launch error summary must be visible");
+    assert.equal(
+      Boolean(launchErrSummary.closest("[inert]")),
+      false,
+      "In-dialog launch error alert must NOT be inside an inert ancestor",
+    );
+    assert.ok(
+      launchErrSummary.textContent.includes("网关拒绝启动：并发任务数已达上限"),
+      "In-dialog launch error alert must announce the server rejection message",
+    );
+    document.dispatchEvent(new MiniEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }));
+    assert.equal(drawer.classList.contains("hidden"), true);
+
+    // 5b: Server rejects magpie_ui_stop_swarm while #stop-confirm-panel is open
+    stopBtn.focus();
+    stopBtn.click();
+    assert.equal(stopConfirmPanel.classList.contains("hidden"), false);
+    assert.equal(toastEl.hasAttribute("inert"), true, "#toast must be inert while #stop-confirm-panel is open");
+
+    nextToolCallResult = {
+      isError: true,
+      content: [{ type: "text", text: "停止请求被拒绝：工作进程正在写入快照" }],
+    };
+    const confirmStopKeepBtn = stopConfirmPanel.querySelector('[data-action="confirm-stop-keep"]');
+    assert.ok(confirmStopKeepBtn, "Expected confirm-stop-keep button");
+    confirmStopKeepBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(stopConfirmPanel.classList.contains("hidden"), false, "Stop confirm must stay open on server error");
+    assert.equal(toastEl.hasAttribute("inert"), true, "#toast must stay inert after stop failure");
+    assert.equal(topbar.hasAttribute("inert"), true, "header.topbar must stay inert after stop failure");
+    const stopErrAlert = stopConfirmPanel.querySelector('.confirm-error[role="alert"]');
+    assert.ok(stopErrAlert, "Expected .confirm-error[role='alert'] inside #stop-confirm-panel");
+    assert.equal(stopErrAlert.getAttribute("aria-live"), "assertive");
+    assert.equal(stopErrAlert.getAttribute("aria-atomic"), "true");
+    assert.equal(stopErrAlert.classList.contains("has-error"), true);
+    assert.equal(
+      Boolean(stopErrAlert.closest("[inert]")),
+      false,
+      "In-dialog stop error alert must NOT be inside an inert ancestor",
+    );
+    assert.ok(
+      stopErrAlert.textContent.includes("停止请求被拒绝：工作进程正在写入快照"),
+      "In-dialog stop error alert must announce the server rejection message",
+    );
+    document.dispatchEvent(new MiniEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }));
+    assert.equal(stopConfirmPanel.classList.contains("hidden"), true);
+
+    // -------------------------------------------------------------------------
+    // 6. Clone trigger focus restoration & irreversible discard default focus
+    // -------------------------------------------------------------------------
+    const terminalWorktreePayload = makeSwarmPayload({
+      workers: [
+        {
+          name: "author",
+          role: "author",
+          phase: 0,
+          status: "done",
+          isolatedWorktree: true,
+          worktreePath: "/tmp/wt-author",
+          stepsExecuted: 3,
+          wakeups: 1,
+          tokens: { prompt: 500, completion: 200 },
+          lastSummary: "Completed isolated work.",
+          filesModified: ["scripts/build-ui.mjs"],
+        },
+      ],
+    });
+    terminalWorktreePayload.swarm.swarmId = "sw_a11y_wt_01";
+    terminalWorktreePayload.swarm.status = "completed";
+    terminalWorktreePayload.swarm.isolatedWorktree = true;
+    terminalWorktreePayload.swarm.worktreesCleanedUp = false;
+    pushToolResult(terminalWorktreePayload);
+    await flushMicrotasks();
+
+    // Clone opens drawer -> Escape restores focus to #btn-clone-swarm (NOT #btn-new-swarm)
+    const cloneBtn = document.getElementById("btn-clone-swarm");
+    assert.ok(
+      cloneBtn && !cloneBtn.classList.contains("hidden"),
+      "Expected visible #btn-clone-swarm on completed swarm",
+    );
+    cloneBtn.focus();
+    cloneBtn.click();
+    assert.equal(drawer.classList.contains("hidden"), false, "Clicking #btn-clone-swarm must open #launcher-drawer");
+    const escClone = new MiniEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" });
+    document.dispatchEvent(escClone);
+    assert.equal(drawer.classList.contains("hidden"), true, "Escape must close drawer opened from Clone");
+    assert.equal(topbar.hasAttribute("inert"), false, "Closing cloned drawer must clear inert");
+    assert.strictEqual(
+      document.activeElement,
+      cloneBtn,
+      "Pressing Escape after opening from Clone must restore focus to #btn-clone-swarm, not #btn-new-swarm",
+    );
+
+    // Irreversible discard confirmation defaults focus to Cancel button & announces failure inside dialog
+    const discardBtn = document.getElementById("btn-discard-worktrees");
+    assert.ok(discardBtn && !discardBtn.classList.contains("hidden"), "Expected visible #btn-discard-worktrees");
+    discardBtn.focus();
+    discardBtn.click();
+    assert.equal(
+      stopConfirmPanel.classList.contains("hidden"),
+      false,
+      "Clicking #btn-discard-worktrees must open discard dialog",
+    );
+    const discardCancelBtn = stopConfirmPanel.querySelector('[data-action="cancel-stop-confirm"]');
+    const discardConfirmBtn = stopConfirmPanel.querySelector('[data-action="confirm-discard-worktrees"]');
+    assert.ok(discardCancelBtn && discardConfirmBtn, "Expected discard confirm and cancel buttons");
+    assert.strictEqual(
+      document.activeElement,
+      discardCancelBtn,
+      "Irreversible discard confirmation dialog must default focus to the Cancel button",
+    );
+
+    nextToolCallResult = {
+      isError: true,
+      content: [{ type: "text", text: "无法清理工作树：目录被外部进程占用" }],
+    };
+    discardConfirmBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(
+      stopConfirmPanel.classList.contains("hidden"),
+      false,
+      "Discard dialog must remain open on server error",
+    );
+    const discardErrAlert = stopConfirmPanel.querySelector('.confirm-error[role="alert"]');
+    assert.ok(
+      discardErrAlert?.textContent.includes("无法清理工作树：目录被外部进程占用"),
+      "Discard dialog must announce server rejection inside its own role='alert' container",
+    );
+    assert.equal(toastEl.hasAttribute("inert"), true, "#toast must remain inert while discard dialog shows error");
+    const discardCancelBtnAfterErr = stopConfirmPanel.querySelector('[data-action="cancel-stop-confirm"]');
+    assert.strictEqual(
+      document.activeElement,
+      discardCancelBtnAfterErr,
+      "After discard rejection re-enables buttons, focus must safely land on the Cancel button",
+    );
+    document.dispatchEvent(new MiniEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }));
+    assert.equal(stopConfirmPanel.classList.contains("hidden"), true);
+    assert.strictEqual(
+      document.activeElement,
+      discardBtn,
+      "Pressing Escape in discard dialog must restore focus to #btn-discard-worktrees",
     );
   } finally {
     for (const id of timers) clearTimeout(id);
@@ -2439,6 +2800,40 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
     );
     const confirmDiscardBtn = confirmPanel.querySelector('[data-action="confirm-discard-worktrees"]');
     assert.ok(confirmDiscardBtn, "Expected confirm-discard-worktrees button inside confirm panel");
+    assert.equal(
+      confirmPanel.querySelector('[role="alertdialog"]')?.getAttribute("aria-modal"),
+      "true",
+      "Discard confirmation alertdialog must set aria-modal='true'",
+    );
+    assert.equal(
+      confirmPanel.contains(document.activeElement),
+      true,
+      "Opening discard confirmation via open-discard-confirm must move focus inside #stop-confirm-panel",
+    );
+    const cancelDiscardBtn = confirmPanel.querySelector('[data-action="cancel-stop-confirm"]');
+    assert.ok(cancelDiscardBtn, "Expected cancel button in discard confirmation dialog");
+    cancelDiscardBtn.click();
+    assert.equal(confirmPanel.classList.contains("hidden"), true, "Canceling discard confirm must hide panel");
+    assert.equal(
+      document.querySelector("header.topbar")?.hasAttribute("inert"),
+      false,
+      "Canceling discard confirm must clear inert on header.topbar",
+    );
+    assert.strictEqual(
+      document.activeElement,
+      document.querySelector('[data-action="open-discard-confirm"]'),
+      "Canceling discard confirm must restore focus to open-discard-confirm trigger",
+    );
+    // Reopen via #btn-discard-worktrees and confirm cleanup
+    discardBtn.focus();
+    discardBtn.click();
+    assert.equal(
+      confirmPanel.contains(document.activeElement),
+      true,
+      "Opening discard confirmation via #btn-discard-worktrees must focus inside dialog",
+    );
+    const confirmDiscardBtn2 = confirmPanel.querySelector('[data-action="confirm-discard-worktrees"]');
+    assert.ok(confirmDiscardBtn2, "Expected confirm-discard-worktrees button after reopening");
 
     nextToolResponses.set("magpie_ui_stop_swarm", (args) => {
       assert.equal(args.swarmId, "sw_failed_mixed");
@@ -2456,9 +2851,20 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
         },
       };
     });
-    confirmDiscardBtn.click();
+    confirmDiscardBtn2.click();
     await flushMicrotasks();
     await flushMicrotasks();
+
+    assert.equal(
+      document.querySelector("header.topbar")?.hasAttribute("inert"),
+      false,
+      "Completing discard cleanup must clear inert on header.topbar",
+    );
+    assert.equal(
+      Boolean(document.activeElement?.closest(".hidden")),
+      false,
+      "Completing discard cleanup must not leave focus on a hidden element",
+    );
 
     assert.equal(
       discardBtn.classList.contains("hidden"),

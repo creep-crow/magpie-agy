@@ -3,6 +3,7 @@ import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { compactMessagesIfNeeded, createMagpieAgentActor, loadSavedAgent, runMagpieAgentTask } from "./agent-loop.mjs";
 import { loadContextFiles, preloadContextSpecs, preloadRawContextSpecs } from "./context-loader.mjs";
@@ -955,4 +956,245 @@ test("concurrent askMagpieModel calls with maxSessionHistoryBytes enforce byte b
     await gateway.close();
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("enforcePersistedHistoryBudget enforces exact pretty-JSON bytes, valid UTF-8, tool pairing, and ERR_HISTORY_BUDGET_EXCEEDED across all trimming steps", () => {
+  const assertNoBrokenUtf8 = (text, label) => {
+    const str = String(text ?? "");
+    assert.ok(!str.includes("\uFFFD"), `${label} must not contain replacement character`);
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+        assert.ok(next >= 0xdc00 && next <= 0xdfff, `${label} must not contain lone high surrogate at ${i}`);
+        i++;
+      } else {
+        assert.ok(!(code >= 0xdc00 && code <= 0xdfff), `${label} must not contain lone low surrogate at ${i}`);
+      }
+    }
+  };
+
+  // Step 0: Already within budget (no trimming)
+  const smallPayload = {
+    agentId: "step0",
+    model: "openai/gpt-test",
+    lastSummary: "short",
+    messages: [{ role: "user", content: "hello" }],
+  };
+  const res0 = enforcePersistedHistoryBudget(smallPayload, 2048);
+  assert.equal(res0.totalBytes, serializedPrettyJsonBytes(smallPayload));
+  assert.ok(res0.totalBytes <= 2048);
+  assert.equal(res0.droppedGroups, 0);
+  assert.equal(res0.truncated, false);
+  assert.deepEqual(res0.trimmedFields, []);
+
+  // Step 1 (fitsWithoutSummaries) with emoji surrogate pairs and JSON-escaped chars
+  const step1Payload = {
+    agentId: "step1",
+    model: "openai/gpt-test",
+    lastSummary: '🚀"escaped\\line\n中'.repeat(200),
+    messages: [{ role: "user", content: "keep me" }],
+  };
+  const res1 = enforcePersistedHistoryBudget(step1Payload, 1024);
+  assert.equal(res1.totalBytes, serializedPrettyJsonBytes(step1Payload));
+  assert.ok(res1.totalBytes <= 1024);
+  assert.equal(res1.droppedGroups, 0);
+  assert.equal(res1.truncated, true);
+  assert.deepEqual(res1.trimmedFields, ["lastSummary"]);
+  assertNoBrokenUtf8(step1Payload.lastSummary, "step1 lastSummary");
+
+  // Step 2: Drop oldest atomic groups while keeping assistant+tool pairs intact
+  const step2Messages = [{ role: "system", content: "sys prompt" }];
+  for (let i = 0; i < 12; i++) {
+    step2Messages.push(
+      { role: "user", content: `user-${i}-${"U".repeat(300)}` },
+      {
+        role: "assistant",
+        content: `call-${i}`,
+        tool_calls: [{ id: `tc_${i}`, type: "function", function: { name: "read_file", arguments: "{}" } }],
+      },
+      { role: "tool", tool_call_id: `tc_${i}`, content: `result-${i}-${"R".repeat(300)}` },
+    );
+  }
+  const step2Payload = {
+    agentId: "step2",
+    model: "openai/gpt-test",
+    lastSummary: "S".repeat(1500),
+    messages: step2Messages,
+  };
+  const res2 = enforcePersistedHistoryBudget(step2Payload, 4096);
+  assert.equal(res2.totalBytes, serializedPrettyJsonBytes(step2Payload));
+  assert.ok(res2.totalBytes <= 4096);
+  assert.ok(res2.droppedGroups > 0);
+  assertValidToolCallPairing(step2Payload.messages);
+
+  // Step 4: Single atomic group with native caches, reasoning_content, array content, and multi-byte tool output
+  const step4Payload = {
+    agentId: "step4",
+    model: "openai/gpt-test",
+    lastSummary: "summary",
+    messages: [
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: `Assistant text ${"🚀中".repeat(120)}` },
+          { type: "image_url", image_url: { url: "data:image/png;base64,AAA" } },
+        ],
+        reasoning_content: "R".repeat(600),
+        _nativeResponsesItems: [{ type: "message", text: "N".repeat(600) }],
+        _nativeAnthropicBlocks: [{ type: "text", text: "B".repeat(600) }],
+        tool_calls: [{ id: "tc_only", type: "function", function: { name: "run", arguments: "{}" } }],
+      },
+      {
+        role: "tool",
+        tool_call_id: "tc_only",
+        content: `Tool output: ${'🔥"quote\\slash\n汉'.repeat(400)}`,
+      },
+    ],
+  };
+  const res4 = enforcePersistedHistoryBudget(step4Payload, 1024);
+  assert.equal(res4.totalBytes, serializedPrettyJsonBytes(step4Payload));
+  assert.ok(res4.totalBytes <= 1024);
+  assert.equal(res4.droppedGroups, 0);
+  assert.equal(res4.truncated, true);
+  assertValidToolCallPairing(step4Payload.messages);
+  for (const m of step4Payload.messages) {
+    assertNoBrokenUtf8(m.content, `step4 ${m.role} content`);
+  }
+
+  // Step 5 & Step 6: Oversized system message + optional string, array, and object metadata (with undefined entry)
+  const step56Payload = {
+    agentId: "step56",
+    model: "openai/gpt-test",
+    filesRead: Array.from({ length: 40 }, (_, i) => `src/file-${i}.mjs`),
+    injectedSeedFiles: {
+      "/tmp/a.txt": "a".repeat(80),
+      "/tmp/ignored.txt": undefined,
+      "/tmp/b.txt": "b".repeat(80),
+      "/tmp/c.txt": "c".repeat(80),
+    },
+    usage: "U".repeat(400),
+    messages: [
+      { role: "system", content: `System: ${"系".repeat(500)}` },
+      { role: "user", content: `User: ${"用".repeat(200)}` },
+    ],
+  };
+  const res56 = enforcePersistedHistoryBudget(step56Payload, 900);
+  assert.equal(res56.totalBytes, serializedPrettyJsonBytes(step56Payload));
+  assert.ok(res56.totalBytes <= 900);
+  assert.equal(res56.truncated, true);
+  for (const m of step56Payload.messages) {
+    assertNoBrokenUtf8(m.content, `step56 ${m.role} content`);
+  }
+
+  // Step 7: Last-resort drops of remaining group and system message
+  const step7Payload = {
+    agentId: "step7",
+    model: "openai/gpt-test",
+    workspaceRoot: "/tmp/ws",
+    messages: [
+      { role: "system", content: "sys" },
+      { role: "user", content: "hi" },
+    ],
+  };
+  const baseEmptyBytes = serializedPrettyJsonBytes({ ...step7Payload, messages: [] });
+  const res7 = enforcePersistedHistoryBudget(step7Payload, baseEmptyBytes + 10);
+  assert.equal(res7.totalBytes, serializedPrettyJsonBytes(step7Payload));
+  assert.ok(res7.totalBytes <= baseEmptyBytes + 10);
+  assert.deepEqual(step7Payload.messages, []);
+  assert.equal(res7.droppedGroups, 1);
+
+  // Step 8: Required fields alone exceed budget -> ERR_HISTORY_BUDGET_EXCEEDED
+  const step8Payload = {
+    agentId: "step8",
+    model: "openai/gpt-test",
+    workspaceRoot: "/".repeat(600),
+    messages: [{ role: "user", content: "hi" }],
+  };
+  assert.throws(
+    () => enforcePersistedHistoryBudget(step8Payload, 256),
+    (err) => {
+      assert.ok(err instanceof RangeError);
+      assert.equal(err.code, "ERR_HISTORY_BUDGET_EXCEEDED");
+      assert.equal(err.budget, 256);
+      assert.ok(err.totalBytes > 256);
+      return true;
+    },
+  );
+});
+
+test("enforcePersistedHistoryBudget scales sub-linearly for 50/100/200/400-turn trimming and shrinks 2048 KiB single messages quickly", () => {
+  const buildTurnPayload = (turns) => {
+    const messages = [{ role: "system", content: "You are a helpful coding assistant." }];
+    for (let i = 0; i < turns; i++) {
+      messages.push({ role: "user", content: `Turn ${i} user prompt: ${"u".repeat(1200)}` });
+      messages.push({
+        role: "assistant",
+        content: `Calling tool for turn ${i}`,
+        tool_calls: [
+          {
+            id: `tc_${i}`,
+            type: "function",
+            function: { name: "read_file", arguments: JSON.stringify({ path: `src/file_${i}.mjs` }) },
+          },
+        ],
+      });
+      messages.push({ role: "tool", tool_call_id: `tc_${i}`, content: `Tool result ${i}: ${"r".repeat(1200)}` });
+    }
+    return {
+      agentId: `bench_${turns}`,
+      model: "openai/gpt-test",
+      workspaceRoot: "/tmp/ws",
+      lastSummary: "Summary text",
+      messages,
+    };
+  };
+
+  const budget256KiB = 256 * 1024;
+  // Warm up V8 JIT before measuring
+  enforcePersistedHistoryBudget(buildTurnPayload(20), budget256KiB);
+
+  const timings = new Map();
+  for (const turns of [50, 100, 200, 400]) {
+    const payload = buildTurnPayload(turns);
+    const t0 = performance.now();
+    const res = enforcePersistedHistoryBudget(payload, budget256KiB);
+    const elapsedMs = performance.now() - t0;
+    timings.set(turns, elapsedMs);
+
+    const exactBytes = serializedPrettyJsonBytes(payload);
+    assert.equal(res.totalBytes, exactBytes, `Expected exact totalBytes for ${turns} turns`);
+    assert.ok(exactBytes <= budget256KiB, `Expected ${turns}-turn payload <= ${budget256KiB} bytes, got ${exactBytes}`);
+    assertValidToolCallPairing(payload.messages);
+  }
+
+  const t400 = timings.get(400);
+  const t100 = timings.get(100);
+  assert.ok(t400 < 50, `Expected 400-turn (800-group) trimming < 50 ms, got ${t400.toFixed(2)} ms`);
+  // Non-quadratic scaling check: 4x turns must not approach 16x time
+  assert.ok(
+    t400 < Math.max(50, t100 * 6),
+    `Expected sub-linear/linear scaling from 100 turns (${t100.toFixed(2)} ms) to 400 turns (${t400.toFixed(2)} ms)`,
+  );
+
+  // Single 2048 KiB message shrunk to 64 KiB budget
+  const budget64KiB = 64 * 1024;
+  const bigPayload = {
+    agentId: "bench_2048k",
+    model: "openai/gpt-test",
+    workspaceRoot: "/tmp/ws",
+    messages: [{ role: "user", content: "A".repeat(2048 * 1024) }],
+  };
+  const tBig0 = performance.now();
+  const bigRes = enforcePersistedHistoryBudget(bigPayload, budget64KiB);
+  const bigElapsedMs = performance.now() - tBig0;
+
+  const bigExactBytes = serializedPrettyJsonBytes(bigPayload);
+  assert.equal(bigRes.totalBytes, bigExactBytes);
+  assert.ok(bigExactBytes <= budget64KiB, `Expected 2048 KiB message shrunk <= ${budget64KiB}, got ${bigExactBytes}`);
+  assert.equal(bigRes.truncated, true);
+  assert.ok(
+    bigElapsedMs < 40,
+    `Expected 2048 KiB single-message shrink to 64 KiB < 40 ms, got ${bigElapsedMs.toFixed(2)} ms`,
+  );
 });

@@ -7,7 +7,11 @@ import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { compactMessagesIfNeeded, createMagpieAgentActor, loadSavedAgent, runMagpieAgentTask } from "./agent-loop.mjs";
 import { loadContextFiles, preloadContextSpecs, preloadRawContextSpecs } from "./context-loader.mjs";
-import { enforcePersistedHistoryBudget, serializedPrettyJsonBytes } from "./history-budget.mjs";
+import {
+  enforcePersistedHistoryBudget,
+  partitionAndGroupMessages,
+  serializedPrettyJsonBytes,
+} from "./history-budget.mjs";
 import { appendSessionTurn, askMagpieModel, loadSessionHistory, saveSessionHistory } from "./magpie-client.mjs";
 import { buildInitialWorkerPrompt } from "./swarm-engine.mjs";
 
@@ -1123,7 +1127,33 @@ test("enforcePersistedHistoryBudget enforces exact pretty-JSON bytes, valid UTF-
   );
 });
 
-test("enforcePersistedHistoryBudget scales sub-linearly for 50/100/200/400-turn trimming and shrinks 2048 KiB single messages quickly", () => {
+test("enforcePersistedHistoryBudget scales sub-linearly in serialization work for multi-turn trimming and oversized single-message shrinking", (t) => {
+  const measureSerializationWork = (fn) => {
+    const originalStringify = JSON.stringify;
+    let stringifyCalls = 0;
+    let serializedChars = 0;
+    JSON.stringify = function (...args) {
+      const output = originalStringify.apply(this, args);
+      stringifyCalls++;
+      if (typeof output === "string") {
+        serializedChars += output.length;
+      }
+      return output;
+    };
+    const t0 = performance.now();
+    try {
+      const result = fn();
+      return {
+        result,
+        stringifyCalls,
+        serializedChars,
+        elapsedMs: performance.now() - t0,
+      };
+    } finally {
+      JSON.stringify = originalStringify;
+    }
+  };
+
   const buildTurnPayload = (turns) => {
     const messages = [{ role: "system", content: "You are a helpful coding assistant." }];
     for (let i = 0; i < turns; i++) {
@@ -1150,51 +1180,122 @@ test("enforcePersistedHistoryBudget scales sub-linearly for 50/100/200/400-turn 
     };
   };
 
+  const assertTurnScaling = (
+    enforcer,
+    { turnsList, smallTurns, largeTurns, budgetBytes, maxCharRatio = 2, maxCallRatio = 2 },
+  ) => {
+    const metrics = new Map();
+    for (const turns of turnsList) {
+      const payload = buildTurnPayload(turns);
+      const work = measureSerializationWork(() => enforcer(payload, budgetBytes));
+      metrics.set(turns, work);
+
+      const exactBytes = serializedPrettyJsonBytes(payload);
+      assert.equal(work.result.totalBytes, exactBytes, `Expected exact totalBytes for ${turns} turns`);
+      assert.ok(exactBytes <= budgetBytes, `Expected ${turns}-turn payload <= ${budgetBytes} bytes, got ${exactBytes}`);
+      assertValidToolCallPairing(payload.messages);
+    }
+
+    const smallWork = metrics.get(smallTurns);
+    const largeWork = metrics.get(largeTurns);
+    assert.ok(smallWork && largeWork, `Missing metrics for ${smallTurns} or ${largeTurns} turns`);
+
+    const charRatio = largeWork.serializedChars / smallWork.serializedChars;
+    const callRatio = largeWork.stringifyCalls / smallWork.stringifyCalls;
+    assert.ok(
+      charRatio <= maxCharRatio,
+      `Expected serialized character growth from ${smallTurns} to ${largeTurns} turns <= ${maxCharRatio}x, got ${charRatio.toFixed(2)}x (${smallWork.serializedChars} -> ${largeWork.serializedChars} chars)`,
+    );
+    assert.ok(
+      callRatio <= maxCallRatio,
+      `Expected JSON.stringify call growth from ${smallTurns} to ${largeTurns} turns <= ${maxCallRatio}x, got ${callRatio.toFixed(2)}x (${smallWork.stringifyCalls} -> ${largeWork.stringifyCalls} calls)`,
+    );
+    return metrics;
+  };
+
   const budget256KiB = 256 * 1024;
-  // Warm up V8 JIT before measuring
+  // Warm up V8 JIT before collecting benchmark diagnostics
   enforcePersistedHistoryBudget(buildTurnPayload(20), budget256KiB);
 
-  const timings = new Map();
-  for (const turns of [50, 100, 200, 400]) {
-    const payload = buildTurnPayload(turns);
-    const t0 = performance.now();
-    const res = enforcePersistedHistoryBudget(payload, budget256KiB);
-    const elapsedMs = performance.now() - t0;
-    timings.set(turns, elapsedMs);
+  const prodMetrics = assertTurnScaling(enforcePersistedHistoryBudget, {
+    turnsList: [50, 100, 200, 400],
+    smallTurns: 100,
+    largeTurns: 400,
+    budgetBytes: budget256KiB,
+  });
 
-    const exactBytes = serializedPrettyJsonBytes(payload);
-    assert.equal(res.totalBytes, exactBytes, `Expected exact totalBytes for ${turns} turns`);
-    assert.ok(exactBytes <= budget256KiB, `Expected ${turns}-turn payload <= ${budget256KiB} bytes, got ${exactBytes}`);
-    assertValidToolCallPairing(payload.messages);
-  }
+  // Verify the scaling assertion independently catches a naive repeated full-serialization implementation
+  const naiveRepeatedFullSerializeEnforcer = (payload, maxBytes) => {
+    const { systemMessages, groups } = partitionAndGroupMessages(payload.messages, { dropOrphanToolGroups: true });
+    const kept = groups.slice();
+    let droppedGroups = 0;
+    payload.messages = [...systemMessages, ...kept.flat()];
+    let totalBytes = serializedPrettyJsonBytes(payload);
+    while (kept.length > 1 && totalBytes > maxBytes) {
+      kept.shift();
+      droppedGroups++;
+      payload.messages = [...systemMessages, ...kept.flat()];
+      totalBytes = serializedPrettyJsonBytes(payload);
+    }
+    return { totalBytes, droppedGroups, truncated: false, trimmedFields: [] };
+  };
 
-  const t400 = timings.get(400);
-  const t100 = timings.get(100);
-  assert.ok(t400 < 50, `Expected 400-turn (800-group) trimming < 50 ms, got ${t400.toFixed(2)} ms`);
-  // Non-quadratic scaling check: 4x turns must not approach 16x time
-  assert.ok(
-    t400 < Math.max(50, t100 * 6),
-    `Expected sub-linear/linear scaling from 100 turns (${t100.toFixed(2)} ms) to 400 turns (${t400.toFixed(2)} ms)`,
+  const controlConfig = {
+    turnsList: [20, 80],
+    smallTurns: 20,
+    largeTurns: 80,
+    budgetBytes: 32 * 1024,
+  };
+  assertTurnScaling(enforcePersistedHistoryBudget, controlConfig);
+  assert.throws(
+    () => assertTurnScaling(naiveRepeatedFullSerializeEnforcer, controlConfig),
+    /Expected serialized character growth|Expected JSON\.stringify call growth/,
+    "Expected repeated full-serialization implementation to fail scaling assertion",
   );
 
-  // Single 2048 KiB message shrunk to 64 KiB budget
+  // Oversized single-message shrinking to 64 KiB budget: verify O(1) serialization work across 512 KiB -> 2048 KiB
   const budget64KiB = 64 * 1024;
-  const bigPayload = {
-    agentId: "bench_2048k",
-    model: "openai/gpt-test",
-    workspaceRoot: "/tmp/ws",
-    messages: [{ role: "user", content: "A".repeat(2048 * 1024) }],
-  };
-  const tBig0 = performance.now();
-  const bigRes = enforcePersistedHistoryBudget(bigPayload, budget64KiB);
-  const bigElapsedMs = performance.now() - tBig0;
+  const singleMetrics = new Map();
+  for (const sizeKiB of [512, 2048]) {
+    const payload = {
+      agentId: `bench_${sizeKiB}k`,
+      model: "openai/gpt-test",
+      workspaceRoot: "/tmp/ws",
+      messages: [{ role: "user", content: "A".repeat(sizeKiB * 1024) }],
+    };
+    const work = measureSerializationWork(() => enforcePersistedHistoryBudget(payload, budget64KiB));
+    singleMetrics.set(sizeKiB, work);
 
-  const bigExactBytes = serializedPrettyJsonBytes(bigPayload);
-  assert.equal(bigRes.totalBytes, bigExactBytes);
-  assert.ok(bigExactBytes <= budget64KiB, `Expected 2048 KiB message shrunk <= ${budget64KiB}, got ${bigExactBytes}`);
-  assert.equal(bigRes.truncated, true);
+    const exactBytes = serializedPrettyJsonBytes(payload);
+    assert.equal(work.result.totalBytes, exactBytes);
+    assert.ok(exactBytes <= budget64KiB, `Expected ${sizeKiB} KiB message shrunk <= ${budget64KiB}, got ${exactBytes}`);
+    assert.equal(work.result.truncated, true);
+  }
+
+  const work512 = singleMetrics.get(512);
+  const work2048 = singleMetrics.get(2048);
   assert.ok(
-    bigElapsedMs < 40,
-    `Expected 2048 KiB single-message shrink to 64 KiB < 40 ms, got ${bigElapsedMs.toFixed(2)} ms`,
+    work2048.serializedChars <= work512.serializedChars * 1.5,
+    `Expected 2048 KiB shrink serialization work <= 1.5x of 512 KiB (${work512.serializedChars} -> ${work2048.serializedChars} chars)`,
+  );
+  assert.ok(
+    work2048.stringifyCalls <= work512.stringifyCalls * 1.5,
+    `Expected 2048 KiB shrink stringify calls <= 1.5x of 512 KiB (${work512.stringifyCalls} -> ${work2048.stringifyCalls} calls)`,
+  );
+  assert.ok(
+    work2048.serializedChars < 2048 * 1024,
+    `Expected 2048 KiB single-message shrink to avoid full-message serialization (< ${2048 * 1024} chars), got ${work2048.serializedChars}`,
+  );
+
+  // Emit wall-clock timings as benchmark diagnostics rather than flaky CI timing assertions
+  const turnSummary = [50, 100, 200, 400]
+    .map((turns) => {
+      const m = prodMetrics.get(turns);
+      return `${turns}t=${m.elapsedMs.toFixed(2)}ms (${m.stringifyCalls} calls, ${m.serializedChars} chars)`;
+    })
+    .join(", ");
+  t.diagnostic(`multi-turn 256KiB benchmark: ${turnSummary}`);
+  t.diagnostic(
+    `single-msg 64KiB benchmark: 512KiB=${work512.elapsedMs.toFixed(2)}ms (${work512.stringifyCalls} calls, ${work512.serializedChars} chars), 2048KiB=${work2048.elapsedMs.toFixed(2)}ms (${work2048.stringifyCalls} calls, ${work2048.serializedChars} chars)`,
   );
 });

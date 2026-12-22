@@ -1281,3 +1281,386 @@ test("Real cross-process CLI swarm-retry rejects disk-only failed swarm after ow
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+async function createMockRemoteIpcPeer({ delayMs = 0, onLiveStatus, onRetry }) {
+  const token = `mock-token-${Math.random().toString(16).slice(2)}`;
+  const liveStatusRequests = [];
+  const retryRequests = [];
+  const pendingTimers = new Set();
+
+  const server = http.createServer((req, res) => {
+    if (req.headers.authorization !== `Bearer ${token}`) {
+      res.writeHead(401, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: false, error: "Unauthorized" }));
+      return;
+    }
+
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      let body = {};
+      try {
+        body = raw ? JSON.parse(raw) : {};
+      } catch {
+        body = {};
+      }
+
+      const respond = () => {
+        if (res.writableEnded || res.destroyed) return;
+        const reqPath = String(req.url || "").split("?")[0];
+        if (reqPath === "/swarm/live-status") {
+          liveStatusRequests.push(body);
+          const outcome = onLiveStatus
+            ? onLiveStatus(body)
+            : { statusCode: 200, body: { ok: true, hasLiveRuntime: false, canRetryLive: false } };
+          const payload = JSON.stringify(outcome.body);
+          res.writeHead(outcome.statusCode || 200, {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(payload),
+          });
+          res.end(payload);
+          return;
+        }
+        if (reqPath === "/swarm/retry") {
+          retryRequests.push(body);
+          const outcome = onRetry
+            ? onRetry(body)
+            : {
+                statusCode: 404,
+                body: { ok: false, code: "RUNTIME_NOT_FOUND", error: "Not owned by this peer." },
+              };
+          const payload = JSON.stringify(outcome.body);
+          res.writeHead(outcome.statusCode || 200, {
+            "Content-Type": "application/json",
+            "Content-Length": Buffer.byteLength(payload),
+          });
+          res.end(payload);
+          return;
+        }
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "Not found" }));
+      };
+
+      if (delayMs > 0) {
+        const timer = setTimeout(() => {
+          pendingTimers.delete(timer);
+          respond();
+        }, delayMs);
+        pendingTimers.add(timer);
+        res.on("close", () => {
+          if (pendingTimers.has(timer)) {
+            clearTimeout(timer);
+            pendingTimers.delete(timer);
+          }
+        });
+      } else {
+        respond();
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+
+  return {
+    port,
+    token,
+    liveStatusRequests,
+    retryRequests,
+    close: () =>
+      new Promise((resolve) => {
+        for (const timer of pendingTimers) {
+          clearTimeout(timer);
+        }
+        pendingTimers.clear();
+        server.close(resolve);
+        server.closeAllConnections?.();
+      }),
+  };
+}
+
+async function getDeadPid() {
+  return await new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+    const pid = child.pid;
+    child.on("error", reject);
+    child.on("close", () => resolve(pid));
+  });
+}
+
+test("Parallel IPC fan-out locates fast owner behind delayed peers with early abort and stale-PID cleanup", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-ipc-fanout-"));
+  const resolvedDataDir = path.resolve(tmpDir);
+  const swarmsDir = path.join(resolvedDataDir, "swarms");
+  const ipcDir = path.join(resolvedDataDir, "runtime-ipc");
+  await fsp.mkdir(swarmsDir, { recursive: true });
+  await fsp.mkdir(ipcDir, { recursive: true });
+
+  const swarmId = "sw-fanout-owner";
+  const diskSnapshot = {
+    swarmId,
+    title: "Parallel IPC Fan-Out Test",
+    status: "failed",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:01:00.000Z",
+    workers: [{ name: "api", role: "author", status: "failed", error: "500" }],
+    board: [],
+  };
+  await fsp.writeFile(path.join(swarmsDir, `${swarmId}.json`), JSON.stringify(diskSnapshot), "utf8");
+
+  const peerDelayMs = 300;
+  const slowPeerCount = 4;
+  const slowPeers = [];
+  const ownerSnapshot = { ...diskSnapshot, status: "running", updatedAt: "2026-01-01T00:02:00.000Z" };
+  let ownerPeer = null;
+
+  try {
+    for (let i = 0; i < slowPeerCount; i++) {
+      slowPeers.push(
+        await createMockRemoteIpcPeer({
+          delayMs: peerDelayMs,
+          onLiveStatus: () => ({ statusCode: 200, body: { ok: true, hasLiveRuntime: false, canRetryLive: false } }),
+        }),
+      );
+    }
+
+    ownerPeer = await createMockRemoteIpcPeer({
+      delayMs: 5,
+      onLiveStatus: () => ({ statusCode: 200, body: { ok: true, hasLiveRuntime: true, canRetryLive: true } }),
+      onRetry: (body) => ({
+        statusCode: 200,
+        body: { ok: true, snapshot: { ...ownerSnapshot, retriedWorkers: body.workers, note: body.text } },
+      }),
+    });
+
+    const liveRemotePid = process.ppid;
+    // Give slow peers NEWER startedAt timestamps so sequential probing would hit all 4 slow peers first.
+    for (let i = 0; i < slowPeers.length; i++) {
+      const peer = slowPeers[i];
+      await fsp.writeFile(
+        path.join(ipcDir, `ipc-slow-${i}.json`),
+        JSON.stringify({
+          pid: liveRemotePid,
+          port: peer.port,
+          token: peer.token,
+          dataDir: resolvedDataDir,
+          startedAt: `2026-01-02T00:00:0${i + 1}.000Z`,
+        }),
+        "utf8",
+      );
+    }
+
+    // Owner has the OLDEST startedAt timestamp.
+    await fsp.writeFile(
+      path.join(ipcDir, "ipc-owner.json"),
+      JSON.stringify({
+        pid: liveRemotePid,
+        port: ownerPeer.port,
+        token: ownerPeer.token,
+        dataDir: resolvedDataDir,
+        startedAt: "2026-01-01T00:00:00.000Z",
+      }),
+      "utf8",
+    );
+
+    // Add stale-PID descriptor files to verify concurrent unlinking.
+    const deadPid = await getDeadPid();
+    const stalePaths = [path.join(ipcDir, "ipc-stale-1.json"), path.join(ipcDir, "ipc-stale-2.json")];
+    for (const stalePath of stalePaths) {
+      await fsp.writeFile(
+        stalePath,
+        JSON.stringify({
+          pid: deadPid,
+          port: 12345,
+          token: "stale",
+          dataDir: resolvedDataDir,
+          startedAt: "2026-01-03T00:00:00.000Z",
+        }),
+        "utf8",
+      );
+    }
+
+    const env = { ...process.env, PLUGIN_DATA: resolvedDataDir };
+
+    // 1. getMagpieSwarmSnapshot should finish well below the sequential sum (4 * 300ms = 1200ms)
+    const snapStart = performance.now();
+    const snap = await getMagpieSwarmSnapshot(swarmId, env);
+    const snapElapsedMs = performance.now() - snapStart;
+
+    assert.equal(snap.status, "failed");
+    assert.equal(snap.canRetryLive, true);
+    assert.ok(
+      snapElapsedMs < peerDelayMs * 2,
+      `Expected concurrent getMagpieSwarmSnapshot (< ${peerDelayMs * 2}ms), took ${snapElapsedMs.toFixed(1)}ms`,
+    );
+
+    // Verify stale-PID descriptor files were unlinked.
+    for (const stalePath of stalePaths) {
+      assert.equal(fs.existsSync(stalePath), false, `Expected stale descriptor ${stalePath} to be unlinked`);
+    }
+
+    // 2. retryFailedWorkers should discover the owner via /swarm/live-status and send /swarm/retry ONLY to the owner
+    const retryStart = performance.now();
+    const retried = await retryFailedWorkers(swarmId, { workers: ["api"], text: "Fast fan-out retry" }, env);
+    const retryElapsedMs = performance.now() - retryStart;
+
+    assert.equal(retried.status, "running");
+    assert.deepEqual(retried.retriedWorkers, ["api"]);
+    assert.equal(retried.note, "Fast fan-out retry");
+    assert.ok(
+      retryElapsedMs < peerDelayMs * 2,
+      `Expected concurrent retryFailedWorkers (< ${peerDelayMs * 2}ms), took ${retryElapsedMs.toFixed(1)}ms`,
+    );
+    assert.equal(ownerPeer.retryRequests.length, 1, "Owning peer must receive exactly one /swarm/retry request");
+    for (const peer of slowPeers) {
+      assert.equal(peer.retryRequests.length, 0, "Non-owning peers must never receive mutating /swarm/retry requests");
+    }
+  } finally {
+    await Promise.all([...slowPeers.map((p) => p.close()), ownerPeer?.close()].filter(Boolean));
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("Historical failed-swarm status check probes delayed non-owning peers concurrently in one round", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-ipc-historical-"));
+  const resolvedDataDir = path.resolve(tmpDir);
+  const swarmsDir = path.join(resolvedDataDir, "swarms");
+  const ipcDir = path.join(resolvedDataDir, "runtime-ipc");
+  await fsp.mkdir(swarmsDir, { recursive: true });
+  await fsp.mkdir(ipcDir, { recursive: true });
+
+  const swarmId = "sw-historical-failed";
+  await fsp.writeFile(
+    path.join(swarmsDir, `${swarmId}.json`),
+    JSON.stringify({
+      swarmId,
+      title: "Historical Failed Swarm",
+      status: "failed",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:01:00.000Z",
+      workers: [{ name: "api", role: "author", status: "failed", error: "500" }],
+      board: [],
+    }),
+    "utf8",
+  );
+
+  const peerDelayMs = 220;
+  const slowPeers = [];
+  try {
+    for (let i = 0; i < 4; i++) {
+      const peer = await createMockRemoteIpcPeer({
+        delayMs: peerDelayMs,
+        onLiveStatus: () => ({ statusCode: 200, body: { ok: true, hasLiveRuntime: false, canRetryLive: false } }),
+      });
+      slowPeers.push(peer);
+      await fsp.writeFile(
+        path.join(ipcDir, `ipc-peer-${i}.json`),
+        JSON.stringify({
+          pid: process.ppid,
+          port: peer.port,
+          token: peer.token,
+          dataDir: resolvedDataDir,
+          startedAt: `2026-01-02T00:00:0${i + 1}.000Z`,
+        }),
+        "utf8",
+      );
+    }
+
+    const env = { ...process.env, PLUGIN_DATA: resolvedDataDir };
+    const start = performance.now();
+    const snap = await getMagpieSwarmSnapshot(swarmId, env);
+    const elapsedMs = performance.now() - start;
+
+    assert.equal(snap.status, "failed");
+    assert.equal(snap.canRetryLive, false);
+    assert.ok(
+      elapsedMs < peerDelayMs * 3,
+      `Expected concurrent non-owner probe round (< ${peerDelayMs * 3}ms vs ${peerDelayMs * 4}ms sequential), took ${elapsedMs.toFixed(1)}ms`,
+    );
+  } finally {
+    await Promise.all(slowPeers.map((p) => p.close()));
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("Remote retry preserves RETRY_REJECTED errors and falls back to disk-only error if owner evicts between probe and retry", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-ipc-retry-edge-"));
+  const resolvedDataDir = path.resolve(tmpDir);
+  const swarmsDir = path.join(resolvedDataDir, "swarms");
+  const ipcDir = path.join(resolvedDataDir, "runtime-ipc");
+  await fsp.mkdir(swarmsDir, { recursive: true });
+  await fsp.mkdir(ipcDir, { recursive: true });
+
+  const swarmId = "sw-retry-edge";
+  await fsp.writeFile(
+    path.join(swarmsDir, `${swarmId}.json`),
+    JSON.stringify({
+      swarmId,
+      title: "Retry Edge Cases",
+      status: "failed",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:01:00.000Z",
+      workers: [{ name: "api", role: "author", status: "failed", error: "500" }],
+      board: [],
+    }),
+    "utf8",
+  );
+
+  let retryMode = "reject";
+  const ownerPeer = await createMockRemoteIpcPeer({
+    delayMs: 0,
+    onLiveStatus: () => ({ statusCode: 200, body: { ok: true, hasLiveRuntime: true, canRetryLive: false } }),
+    onRetry: () => {
+      if (retryMode === "reject") {
+        return {
+          statusCode: 400,
+          body: {
+            ok: false,
+            code: "RETRY_REJECTED",
+            error: `Swarm "${swarmId}" is in "completed" state; retryFailedWorkers only recovers failed swarms.`,
+          },
+        };
+      }
+      return {
+        statusCode: 404,
+        body: {
+          ok: false,
+          code: "RUNTIME_NOT_FOUND",
+          error: `Swarm "${swarmId}" runtime is not held by this process.`,
+        },
+      };
+    },
+  });
+
+  try {
+    await fsp.writeFile(
+      path.join(ipcDir, "ipc-owner.json"),
+      JSON.stringify({
+        pid: process.ppid,
+        port: ownerPeer.port,
+        token: ownerPeer.token,
+        dataDir: resolvedDataDir,
+        startedAt: "2026-01-01T00:00:00.000Z",
+      }),
+      "utf8",
+    );
+
+    const env = { ...process.env, PLUGIN_DATA: resolvedDataDir };
+
+    // 1. Exact RETRY_REJECTED error is preserved when owner has live runtime in non-retryable state
+    await assert.rejects(
+      () => retryFailedWorkers(swarmId, {}, env),
+      /is in "completed" state; retryFailedWorkers only recovers failed swarms/i,
+    );
+
+    // 2. If owner evicts runtime between /swarm/live-status and /swarm/retry, fall back cleanly to disk-only error
+    retryMode = "evicted";
+    await assert.rejects(() => retryFailedWorkers(swarmId, {}, env), /exists only on disk without a live runtime/i);
+  } finally {
+    await ownerPeer.close();
+    await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
+  }
+});

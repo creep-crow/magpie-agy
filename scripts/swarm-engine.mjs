@@ -168,6 +168,8 @@ const RUNTIME_IPC_FILE_PREFIX = "ipc-";
 const RUNTIME_IPC_MAX_BODY_BYTES = 64 * 1024;
 const RUNTIME_IPC_RETRY_TIMEOUT_MS = 10_000;
 const RUNTIME_IPC_PROBE_TIMEOUT_MS = 1500;
+const RUNTIME_IPC_DESCRIPTOR_CONCURRENCY = 16;
+const RUNTIME_IPC_PROBE_CONCURRENCY = 8;
 
 let runtimeIpcServer = null;
 let runtimeIpcPort = null;
@@ -409,6 +411,19 @@ export async function closeRuntimeIpcServer() {
   }
 }
 
+async function runWithConcurrency(items, concurrency, workerFn) {
+  if (!Array.isArray(items) || items.length === 0) return;
+  const limit = Math.max(1, Math.min(concurrency, items.length));
+  let nextIndex = 0;
+  const workers = Array.from({ length: limit }, async () => {
+    while (nextIndex < items.length) {
+      const idx = nextIndex++;
+      await workerFn(items[idx], idx);
+    }
+  });
+  await Promise.all(workers);
+}
+
 async function listLiveRemoteIpcDescriptors(dataDir) {
   const resolvedDir = path.resolve(dataDir);
   const ipcDir = getRuntimeIpcDir(resolvedDir);
@@ -419,53 +434,84 @@ async function listLiveRemoteIpcDescriptors(dataDir) {
     return [];
   }
 
-  const descriptors = [];
-  for (const name of entries) {
-    if (!name.startsWith(RUNTIME_IPC_FILE_PREFIX) || !name.endsWith(".json")) continue;
+  const candidateNames = entries.filter((name) => name.startsWith(RUNTIME_IPC_FILE_PREFIX) && name.endsWith(".json"));
+  if (candidateNames.length === 0) return [];
+
+  const results = new Array(candidateNames.length).fill(null);
+  await runWithConcurrency(candidateNames, RUNTIME_IPC_DESCRIPTOR_CONCURRENCY, async (name, idx) => {
     const filePath = path.join(ipcDir, name);
     let parsed;
     try {
       const raw = await fsp.readFile(filePath, "utf8");
       parsed = JSON.parse(raw);
     } catch {
-      continue;
+      return;
     }
-    if (!parsed || typeof parsed !== "object") continue;
+    if (!parsed || typeof parsed !== "object") return;
     const pid = Number(parsed.pid);
     const port = Number(parsed.port);
     const token = typeof parsed.token === "string" ? parsed.token : "";
     const descDataDir = typeof parsed.dataDir === "string" ? path.resolve(parsed.dataDir) : "";
-    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
     if (!isProcessAlive(pid)) {
       await fsp.unlink(filePath).catch(() => {});
-      continue;
+      return;
     }
     if (!Number.isInteger(port) || port < 1 || port > 65535 || !token || descDataDir !== resolvedDir) {
-      continue;
+      return;
     }
-    descriptors.push({
+    results[idx] = {
       pid,
       port,
       token,
       dataDir: descDataDir,
       startedAt: String(parsed.startedAt || ""),
-    });
-  }
+    };
+  });
 
+  const descriptors = results.filter(Boolean);
   descriptors.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
   return descriptors;
 }
 
-function callRemoteIpc(desc, endpointPath, payload, timeoutMs) {
+function callRemoteIpc(desc, endpointPath, payload, timeoutMs, { signal } = {}) {
+  if (signal?.aborted) {
+    return Promise.resolve(null);
+  }
   return new Promise((resolve) => {
     const body = JSON.stringify(payload);
     let settled = false;
+    let req = null;
+    let activeRes = null;
+
+    const cleanup = () => {
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+
     const done = (value) => {
       if (settled) return;
       settled = true;
+      cleanup();
       resolve(value);
     };
-    const req = http.request(
+
+    const onAbort = () => {
+      if (activeRes && !activeRes.destroyed) {
+        activeRes.destroy();
+      }
+      if (req && !req.destroyed) {
+        req.destroy();
+      }
+      done(null);
+    };
+
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+
+    req = http.request(
       {
         host: "127.0.0.1",
         port: desc.port,
@@ -479,6 +525,12 @@ function callRemoteIpc(desc, endpointPath, payload, timeoutMs) {
         timeout: timeoutMs,
       },
       (res) => {
+        activeRes = res;
+        if (settled || signal?.aborted) {
+          res.destroy();
+          done(null);
+          return;
+        }
         const chunks = [];
         res.on("data", (c) => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
         res.on("end", () => {
@@ -490,6 +542,12 @@ function callRemoteIpc(desc, endpointPath, payload, timeoutMs) {
             parsed = null;
           }
           done({ statusCode: res.statusCode || 0, body: parsed });
+        });
+        res.on("aborted", () => done(null));
+        res.on("close", () => {
+          if (!res.complete) {
+            done(null);
+          }
         });
         res.on("error", () => done(null));
       },
@@ -503,48 +561,80 @@ function callRemoteIpc(desc, endpointPath, payload, timeoutMs) {
   });
 }
 
-async function tryRemoteRetryFailedWorkers(dataDir, safeId, options = {}) {
+async function findRemoteIpcPeer(dataDir, safeId, matchResponse) {
   const descriptors = await listLiveRemoteIpcDescriptors(dataDir);
-  for (const desc of descriptors) {
-    const res = await callRemoteIpc(
-      desc,
-      "/swarm/retry",
-      {
-        dataDir: path.resolve(dataDir),
-        swarmId: safeId,
-        workers: options?.workers,
-        text: options?.text,
-      },
-      RUNTIME_IPC_RETRY_TIMEOUT_MS,
-    );
-    if (!res) continue;
-    if (res.statusCode === 200 && res.body?.ok && res.body?.snapshot) {
-      return { handled: true, snapshot: res.body.snapshot };
+  if (descriptors.length === 0) return null;
+
+  const resolvedDataDir = path.resolve(dataDir);
+  const controller = new AbortController();
+  const limit = Math.max(1, Math.min(RUNTIME_IPC_PROBE_CONCURRENCY, descriptors.length));
+  let nextIndex = 0;
+  let matched = null;
+
+  const workers = Array.from({ length: limit }, async () => {
+    while (!controller.signal.aborted && nextIndex < descriptors.length) {
+      const desc = descriptors[nextIndex++];
+      const res = await callRemoteIpc(
+        desc,
+        "/swarm/live-status",
+        {
+          dataDir: resolvedDataDir,
+          swarmId: safeId,
+        },
+        RUNTIME_IPC_PROBE_TIMEOUT_MS,
+        { signal: controller.signal },
+      );
+      if (!matched && matchResponse(res)) {
+        matched = desc;
+        controller.abort();
+        return;
+      }
     }
-    if (res.statusCode === 400 && res.body?.code === "RETRY_REJECTED") {
-      return { handled: true, error: res.body.error || "Retry rejected by owning process." };
-    }
+  });
+
+  await Promise.all(workers);
+  return matched;
+}
+
+async function tryRemoteRetryFailedWorkers(dataDir, safeId, options = {}) {
+  const owner = await findRemoteIpcPeer(
+    dataDir,
+    safeId,
+    (res) => res?.statusCode === 200 && res.body?.hasLiveRuntime === true,
+  );
+  if (!owner) {
+    return { handled: false };
+  }
+  const res = await callRemoteIpc(
+    owner,
+    "/swarm/retry",
+    {
+      dataDir: path.resolve(dataDir),
+      swarmId: safeId,
+      workers: options?.workers,
+      text: options?.text,
+    },
+    RUNTIME_IPC_RETRY_TIMEOUT_MS,
+  );
+  if (!res) {
+    return { handled: false };
+  }
+  if (res.statusCode === 200 && res.body?.ok && res.body?.snapshot) {
+    return { handled: true, snapshot: res.body.snapshot };
+  }
+  if (res.statusCode === 400 && res.body?.code === "RETRY_REJECTED") {
+    return { handled: true, error: res.body.error || "Retry rejected by owning process." };
   }
   return { handled: false };
 }
 
 async function hasRemoteLiveRecoverableRuntime(dataDir, safeId) {
-  const descriptors = await listLiveRemoteIpcDescriptors(dataDir);
-  for (const desc of descriptors) {
-    const res = await callRemoteIpc(
-      desc,
-      "/swarm/live-status",
-      {
-        dataDir: path.resolve(dataDir),
-        swarmId: safeId,
-      },
-      RUNTIME_IPC_PROBE_TIMEOUT_MS,
-    );
-    if (res?.statusCode === 200 && res.body?.canRetryLive === true) {
-      return true;
-    }
-  }
-  return false;
+  const owner = await findRemoteIpcPeer(
+    dataDir,
+    safeId,
+    (res) => res?.statusCode === 200 && res.body?.canRetryLive === true,
+  );
+  return Boolean(owner);
 }
 
 function getRecentRecoverableRuntime(dataDir, swarmId) {

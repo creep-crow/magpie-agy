@@ -20,6 +20,15 @@ repos:
 
   - repo: local
     hooks:
+      - id: required-manifests-exist
+        name: Verify required plugin manifests exist
+        entry: >-
+          bash -c 'for f in plugin.json mcp_config.json; do
+          [ -f "$f" ] || { echo "Missing required manifest: $f" >&2; exit 1; };
+          done'
+        language: system
+        always_run: true
+        pass_filenames: false
       - id: node-syntax-check
         name: Check Node.js ESM syntax
         entry: bash -c 'for f in "$@"; do node --check "$f" || exit 1; done' --

@@ -11,9 +11,9 @@ This file documents local verification, UI rebuild, and live testing commands fo
 
 ## Local CI Verification Commands (Offline)
 
-These commands match `.github/workflows/ci.yml` and require no running local Magpie gateway:
+These commands match `.github/workflows/ci.yml` and require no running local Magpie gateway. CI runs `scripts/*.mjs` syntax checks (`node --check`), JSON manifest validation (`plugin.json`, `mcp_config.json`), and Swarm UI drift checks (`node scripts/build-ui.mjs --check`) through `pre-commit run --all-files`:
 
-1. **Install and run pre-commit hooks (includes strict Biome lint/format, JSON/YAML/whitespace hygiene, `node --check`, and Swarm UI drift check)**:
+1. **Install and run pre-commit hooks (strict Biome lint/format, JSON/YAML/whitespace hygiene including `plugin.json` and `mcp_config.json`, `node --check` on `scripts/*.mjs`, and Swarm UI drift check via `node scripts/build-ui.mjs --check`)**:
    ```bash
    # Install Git pre-commit hook once per clone
    pre-commit install
@@ -25,39 +25,26 @@ These commands match `.github/workflows/ci.yml` and require no running local Mag
    uvx pre-commit run --all-files
    ```
 
-2. **Syntax check all runtime ESM scripts (`scripts/*.mjs`)**:
-   ```bash
-   for file in scripts/*.mjs; do
-     echo "Checking $file"
-     node --check "$file"
-   done
-   ```
-
-3. **Validate JSON manifests (`plugin.json` and `mcp_config.json`)**:
-   ```bash
-   node -e '
-     const fs = require("node:fs");
-     for (const file of ["plugin.json", "mcp_config.json"]) {
-       JSON.parse(fs.readFileSync(file, "utf8"));
-       console.log(`Valid JSON: ${file}`);
-     }
-   '
-   ```
-
-4. **Run offline self-test suite** (MCP initialization, 15 tool schemas, `ui://magpie/swarm.html`, offline `open_magpie_swarm` / `magpie_ui_list_swarms` structure, ToS `agy/*` blocking, context compaction, post-edit syntax check, and `loadWorkspaceRules`):
+2. **Run offline self-test suite** (MCP initialization, 15 tool schemas, `ui://magpie/swarm.html`, offline `open_magpie_swarm` / `magpie_ui_list_swarms` structure, ToS `agy/*` blocking, context compaction, post-edit syntax check, and `loadWorkspaceRules`):
    ```bash
    node scripts/self-test.mjs --offline
    ```
 
-5. **Run Node.js unit test suites** (offline `node:test` suites in `scripts/*.test.mjs`):
+3. **Run Node.js unit test suites** (offline `node:test` suites in `scripts/*.test.mjs`):
    ```bash
    node --test scripts/*.test.mjs
    ```
 
-6. **Verify Swarm UI bundle has no drift** (builds in memory with pinned dependencies and compares byte-for-byte against `assets/swarm-ui.html` without writing to disk):
+4. **Run offline cost-quality evaluation harness**:
    ```bash
-   node scripts/build-ui.mjs --check
+   node scripts/cost-quality-eval.mjs
    ```
+
+To run the Swarm UI drift check standalone while iterating locally (builds in memory with pinned dependencies and compares byte-for-byte against `assets/swarm-ui.html` without writing to disk):
+
+```bash
+node scripts/build-ui.mjs --check
+```
 
 ## Rebuilding `assets/swarm-ui.html`
 

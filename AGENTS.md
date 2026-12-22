@@ -11,9 +11,9 @@ This file documents local verification, UI rebuild, and live testing commands fo
 
 ## Local CI Verification Commands (Offline)
 
-These commands match `.github/workflows/ci.yml` and require no running local Magpie gateway. CI runs `scripts/*.mjs` syntax checks (`node --check`), JSON manifest validation (`plugin.json`, `mcp_config.json`), and Swarm UI drift checks (`node scripts/build-ui.mjs --check`) through `pre-commit run --all-files`:
+These commands match `.github/workflows/ci.yml` and require no running local Magpie gateway. CI runs `scripts/*.mjs` syntax checks (`node --check`), required manifest presence and JSON validation (`plugin.json`, `mcp_config.json`), and Swarm UI drift checks (`node scripts/build-ui.mjs --check`) through `pre-commit run --all-files`:
 
-1. **Install and run pre-commit hooks (strict Biome lint/format, JSON/YAML/whitespace hygiene including `plugin.json` and `mcp_config.json`, `node --check` on `scripts/*.mjs`, and Swarm UI drift check via `node scripts/build-ui.mjs --check`)**:
+1. **Install and run pre-commit hooks (strict Biome lint/format, required manifest presence and JSON/YAML/whitespace hygiene for `plugin.json` and `mcp_config.json`, `node --check` on `scripts/*.mjs`, and Swarm UI drift check via `node scripts/build-ui.mjs --check`)**:
    ```bash
    # Install Git pre-commit hook once per clone
    pre-commit install

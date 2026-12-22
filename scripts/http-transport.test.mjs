@@ -1264,3 +1264,270 @@ test("invokeMagpieRaw propagates AbortSignal across protocols, closes upstream s
     }
   }
 });
+
+test("streamSseRequest passes Buffer bodies through verbatim and preserves Content-Type precedence differences vs requestJson", async () => {
+  const captured = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      captured.push({
+        url: req.url,
+        contentType: req.headers["content-type"],
+        contentLength: req.headers["content-length"],
+        body: Buffer.concat(chunks),
+      });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. streamSseRequest passes Buffer.isBuffer(options.body) through verbatim and lets options.headers override Content-Type
+    const rawBuf = Buffer.from([0x7b, 0x22, 0x6b, 0x22, 0x3a, 0x31, 0x7d]);
+    const sseBufRes = await streamSseRequest(`${baseUrl}/sse-buffer`, {
+      body: rawBuf,
+      headers: { "Content-Type": "application/octet-stream" },
+      timeoutMs: 5000,
+    });
+    assert.equal(sseBufRes.isSse, false);
+    assert.deepEqual(sseBufRes.json, { ok: true });
+    assert.equal(captured[0].url, "/sse-buffer");
+    assert.equal(captured[0].contentType, "application/octet-stream");
+    assert.equal(captured[0].contentLength, String(rawBuf.length));
+    assert.deepEqual(captured[0].body, rawBuf);
+
+    // 2. streamSseRequest lets even falsy options.headers["Content-Type"] override the default
+    await streamSseRequest(`${baseUrl}/sse-empty-ct`, {
+      body: { hello: "world" },
+      headers: { "Content-Type": "" },
+      timeoutMs: 5000,
+    });
+    assert.equal(captured[1].url, "/sse-empty-ct");
+    assert.equal(captured[1].contentType, "");
+    assert.equal(captured[1].body.toString("utf8"), '{"hello":"world"}');
+
+    // 3. requestJson falls back to application/json when options.headers["Content-Type"] is falsy
+    const jsonFallbackRes = await requestJson(`${baseUrl}/json-empty-ct`, {
+      method: "POST",
+      body: { hello: "json" },
+      headers: { "Content-Type": "" },
+      timeoutMs: 5000,
+    });
+    assert.deepEqual(jsonFallbackRes, { ok: true });
+    assert.equal(captured[2].url, "/json-empty-ct");
+    assert.equal(captured[2].contentType, "application/json");
+    assert.equal(captured[2].body.toString("utf8"), '{"hello":"json"}');
+
+    // 4. requestJson preserves explicit non-empty Content-Type
+    await requestJson(`${baseUrl}/json-custom-ct`, {
+      method: "POST",
+      body: '{"patch":true}',
+      headers: { "Content-Type": "application/merge-patch+json" },
+      timeoutMs: 5000,
+    });
+    assert.equal(captured[3].url, "/json-custom-ct");
+    assert.equal(captured[3].contentType, "application/merge-patch+json");
+    assert.equal(captured[3].body.toString("utf8"), '{"patch":true}');
+  } finally {
+    server.close();
+    server.closeAllConnections?.();
+  }
+});
+
+test("requestJson and streamSseRequest set receivedAnyPayload and retryable flags accurately on abort and transport errors", async () => {
+  let sseBeforeContentReadyResolve = null;
+  let sseAfterContentReadyResolve = null;
+  let holdJsonReadyResolve = null;
+
+  const sseBeforeContentReady = new Promise((resolve) => {
+    sseBeforeContentReadyResolve = resolve;
+  });
+  const sseAfterContentReady = new Promise((resolve) => {
+    sseAfterContentReadyResolve = resolve;
+  });
+  const holdJsonReady = new Promise((resolve) => {
+    holdJsonReadyResolve = resolve;
+  });
+
+  const server = http.createServer((req, res) => {
+    if (req.url === "/drop-immediately") {
+      req.socket.destroy();
+      return;
+    }
+    if (req.url === "/json-hold") {
+      holdJsonReadyResolve();
+      return;
+    }
+    if (req.url === "/sse-abort-before-content") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write(": heartbeat\n\n", () => sseBeforeContentReadyResolve());
+      return;
+    }
+    if (req.url === "/sse-abort-after-content") {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      res.write('data: {"delta":"hi"}\n\n', () => sseAfterContentReadyResolve());
+      return;
+    }
+    if (req.url === "/sse-drop-before-content") {
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Content-Length": "200" });
+      res.write(": heartbeat\n\n", () => {
+        setTimeout(() => res.socket.destroy(), 10);
+      });
+      return;
+    }
+    if (req.url === "/sse-drop-after-content") {
+      res.writeHead(200, { "Content-Type": "text/event-stream", "Content-Length": "200" });
+      res.write('data: {"delta":"hi"}\n\n', () => {
+        setTimeout(() => res.socket.destroy(), 10);
+      });
+      return;
+    }
+    if (req.url === "/json-fallback-drop-after-bytes") {
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": "200" });
+      res.write('{"partial":', () => {
+        setTimeout(() => res.socket.destroy(), 10);
+      });
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    // 1. requestJson transport error -> retryable=true, receivedAnyPayload=false
+    await assert.rejects(
+      () => requestJson(`${baseUrl}/drop-immediately`, { timeoutMs: 5000 }),
+      (err) => {
+        assert.equal(err.retryable, true);
+        assert.equal(err.receivedAnyPayload, false);
+        return true;
+      },
+    );
+
+    // 2. requestJson in-flight abort -> AbortError, retryable=false, receivedAnyPayload=false
+    const jsonAbortCtrl = new AbortController();
+    const pendingJson = requestJson(`${baseUrl}/json-hold`, {
+      signal: jsonAbortCtrl.signal,
+      timeoutMs: 5000,
+    });
+    await holdJsonReady;
+    jsonAbortCtrl.abort("stop json");
+    await assert.rejects(
+      () => pendingJson,
+      (err) => {
+        assert.equal(err.name, "AbortError");
+        assert.equal(err.retryable, false);
+        assert.equal(err.receivedAnyPayload, false);
+        return true;
+      },
+    );
+    assert.equal(getEventListeners(jsonAbortCtrl.signal, "abort").length, 0);
+
+    // 3. streamSseRequest request-level transport error -> retryable=true, receivedAnyPayload=false
+    await assert.rejects(
+      () => streamSseRequest(`${baseUrl}/drop-immediately`, { body: { a: 1 }, timeoutMs: 5000 }),
+      (err) => {
+        assert.equal(err.retryable, true);
+        assert.equal(err.receivedAnyPayload, false);
+        return true;
+      },
+    );
+
+    // 4. streamSseRequest SSE abort before markFirstContent -> receivedAnyPayload=false
+    const sseBeforeCtrl = new AbortController();
+    const pendingSseBefore = streamSseRequest(`${baseUrl}/sse-abort-before-content`, {
+      body: { a: 1 },
+      signal: sseBeforeCtrl.signal,
+      timeoutMs: 5000,
+    });
+    await sseBeforeContentReady;
+    sseBeforeCtrl.abort("cancel before content");
+    await assert.rejects(
+      () => pendingSseBefore,
+      (err) => {
+        assert.equal(err.name, "AbortError");
+        assert.equal(err.retryable, false);
+        assert.equal(err.receivedAnyPayload, false);
+        return true;
+      },
+    );
+    assert.equal(getEventListeners(sseBeforeCtrl.signal, "abort").length, 0);
+
+    // 5. streamSseRequest SSE abort after markFirstContent -> receivedAnyPayload=true
+    const sseAfterCtrl = new AbortController();
+    let markedContentResolve = null;
+    const markedContent = new Promise((resolve) => {
+      markedContentResolve = resolve;
+    });
+    const pendingSseAfter = streamSseRequest(`${baseUrl}/sse-abort-after-content`, {
+      body: { a: 1 },
+      signal: sseAfterCtrl.signal,
+      timeoutMs: 5000,
+      onEvent: ({ markFirstContent }) => {
+        markFirstContent();
+        markedContentResolve();
+      },
+    });
+    await Promise.all([sseAfterContentReady, markedContent]);
+    sseAfterCtrl.abort("cancel after content");
+    await assert.rejects(
+      () => pendingSseAfter,
+      (err) => {
+        assert.equal(err.name, "AbortError");
+        assert.equal(err.retryable, false);
+        assert.equal(err.receivedAnyPayload, true);
+        return true;
+      },
+    );
+    assert.equal(getEventListeners(sseAfterCtrl.signal, "abort").length, 0);
+
+    // 6. streamSseRequest SSE transport error before markFirstContent -> retryable=true, receivedAnyPayload=false
+    await assert.rejects(
+      () => streamSseRequest(`${baseUrl}/sse-drop-before-content`, { body: { a: 1 }, timeoutMs: 5000 }),
+      (err) => {
+        assert.equal(err.retryable, true);
+        assert.equal(err.receivedAnyPayload, false);
+        return true;
+      },
+    );
+
+    // 7. streamSseRequest SSE transport error after markFirstContent -> retryable=false, receivedAnyPayload=true
+    await assert.rejects(
+      () =>
+        streamSseRequest(`${baseUrl}/sse-drop-after-content`, {
+          body: { a: 1 },
+          timeoutMs: 5000,
+          onEvent: ({ markFirstContent }) => {
+            markFirstContent();
+          },
+        }),
+      (err) => {
+        assert.equal(err.retryable, false);
+        assert.equal(err.receivedAnyPayload, true);
+        return true;
+      },
+    );
+
+    // 8. streamSseRequest non-SSE JSON fallback transport error after partial bytes -> retryable=false, receivedAnyPayload=true
+    await assert.rejects(
+      () => streamSseRequest(`${baseUrl}/json-fallback-drop-after-bytes`, { body: { a: 1 }, timeoutMs: 5000 }),
+      (err) => {
+        assert.equal(err.retryable, false);
+        assert.equal(err.receivedAnyPayload, true);
+        return true;
+      },
+    );
+  } finally {
+    server.close();
+    server.closeAllConnections?.();
+  }
+});

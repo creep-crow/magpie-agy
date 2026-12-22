@@ -700,6 +700,21 @@ input[type="checkbox"]:focus-visible {
   gap: 8px;
 }
 
+.confirm-error {
+  display: none;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--bd-danger);
+  background: var(--bg-danger);
+  color: var(--tx-danger);
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.confirm-error.has-error {
+  display: block;
+}
+
 /* Slide-Over Drawer Overlay */
 .drawer-panel {
   position: fixed;
@@ -1684,6 +1699,11 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   margin: 0 0 4px 0;
 }
 
+.form-error-summary-msg {
+  margin: 0;
+  line-height: 1.45;
+}
+
 .form-error-summary ul {
   margin: 0;
   padding-left: 18px;
@@ -1827,6 +1847,7 @@ const state = {
   pausedElapsedMs: null,
   stopConfirmOpen: false,
   discardConfirmOpen: false,
+  stopConfirmError: null,
   drawerOpen: false,
   filterWorker: "all",
   filterKind: "all",
@@ -2521,6 +2542,9 @@ function applyStructuredData(data) {
       if (!hasPreservedWorktrees(nextSwarm)) {
         state.discardConfirmOpen = false;
       }
+      if (!state.stopConfirmOpen && !state.discardConfirmOpen) {
+        state.stopConfirmError = null;
+      }
       upsertSwarmSummary(nextSwarm);
     }
   } else if (data.swarm && typeof data.swarm === "object" && data.swarm.swarmId) {
@@ -2541,6 +2565,7 @@ function applyStructuredData(data) {
       state.mergeResult = null;
       state.stopConfirmOpen = false;
       state.discardConfirmOpen = false;
+      state.stopConfirmError = null;
       resetRenderGuards();
     }
     if (data.swarm.status !== "running") {
@@ -2548,6 +2573,9 @@ function applyStructuredData(data) {
     }
     if (!hasPreservedWorktrees(data.swarm)) {
       state.discardConfirmOpen = false;
+    }
+    if (!state.stopConfirmOpen && !state.discardConfirmOpen) {
+      state.stopConfirmError = null;
     }
     upsertSwarmSummary(data.swarm);
   }
@@ -2779,6 +2807,7 @@ async function selectSwarm(swarmId) {
     state.mergeResult = null;
     state.stopConfirmOpen = false;
     state.discardConfirmOpen = false;
+    state.stopConfirmError = null;
     state.pollFailCount = 0;
     state.pollError = null;
     state.pausedElapsedMs = null;
@@ -2857,6 +2886,7 @@ async function handleStopSwarm(opts) {
   const wasTerminal = isTerminalSwarmStatus(state.activeSwarm.status);
   const hadWorktrees = hasPreservedWorktrees(state.activeSwarm);
   state.busyAction = "stop";
+  state.stopConfirmError = null;
   renderHeader();
   renderStopConfirmPanel();
   try {
@@ -2866,13 +2896,16 @@ async function handleStopSwarm(opts) {
     });
     if (res && res.isError) {
       if (requestEpoch === swarmEpoch) {
-        showToast(extractTextFromResult(res) || "停止蜂群失败", "danger");
+        const errMsg = extractTextFromResult(res) || "停止蜂群失败";
+        state.stopConfirmError = errMsg;
+        showToast(errMsg, "danger");
       }
       return;
     }
     if (requestEpoch === swarmEpoch) {
       state.stopConfirmOpen = false;
       state.discardConfirmOpen = false;
+      state.stopConfirmError = null;
     }
     if (res && res.structuredContent) {
       if (requestEpoch === swarmEpoch) {
@@ -2906,7 +2939,9 @@ async function handleStopSwarm(opts) {
     }
   } catch (err) {
     if (requestEpoch === swarmEpoch) {
-      showToast("停止蜂群失败：" + err.message, "danger");
+      const errMsg = "停止蜂群失败：" + err.message;
+      state.stopConfirmError = errMsg;
+      showToast(errMsg, "danger");
     }
   } finally {
     if (requestEpoch === swarmEpoch && state.busyAction === "stop") {
@@ -2955,7 +2990,7 @@ function resolveClonedPermission(sw, workers, key) {
   return { value: first, defaultedOff: false, reason: "explicit" };
 }
 
-function handleCloneSwarm() {
+function handleCloneSwarm(triggerEl) {
   const sw = state.activeSwarm;
   if (!sw) return;
   const workers = Array.isArray(sw.workers) ? sw.workers : [];
@@ -2996,7 +3031,12 @@ function handleCloneSwarm() {
   }
 
   state.presetUndo = null;
-  openLauncherDrawer();
+  const resolvedTrigger =
+    triggerEl ||
+    (document.activeElement && document.activeElement !== document.body
+      ? document.activeElement
+      : document.getElementById("btn-clone-swarm"));
+  openLauncherDrawer(resolvedTrigger);
   if (writePerm.defaultedOff || shellPerm.defaultedOff) {
     showToast(
       "已将蜂群配置克隆至新建草稿（原快照缺少权限字段或各成员权限不一致，已默认关闭相应开关，请按需手动勾选）。",
@@ -3380,6 +3420,23 @@ function applyLaunchValidation(formRoot, errors) {
   }
 }
 
+function showLaunchSubmitError(formRoot, message) {
+  if (!formRoot) return;
+  const summary = formRoot.querySelector(".form-error-summary");
+  if (!summary) return;
+  const msg = String(message || "启动蜂群失败");
+  summary.classList.add("has-errors");
+  summary.setAttribute("data-has-fieldless", "true");
+  summary.innerHTML =
+    '<div class="form-error-summary-title">启动蜂群失败</div>' +
+    '<p class="form-error-summary-msg">' +
+    escapeHtml(msg) +
+    "</p>";
+  if (typeof summary.scrollIntoView === "function") {
+    summary.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+}
+
 function validateDraft(draft, scope) {
   const d = draft || { workers: [] };
   const workersList = Array.isArray(d.workers) ? d.workers : [];
@@ -3565,7 +3622,9 @@ async function handleLaunchSwarm(formRoot) {
   try {
     const res = await callServerToolSafe("magpie_ui_start_swarm", payload);
     if (res && res.isError) {
-      showToast(extractTextFromResult(res) || "启动蜂群失败", "danger");
+      const errMsg = extractTextFromResult(res) || "启动蜂群失败";
+      showLaunchSubmitError(formRoot, errMsg);
+      showToast(errMsg, "danger");
       return;
     }
     state.presetUndo = null;
@@ -3575,7 +3634,9 @@ async function handleLaunchSwarm(formRoot) {
       showToast("蜂群已启动！", "success");
     }
   } catch (err) {
-    showToast("启动失败：" + err.message, "danger");
+    const errMsg = "启动失败：" + err.message;
+    showLaunchSubmitError(formRoot, errMsg);
+    showToast(errMsg, "danger");
   } finally {
     state.busyAction = null;
     renderLauncherPanels({ busyOnly: true });
@@ -3865,6 +3926,12 @@ function renderStopConfirmPanel(opts) {
   const workers = Array.isArray(sw.workers) ? sw.workers : [];
   const isolatedWorkers = workers.filter((w) => w && (w.isolatedWorktree || w.worktreePath));
   const busy = state.busyAction === "stop";
+  const confirmErrorHtml =
+    '<div class="confirm-error' +
+    (state.stopConfirmError ? " has-error" : "") +
+    '" role="alert" aria-live="assertive" aria-atomic="true">' +
+    (state.stopConfirmError ? escapeHtml(state.stopConfirmError) : "") +
+    "</div>";
 
   if (showDiscardConfirm) {
     const remainingWorkers = getRemainingWorktreeWorkers(sw);
@@ -3890,6 +3957,7 @@ function renderStopConfirmPanel(opts) {
       '<h3 id="stop-confirm-heading" class="confirm-title">确认丢弃已保留的独立工作树？</h3>' +
       '<p class="confirm-desc">删除后以下临时 Git Worktree 及未合并改动将永久清除，无法恢复：</p>' +
       (wtItems ? '<ul class="confirm-list">' + wtItems + "</ul>" : "") +
+      confirmErrorHtml +
       '<div class="confirm-actions">' +
       '<button type="button" class="btn btn-sm btn-danger" data-action="confirm-discard-worktrees"' +
       (busy ? " disabled" : "") +
@@ -3939,6 +4007,7 @@ function renderStopConfirmPanel(opts) {
         : "停止后将中止正在运行的 Worker，您之后可以克隆为新蜂群继续。") +
       "</p>" +
       (wtItems ? '<ul class="confirm-list">' + wtItems + "</ul>" : "") +
+      confirmErrorHtml +
       '<div class="confirm-actions">' +
       (hasWt
         ? '<button type="button" class="btn btn-sm btn-primary" data-action="confirm-stop-keep"' +
@@ -3961,6 +4030,9 @@ function renderStopConfirmPanel(opts) {
   }
 
   const dialogCard = panel.querySelector('[role="alertdialog"]');
+  const defaultFocusBtn = showDiscardConfirm
+    ? panel.querySelector('[data-action="cancel-stop-confirm"]')
+    : null;
   if (wasActive) {
     overlayState.dialogEl = dialogCard || panel;
     if (dialogCard) dialogCard.setAttribute("aria-modal", "true");
@@ -3972,12 +4044,13 @@ function renderStopConfirmPanel(opts) {
       }
     }
     if (!panel.contains(document.activeElement)) {
-      focusOverlayInitialControl(panel, dialogCard || panel);
+      focusOverlayInitialControl(panel, dialogCard || panel, defaultFocusBtn);
     }
   } else {
     activateOverlay("stop-confirm-panel", panel, {
       dialogEl: dialogCard || panel,
       triggerEl: o.triggerEl,
+      initialFocusEl: defaultFocusBtn,
     });
   }
 }
@@ -5829,7 +5902,11 @@ function clearBackgroundInert() {
   }
 }
 
-function focusOverlayInitialControl(containerEl, dialogEl) {
+function focusOverlayInitialControl(containerEl, dialogEl, initialFocusEl) {
+  if (initialFocusEl && isElementVisibleFocusable(initialFocusEl)) {
+    initialFocusEl.focus({ preventScroll: true });
+    return true;
+  }
   const root = dialogEl || containerEl;
   if (!root) return false;
   if (focusFirstControl(root)) return true;
@@ -5882,7 +5959,7 @@ function activateOverlay(id, containerEl, opts) {
   overlayState.triggerEl = recordedTrigger;
   overlayState.inertElements = bgTargets;
 
-  focusOverlayInitialControl(containerEl, dialogEl);
+  focusOverlayInitialControl(containerEl, dialogEl, o.initialFocusEl);
 }
 
 function deactivateOverlay(id, opts) {
@@ -5975,6 +6052,7 @@ function closeStopConfirmPanel(opts) {
   const restoreFocus = opts ? opts.restoreFocus !== false : true;
   state.stopConfirmOpen = false;
   state.discardConfirmOpen = false;
+  state.stopConfirmError = null;
   renderHeader();
   renderStopConfirmPanel({ restoreFocus });
 }
@@ -6025,9 +6103,18 @@ function focusFirstControl(root) {
 }
 
 function openLauncherDrawer(triggerEl) {
+  const drawerBefore = document.getElementById("launcher-drawer");
+  const resolvedTrigger =
+    triggerEl ||
+    (document.activeElement &&
+    document.activeElement !== document.body &&
+    !(drawerBefore && drawerBefore.contains(document.activeElement))
+      ? document.activeElement
+      : null);
   if (state.stopConfirmOpen || state.discardConfirmOpen) {
     state.stopConfirmOpen = false;
     state.discardConfirmOpen = false;
+    state.stopConfirmError = null;
     renderStopConfirmPanel({ restoreFocus: false });
   }
   state.drawerOpen = true;
@@ -6035,9 +6122,10 @@ function openLauncherDrawer(triggerEl) {
   renderLauncherPanels({ syncTopFields: true, syncWorkers: true, forceSyncValues: true });
   const drawer = document.getElementById("launcher-drawer");
   if (drawer && !drawer.classList.contains("hidden")) {
+    clearLaunchValidation(drawer.querySelector(".launch-form"));
     activateOverlay("launcher-drawer", drawer, {
       dialogEl: drawer,
-      triggerEl: triggerEl || document.getElementById("btn-new-swarm"),
+      triggerEl: resolvedTrigger || document.getElementById("btn-new-swarm"),
     });
   }
 }
@@ -6320,6 +6408,7 @@ function wireEvents() {
       }
       if (state.drawerOpen) closeLauncherDrawer({ restoreFocus: false });
       state.discardConfirmOpen = false;
+      state.stopConfirmError = null;
       state.stopConfirmOpen = true;
       renderHeader();
       renderStopConfirmPanel({ triggerEl: stopBtn });
@@ -6345,6 +6434,7 @@ function wireEvents() {
       }
       if (state.drawerOpen) closeLauncherDrawer({ restoreFocus: false });
       state.stopConfirmOpen = false;
+      state.stopConfirmError = null;
       state.discardConfirmOpen = true;
       renderHeader();
       renderStopConfirmPanel({ triggerEl: discardBtn });
@@ -6477,6 +6567,7 @@ function wireEvents() {
       }
       if (state.drawerOpen) closeLauncherDrawer({ restoreFocus: false });
       state.stopConfirmOpen = false;
+      state.stopConfirmError = null;
       state.discardConfirmOpen = true;
       renderHeader();
       renderStopConfirmPanel({ triggerEl: btn });
@@ -6489,7 +6580,7 @@ function wireEvents() {
     }
 
     if (action === "clone-swarm") {
-      handleCloneSwarm();
+      handleCloneSwarm(btn);
       return;
     }
 

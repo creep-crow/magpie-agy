@@ -3,10 +3,15 @@ import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
+import { performance } from "node:perf_hooks";
 import test from "node:test";
 import { compactMessagesIfNeeded, createMagpieAgentActor, loadSavedAgent, runMagpieAgentTask } from "./agent-loop.mjs";
 import { loadContextFiles, preloadContextSpecs, preloadRawContextSpecs } from "./context-loader.mjs";
-import { enforcePersistedHistoryBudget, serializedPrettyJsonBytes } from "./history-budget.mjs";
+import {
+  enforcePersistedHistoryBudget,
+  partitionAndGroupMessages,
+  serializedPrettyJsonBytes,
+} from "./history-budget.mjs";
 import { appendSessionTurn, askMagpieModel, loadSessionHistory, saveSessionHistory } from "./magpie-client.mjs";
 import { buildInitialWorkerPrompt } from "./swarm-engine.mjs";
 
@@ -955,4 +960,342 @@ test("concurrent askMagpieModel calls with maxSessionHistoryBytes enforce byte b
     await gateway.close();
     await fsp.rm(tmpDir, { recursive: true, force: true });
   }
+});
+
+test("enforcePersistedHistoryBudget enforces exact pretty-JSON bytes, valid UTF-8, tool pairing, and ERR_HISTORY_BUDGET_EXCEEDED across all trimming steps", () => {
+  const assertNoBrokenUtf8 = (text, label) => {
+    const str = String(text ?? "");
+    assert.ok(!str.includes("\uFFFD"), `${label} must not contain replacement character`);
+    for (let i = 0; i < str.length; i++) {
+      const code = str.charCodeAt(i);
+      if (code >= 0xd800 && code <= 0xdbff) {
+        const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+        assert.ok(next >= 0xdc00 && next <= 0xdfff, `${label} must not contain lone high surrogate at ${i}`);
+        i++;
+      } else {
+        assert.ok(!(code >= 0xdc00 && code <= 0xdfff), `${label} must not contain lone low surrogate at ${i}`);
+      }
+    }
+  };
+
+  // Step 0: Already within budget (no trimming)
+  const smallPayload = {
+    agentId: "step0",
+    model: "openai/gpt-test",
+    lastSummary: "short",
+    messages: [{ role: "user", content: "hello" }],
+  };
+  const res0 = enforcePersistedHistoryBudget(smallPayload, 2048);
+  assert.equal(res0.totalBytes, serializedPrettyJsonBytes(smallPayload));
+  assert.ok(res0.totalBytes <= 2048);
+  assert.equal(res0.droppedGroups, 0);
+  assert.equal(res0.truncated, false);
+  assert.deepEqual(res0.trimmedFields, []);
+
+  // Step 1 (fitsWithoutSummaries) with emoji surrogate pairs and JSON-escaped chars
+  const step1Payload = {
+    agentId: "step1",
+    model: "openai/gpt-test",
+    lastSummary: '🚀"escaped\\line\n中'.repeat(200),
+    messages: [{ role: "user", content: "keep me" }],
+  };
+  const res1 = enforcePersistedHistoryBudget(step1Payload, 1024);
+  assert.equal(res1.totalBytes, serializedPrettyJsonBytes(step1Payload));
+  assert.ok(res1.totalBytes <= 1024);
+  assert.equal(res1.droppedGroups, 0);
+  assert.equal(res1.truncated, true);
+  assert.deepEqual(res1.trimmedFields, ["lastSummary"]);
+  assertNoBrokenUtf8(step1Payload.lastSummary, "step1 lastSummary");
+
+  // Step 2: Drop oldest atomic groups while keeping assistant+tool pairs intact
+  const step2Messages = [{ role: "system", content: "sys prompt" }];
+  for (let i = 0; i < 12; i++) {
+    step2Messages.push(
+      { role: "user", content: `user-${i}-${"U".repeat(300)}` },
+      {
+        role: "assistant",
+        content: `call-${i}`,
+        tool_calls: [{ id: `tc_${i}`, type: "function", function: { name: "read_file", arguments: "{}" } }],
+      },
+      { role: "tool", tool_call_id: `tc_${i}`, content: `result-${i}-${"R".repeat(300)}` },
+    );
+  }
+  const step2Payload = {
+    agentId: "step2",
+    model: "openai/gpt-test",
+    lastSummary: "S".repeat(1500),
+    messages: step2Messages,
+  };
+  const res2 = enforcePersistedHistoryBudget(step2Payload, 4096);
+  assert.equal(res2.totalBytes, serializedPrettyJsonBytes(step2Payload));
+  assert.ok(res2.totalBytes <= 4096);
+  assert.ok(res2.droppedGroups > 0);
+  assertValidToolCallPairing(step2Payload.messages);
+
+  // Step 4: Single atomic group with native caches, reasoning_content, array content, and multi-byte tool output
+  const step4Payload = {
+    agentId: "step4",
+    model: "openai/gpt-test",
+    lastSummary: "summary",
+    messages: [
+      {
+        role: "assistant",
+        content: [
+          { type: "text", text: `Assistant text ${"🚀中".repeat(120)}` },
+          { type: "image_url", image_url: { url: "data:image/png;base64,AAA" } },
+        ],
+        reasoning_content: "R".repeat(600),
+        _nativeResponsesItems: [{ type: "message", text: "N".repeat(600) }],
+        _nativeAnthropicBlocks: [{ type: "text", text: "B".repeat(600) }],
+        tool_calls: [{ id: "tc_only", type: "function", function: { name: "run", arguments: "{}" } }],
+      },
+      {
+        role: "tool",
+        tool_call_id: "tc_only",
+        content: `Tool output: ${'🔥"quote\\slash\n汉'.repeat(400)}`,
+      },
+    ],
+  };
+  const res4 = enforcePersistedHistoryBudget(step4Payload, 1024);
+  assert.equal(res4.totalBytes, serializedPrettyJsonBytes(step4Payload));
+  assert.ok(res4.totalBytes <= 1024);
+  assert.equal(res4.droppedGroups, 0);
+  assert.equal(res4.truncated, true);
+  assertValidToolCallPairing(step4Payload.messages);
+  for (const m of step4Payload.messages) {
+    assertNoBrokenUtf8(m.content, `step4 ${m.role} content`);
+  }
+
+  // Step 5 & Step 6: Oversized system message + optional string, array, and object metadata (with undefined entry)
+  const step56Payload = {
+    agentId: "step56",
+    model: "openai/gpt-test",
+    filesRead: Array.from({ length: 40 }, (_, i) => `src/file-${i}.mjs`),
+    injectedSeedFiles: {
+      "/tmp/a.txt": "a".repeat(80),
+      "/tmp/ignored.txt": undefined,
+      "/tmp/b.txt": "b".repeat(80),
+      "/tmp/c.txt": "c".repeat(80),
+    },
+    usage: "U".repeat(400),
+    messages: [
+      { role: "system", content: `System: ${"系".repeat(500)}` },
+      { role: "user", content: `User: ${"用".repeat(200)}` },
+    ],
+  };
+  const res56 = enforcePersistedHistoryBudget(step56Payload, 900);
+  assert.equal(res56.totalBytes, serializedPrettyJsonBytes(step56Payload));
+  assert.ok(res56.totalBytes <= 900);
+  assert.equal(res56.truncated, true);
+  for (const m of step56Payload.messages) {
+    assertNoBrokenUtf8(m.content, `step56 ${m.role} content`);
+  }
+
+  // Step 7: Last-resort drops of remaining group and system message
+  const step7Payload = {
+    agentId: "step7",
+    model: "openai/gpt-test",
+    workspaceRoot: "/tmp/ws",
+    messages: [
+      { role: "system", content: "sys" },
+      { role: "user", content: "hi" },
+    ],
+  };
+  const baseEmptyBytes = serializedPrettyJsonBytes({ ...step7Payload, messages: [] });
+  const res7 = enforcePersistedHistoryBudget(step7Payload, baseEmptyBytes + 10);
+  assert.equal(res7.totalBytes, serializedPrettyJsonBytes(step7Payload));
+  assert.ok(res7.totalBytes <= baseEmptyBytes + 10);
+  assert.deepEqual(step7Payload.messages, []);
+  assert.equal(res7.droppedGroups, 1);
+
+  // Step 8: Required fields alone exceed budget -> ERR_HISTORY_BUDGET_EXCEEDED
+  const step8Payload = {
+    agentId: "step8",
+    model: "openai/gpt-test",
+    workspaceRoot: "/".repeat(600),
+    messages: [{ role: "user", content: "hi" }],
+  };
+  assert.throws(
+    () => enforcePersistedHistoryBudget(step8Payload, 256),
+    (err) => {
+      assert.ok(err instanceof RangeError);
+      assert.equal(err.code, "ERR_HISTORY_BUDGET_EXCEEDED");
+      assert.equal(err.budget, 256);
+      assert.ok(err.totalBytes > 256);
+      return true;
+    },
+  );
+});
+
+test("enforcePersistedHistoryBudget scales sub-linearly in serialization work for multi-turn trimming and oversized single-message shrinking", (t) => {
+  const measureSerializationWork = (fn) => {
+    const originalStringify = JSON.stringify;
+    let stringifyCalls = 0;
+    let serializedChars = 0;
+    JSON.stringify = function (...args) {
+      const output = originalStringify.apply(this, args);
+      stringifyCalls++;
+      if (typeof output === "string") {
+        serializedChars += output.length;
+      }
+      return output;
+    };
+    const t0 = performance.now();
+    try {
+      const result = fn();
+      return {
+        result,
+        stringifyCalls,
+        serializedChars,
+        elapsedMs: performance.now() - t0,
+      };
+    } finally {
+      JSON.stringify = originalStringify;
+    }
+  };
+
+  const buildTurnPayload = (turns) => {
+    const messages = [{ role: "system", content: "You are a helpful coding assistant." }];
+    for (let i = 0; i < turns; i++) {
+      messages.push({ role: "user", content: `Turn ${i} user prompt: ${"u".repeat(1200)}` });
+      messages.push({
+        role: "assistant",
+        content: `Calling tool for turn ${i}`,
+        tool_calls: [
+          {
+            id: `tc_${i}`,
+            type: "function",
+            function: { name: "read_file", arguments: JSON.stringify({ path: `src/file_${i}.mjs` }) },
+          },
+        ],
+      });
+      messages.push({ role: "tool", tool_call_id: `tc_${i}`, content: `Tool result ${i}: ${"r".repeat(1200)}` });
+    }
+    return {
+      agentId: `bench_${turns}`,
+      model: "openai/gpt-test",
+      workspaceRoot: "/tmp/ws",
+      lastSummary: "Summary text",
+      messages,
+    };
+  };
+
+  const assertTurnScaling = (
+    enforcer,
+    { turnsList, smallTurns, largeTurns, budgetBytes, maxCharRatio = 2, maxCallRatio = 2 },
+  ) => {
+    const metrics = new Map();
+    for (const turns of turnsList) {
+      const payload = buildTurnPayload(turns);
+      const work = measureSerializationWork(() => enforcer(payload, budgetBytes));
+      metrics.set(turns, work);
+
+      const exactBytes = serializedPrettyJsonBytes(payload);
+      assert.equal(work.result.totalBytes, exactBytes, `Expected exact totalBytes for ${turns} turns`);
+      assert.ok(exactBytes <= budgetBytes, `Expected ${turns}-turn payload <= ${budgetBytes} bytes, got ${exactBytes}`);
+      assertValidToolCallPairing(payload.messages);
+    }
+
+    const smallWork = metrics.get(smallTurns);
+    const largeWork = metrics.get(largeTurns);
+    assert.ok(smallWork && largeWork, `Missing metrics for ${smallTurns} or ${largeTurns} turns`);
+
+    const charRatio = largeWork.serializedChars / smallWork.serializedChars;
+    const callRatio = largeWork.stringifyCalls / smallWork.stringifyCalls;
+    assert.ok(
+      charRatio <= maxCharRatio,
+      `Expected serialized character growth from ${smallTurns} to ${largeTurns} turns <= ${maxCharRatio}x, got ${charRatio.toFixed(2)}x (${smallWork.serializedChars} -> ${largeWork.serializedChars} chars)`,
+    );
+    assert.ok(
+      callRatio <= maxCallRatio,
+      `Expected JSON.stringify call growth from ${smallTurns} to ${largeTurns} turns <= ${maxCallRatio}x, got ${callRatio.toFixed(2)}x (${smallWork.stringifyCalls} -> ${largeWork.stringifyCalls} calls)`,
+    );
+    return metrics;
+  };
+
+  const budget256KiB = 256 * 1024;
+  // Warm up V8 JIT before collecting benchmark diagnostics
+  enforcePersistedHistoryBudget(buildTurnPayload(20), budget256KiB);
+
+  const prodMetrics = assertTurnScaling(enforcePersistedHistoryBudget, {
+    turnsList: [50, 100, 200, 400],
+    smallTurns: 100,
+    largeTurns: 400,
+    budgetBytes: budget256KiB,
+  });
+
+  // Verify the scaling assertion independently catches a naive repeated full-serialization implementation
+  const naiveRepeatedFullSerializeEnforcer = (payload, maxBytes) => {
+    const { systemMessages, groups } = partitionAndGroupMessages(payload.messages, { dropOrphanToolGroups: true });
+    const kept = groups.slice();
+    let droppedGroups = 0;
+    payload.messages = [...systemMessages, ...kept.flat()];
+    let totalBytes = serializedPrettyJsonBytes(payload);
+    while (kept.length > 1 && totalBytes > maxBytes) {
+      kept.shift();
+      droppedGroups++;
+      payload.messages = [...systemMessages, ...kept.flat()];
+      totalBytes = serializedPrettyJsonBytes(payload);
+    }
+    return { totalBytes, droppedGroups, truncated: false, trimmedFields: [] };
+  };
+
+  const controlConfig = {
+    turnsList: [20, 80],
+    smallTurns: 20,
+    largeTurns: 80,
+    budgetBytes: 32 * 1024,
+  };
+  assertTurnScaling(enforcePersistedHistoryBudget, controlConfig);
+  assert.throws(
+    () => assertTurnScaling(naiveRepeatedFullSerializeEnforcer, controlConfig),
+    /Expected serialized character growth|Expected JSON\.stringify call growth/,
+    "Expected repeated full-serialization implementation to fail scaling assertion",
+  );
+
+  // Oversized single-message shrinking to 64 KiB budget: verify O(1) serialization work across 512 KiB -> 2048 KiB
+  const budget64KiB = 64 * 1024;
+  const singleMetrics = new Map();
+  for (const sizeKiB of [512, 2048]) {
+    const payload = {
+      agentId: `bench_${sizeKiB}k`,
+      model: "openai/gpt-test",
+      workspaceRoot: "/tmp/ws",
+      messages: [{ role: "user", content: "A".repeat(sizeKiB * 1024) }],
+    };
+    const work = measureSerializationWork(() => enforcePersistedHistoryBudget(payload, budget64KiB));
+    singleMetrics.set(sizeKiB, work);
+
+    const exactBytes = serializedPrettyJsonBytes(payload);
+    assert.equal(work.result.totalBytes, exactBytes);
+    assert.ok(exactBytes <= budget64KiB, `Expected ${sizeKiB} KiB message shrunk <= ${budget64KiB}, got ${exactBytes}`);
+    assert.equal(work.result.truncated, true);
+  }
+
+  const work512 = singleMetrics.get(512);
+  const work2048 = singleMetrics.get(2048);
+  assert.ok(
+    work2048.serializedChars <= work512.serializedChars * 1.5,
+    `Expected 2048 KiB shrink serialization work <= 1.5x of 512 KiB (${work512.serializedChars} -> ${work2048.serializedChars} chars)`,
+  );
+  assert.ok(
+    work2048.stringifyCalls <= work512.stringifyCalls * 1.5,
+    `Expected 2048 KiB shrink stringify calls <= 1.5x of 512 KiB (${work512.stringifyCalls} -> ${work2048.stringifyCalls} calls)`,
+  );
+  assert.ok(
+    work2048.serializedChars < 2048 * 1024,
+    `Expected 2048 KiB single-message shrink to avoid full-message serialization (< ${2048 * 1024} chars), got ${work2048.serializedChars}`,
+  );
+
+  // Emit wall-clock timings as benchmark diagnostics rather than flaky CI timing assertions
+  const turnSummary = [50, 100, 200, 400]
+    .map((turns) => {
+      const m = prodMetrics.get(turns);
+      return `${turns}t=${m.elapsedMs.toFixed(2)}ms (${m.stringifyCalls} calls, ${m.serializedChars} chars)`;
+    })
+    .join(", ");
+  t.diagnostic(`multi-turn 256KiB benchmark: ${turnSummary}`);
+  t.diagnostic(
+    `single-msg 64KiB benchmark: 512KiB=${work512.elapsedMs.toFixed(2)}ms (${work512.stringifyCalls} calls, ${work512.serializedChars} chars), 2048KiB=${work2048.elapsedMs.toFixed(2)}ms (${work2048.stringifyCalls} calls, ${work2048.serializedChars} chars)`,
+  );
 });

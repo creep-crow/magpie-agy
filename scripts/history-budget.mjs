@@ -18,7 +18,7 @@ export function serializedPrettyJsonBytes(value) {
 export function truncateUtf8Text(text, maxBytes, suffix = "") {
   const str = String(text ?? "");
   const budget = Math.max(0, Math.floor(Number(maxBytes) || 0));
-  if (Buffer.byteLength(str, "utf8") <= budget) {
+  if (str.length <= budget && Buffer.byteLength(str, "utf8") <= budget) {
     return str;
   }
   const suffixStr = String(suffix || "");
@@ -32,10 +32,11 @@ export function truncateUtf8Text(text, maxBytes, suffix = "") {
 
 function sliceUtf8ByCodePoints(str, maxBytes) {
   if (maxBytes <= 0 || !str) return "";
-  if (Buffer.byteLength(str, "utf8") <= maxBytes) return str;
-  // Binary search on UTF-16 index, then adjust if we landed on a low surrogate
+  if (str.length <= maxBytes && Buffer.byteLength(str, "utf8") <= maxBytes) return str;
+  // Binary search on UTF-16 index, then adjust if we landed on a low surrogate.
+  // Every UTF-16 code unit encodes to at least 1 UTF-8 byte, so hi <= maxBytes.
   let lo = 0;
-  let hi = str.length;
+  let hi = Math.min(str.length, maxBytes);
   while (lo < hi) {
     const mid = (lo + hi + 1) >> 1;
     let end = mid;
@@ -59,6 +60,60 @@ function sliceUtf8ByCodePoints(str, maxBytes) {
     }
   }
   return str.slice(0, end);
+}
+
+function countNewlines(str) {
+  let count = 0;
+  let pos = str.indexOf("\n");
+  while (pos !== -1) {
+    count++;
+    pos = str.indexOf("\n", pos + 1);
+  }
+  return count;
+}
+
+function jsonStringUtf8Bytes(str) {
+  return Buffer.byteLength(JSON.stringify(str), "utf8");
+}
+
+function prettyIndentedValueBytes(value, indentSpaces) {
+  const json = JSON.stringify(value, null, 2) ?? "null";
+  return Buffer.byteLength(json, "utf8") + indentSpaces * (1 + countNewlines(json));
+}
+
+function prettyArrayEntryBytes(value, indentSpaces) {
+  // Each array entry contributes its indented JSON bytes plus 2 bytes for ",\n"
+  // (combined with the +2 non-empty array delta over "[]", this matches "[\n" and "\n  ]").
+  return prettyIndentedValueBytes(value, indentSpaces) + 2;
+}
+
+function prettyObjectEntryBytes(key, valJson, indentSpaces) {
+  // Inside a pretty-printed object at indentSpaces:
+  // "<indent><JSON.stringify(key)>: <valJson with subsequent lines indented by indentSpaces>,\n"
+  const keyBytes = jsonStringUtf8Bytes(key);
+  const valBytes = Buffer.byteLength(valJson, "utf8");
+  return indentSpaces + keyBytes + 2 + valBytes + indentSpaces * countNewlines(valJson) + 2;
+}
+
+function messageExceedsBudgetLowerBound(msg, budgetLimit) {
+  if (!msg || typeof msg !== "object") return false;
+  if (typeof msg.content === "string" && msg.content.length > budgetLimit) return true;
+  if (typeof msg.reasoning_content === "string" && msg.reasoning_content.length > budgetLimit) return true;
+  return false;
+}
+
+function prettyGroupEntryBytes(group, budgetLimit = Number.POSITIVE_INFINITY) {
+  let bytes = 0;
+  for (let i = 0; i < group.length; i++) {
+    if (messageExceedsBudgetLowerBound(group[i], budgetLimit)) {
+      return Number.POSITIVE_INFINITY;
+    }
+    bytes += prettyArrayEntryBytes(group[i], 4);
+    if (bytes > budgetLimit) {
+      return Number.POSITIVE_INFINITY;
+    }
+  }
+  return bytes;
 }
 
 /**
@@ -153,21 +208,29 @@ function cloneMessageShallow(msg) {
 
 function shrinkMessageContentToFit(payload, msgIndex, maxBytes, suffix) {
   const msg = payload.messages[msgIndex];
-  if (!msg) return false;
+  if (!msg) return { fits: false, totalBytes: serializedPrettyJsonBytes(payload) };
+
+  // Compute fixed payload overhead outside this message once by substituting null ("    null" = 8 bytes).
+  payload.messages[msgIndex] = null;
+  const otherBytes = serializedPrettyJsonBytes(payload) - 8;
+  payload.messages[msgIndex] = msg;
 
   // Strip heavy native protocol caches first if present on assistant messages
   if (Array.isArray(msg._nativeResponsesItems) && msg._nativeResponsesItems.length > 0) {
     delete msg._nativeResponsesItems;
-    if (serializedPrettyJsonBytes(payload) <= maxBytes) return true;
+    const totalBytes = otherBytes + prettyIndentedValueBytes(msg, 4);
+    if (totalBytes <= maxBytes) return { fits: true, totalBytes };
   }
   if (Array.isArray(msg._nativeAnthropicBlocks) && msg._nativeAnthropicBlocks.length > 0) {
     delete msg._nativeAnthropicBlocks;
-    if (serializedPrettyJsonBytes(payload) <= maxBytes) return true;
+    const totalBytes = otherBytes + prettyIndentedValueBytes(msg, 4);
+    if (totalBytes <= maxBytes) return { fits: true, totalBytes };
   }
   if (typeof msg.reasoning_content === "string" && msg.reasoning_content.length > 0) {
     msg.reasoning_content = "";
     delete msg.reasoning_content;
-    if (serializedPrettyJsonBytes(payload) <= maxBytes) return true;
+    const totalBytes = otherBytes + prettyIndentedValueBytes(msg, 4);
+    if (totalBytes <= maxBytes) return { fits: true, totalBytes };
   }
 
   if (Array.isArray(msg.content)) {
@@ -183,24 +246,39 @@ function shrinkMessageContentToFit(payload, msgIndex, maxBytes, suffix) {
       .filter(Boolean)
       .join("\n");
     msg.content = joined;
-    if (serializedPrettyJsonBytes(payload) <= maxBytes) return true;
+    const totalBytes = otherBytes + prettyIndentedValueBytes(msg, 4);
+    if (totalBytes <= maxBytes) return { fits: true, totalBytes };
   }
 
   if (typeof msg.content !== "string" || msg.content.length === 0) {
-    return serializedPrettyJsonBytes(payload) <= maxBytes;
+    const totalBytes = otherBytes + prettyIndentedValueBytes(msg, 4);
+    return { fits: totalBytes <= maxBytes, totalBytes };
   }
 
   const original = msg.content;
-  const origBytes = Buffer.byteLength(original, "utf8");
+  msg.content = "";
+  const emptyPayloadBytes = otherBytes + prettyIndentedValueBytes(msg, 4);
+  if (emptyPayloadBytes > maxBytes) {
+    return { fits: false, totalBytes: emptyPayloadBytes };
+  }
+
+  // Replacing "" (2 bytes) with JSON.stringify(candidate) adds (jsonBytes - 2) bytes.
+  const contentByteBudget = maxBytes - emptyPayloadBytes + 2;
+  const maxContentUtf8Bytes = Math.max(0, contentByteBudget - 2);
+  const origBytes =
+    original.length <= maxContentUtf8Bytes ? Buffer.byteLength(original, "utf8") : maxContentUtf8Bytes + 1;
   let lo = 0;
-  let hi = origBytes;
+  let hi = Math.min(origBytes, maxContentUtf8Bytes);
   let best = null;
+  let bestJsonBytes = 2;
 
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
-    msg.content = truncateUtf8Text(original, mid, suffix);
-    if (serializedPrettyJsonBytes(payload) <= maxBytes) {
-      best = msg.content;
+    const candidate = truncateUtf8Text(original, mid, suffix);
+    const candidateJsonBytes = jsonStringUtf8Bytes(candidate);
+    if (candidateJsonBytes <= contentByteBudget) {
+      best = candidate;
+      bestJsonBytes = candidateJsonBytes;
       lo = mid + 1;
     } else {
       hi = mid - 1;
@@ -209,11 +287,11 @@ function shrinkMessageContentToFit(payload, msgIndex, maxBytes, suffix) {
 
   if (best !== null) {
     msg.content = best;
-    return true;
+    return { fits: true, totalBytes: emptyPayloadBytes - 2 + bestJsonBytes };
   }
 
   msg.content = "";
-  return serializedPrettyJsonBytes(payload) <= maxBytes;
+  return { fits: emptyPayloadBytes <= maxBytes, totalBytes: emptyPayloadBytes };
 }
 
 const DEFAULT_OPTIONAL_SUMMARY_FIELDS = ["lastSummary"];
@@ -226,35 +304,49 @@ const DEFAULT_OPTIONAL_METADATA_FIELDS = [
   "usage",
 ];
 
-function shrinkStringFieldToFit(payload, fieldName, maxBytes, suffix = "...") {
+function shrinkStringFieldToFit(payload, fieldName, maxBytes, suffix = "...", knownTotalBytes = undefined) {
   if (!payload || typeof payload[fieldName] !== "string" || payload[fieldName].length === 0) {
-    return serializedPrettyJsonBytes(payload) <= maxBytes;
+    const totalBytes = knownTotalBytes ?? serializedPrettyJsonBytes(payload);
+    return { fits: totalBytes <= maxBytes, totalBytes };
   }
 
   const original = payload[fieldName];
   payload[fieldName] = "";
-  if (serializedPrettyJsonBytes(payload) > maxBytes) {
-    return false;
+  if (knownTotalBytes === Number.POSITIVE_INFINITY) {
+    return { fits: false, totalBytes: Number.POSITIVE_INFINITY };
+  }
+  const emptyBytes =
+    knownTotalBytes !== undefined && Number.isFinite(knownTotalBytes)
+      ? knownTotalBytes - jsonStringUtf8Bytes(original) + 2
+      : serializedPrettyJsonBytes(payload);
+  if (emptyBytes > maxBytes) {
+    return { fits: false, totalBytes: emptyBytes };
   }
 
-  const origBytes = Buffer.byteLength(original, "utf8");
+  const fieldByteBudget = maxBytes - emptyBytes + 2;
+  const maxFieldUtf8Bytes = Math.max(0, fieldByteBudget - 2);
+  const origBytes = original.length <= maxFieldUtf8Bytes ? Buffer.byteLength(original, "utf8") : maxFieldUtf8Bytes + 1;
   const suffixStr = String(suffix || "");
   const suffixBytes = Buffer.byteLength(suffixStr, "utf8");
   let lo = 0;
-  let hi = origBytes;
+  let hi = Math.min(origBytes, maxFieldUtf8Bytes);
   let best = "";
+  let bestJsonBytes = 2;
 
   while (lo <= hi) {
     const mid = (lo + hi) >> 1;
+    let candidate;
     if (mid === 0) {
-      payload[fieldName] = "";
+      candidate = "";
     } else if (mid <= suffixBytes) {
-      payload[fieldName] = sliceUtf8ByCodePoints(original, mid);
+      candidate = sliceUtf8ByCodePoints(original, mid);
     } else {
-      payload[fieldName] = truncateUtf8Text(original, mid, suffixStr);
+      candidate = truncateUtf8Text(original, mid, suffixStr);
     }
-    if (serializedPrettyJsonBytes(payload) <= maxBytes) {
-      best = payload[fieldName];
+    const candidateJsonBytes = jsonStringUtf8Bytes(candidate);
+    if (candidateJsonBytes <= fieldByteBudget) {
+      best = candidate;
+      bestJsonBytes = candidateJsonBytes;
       lo = mid + 1;
     } else {
       hi = mid - 1;
@@ -262,66 +354,79 @@ function shrinkStringFieldToFit(payload, fieldName, maxBytes, suffix = "...") {
   }
 
   payload[fieldName] = best;
-  return serializedPrettyJsonBytes(payload) <= maxBytes;
+  const totalBytes = emptyBytes - 2 + bestJsonBytes;
+  return { fits: totalBytes <= maxBytes, totalBytes };
 }
 
-function shrinkOptionalMetadataFieldToFit(payload, fieldName, maxBytes) {
+function shrinkOptionalMetadataFieldToFit(payload, fieldName, maxBytes, knownTotalBytes = undefined) {
   if (!payload || !(fieldName in payload)) {
-    return serializedPrettyJsonBytes(payload) <= maxBytes;
+    const totalBytes = knownTotalBytes ?? serializedPrettyJsonBytes(payload);
+    return { fits: totalBytes <= maxBytes, totalBytes };
   }
   const value = payload[fieldName];
   if (typeof value === "string") {
-    return shrinkStringFieldToFit(payload, fieldName, maxBytes, "...");
+    return shrinkStringFieldToFit(payload, fieldName, maxBytes, "...", knownTotalBytes);
   }
   if (Array.isArray(value)) {
-    if (value.length === 0) return serializedPrettyJsonBytes(payload) <= maxBytes;
+    if (value.length === 0) {
+      const totalBytes = knownTotalBytes ?? serializedPrettyJsonBytes(payload);
+      return { fits: totalBytes <= maxBytes, totalBytes };
+    }
     const original = value.slice();
     payload[fieldName] = [];
-    if (serializedPrettyJsonBytes(payload) > maxBytes) {
-      return false;
+    const emptyBytes = serializedPrettyJsonBytes(payload);
+    if (emptyBytes > maxBytes) {
+      return { fits: false, totalBytes: emptyBytes };
     }
-    let lo = 0;
-    let hi = original.length;
-    let best = [];
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      const candidate = mid === 0 ? [] : original.slice(original.length - mid);
-      payload[fieldName] = candidate;
-      if (serializedPrettyJsonBytes(payload) <= maxBytes) {
-        best = candidate;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
-      }
+    const remainingBudget = maxBytes - emptyBytes;
+    let usedBytes = 0;
+    let keepStart = original.length;
+    for (let i = original.length - 1; i >= 0; i--) {
+      const entryBytes = prettyArrayEntryBytes(original[i], 4);
+      const nextBytes = (keepStart === original.length ? 2 : 0) + usedBytes + entryBytes;
+      if (nextBytes > remainingBudget) break;
+      usedBytes = nextBytes;
+      keepStart = i;
     }
-    payload[fieldName] = best;
-    return serializedPrettyJsonBytes(payload) <= maxBytes;
+    payload[fieldName] = keepStart === original.length ? [] : original.slice(keepStart);
+    const totalBytes = emptyBytes + usedBytes;
+    return { fits: totalBytes <= maxBytes, totalBytes };
   }
   if (value && typeof value === "object") {
     const entries = Object.entries(value);
-    if (entries.length === 0) return serializedPrettyJsonBytes(payload) <= maxBytes;
+    if (entries.length === 0) {
+      const totalBytes = knownTotalBytes ?? serializedPrettyJsonBytes(payload);
+      return { fits: totalBytes <= maxBytes, totalBytes };
+    }
     payload[fieldName] = {};
-    if (serializedPrettyJsonBytes(payload) > maxBytes) {
-      return false;
+    const emptyBytes = serializedPrettyJsonBytes(payload);
+    if (emptyBytes > maxBytes) {
+      return { fits: false, totalBytes: emptyBytes };
     }
-    let lo = 0;
-    let hi = entries.length;
-    let best = {};
-    while (lo <= hi) {
-      const mid = (lo + hi) >> 1;
-      const candidate = mid === 0 ? {} : Object.fromEntries(entries.slice(entries.length - mid));
-      payload[fieldName] = candidate;
-      if (serializedPrettyJsonBytes(payload) <= maxBytes) {
-        best = candidate;
-        lo = mid + 1;
-      } else {
-        hi = mid - 1;
+    const remainingBudget = maxBytes - emptyBytes;
+    let usedBytes = 0;
+    let serializableCount = 0;
+    let keepStart = entries.length;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const [key, val] = entries[i];
+      const valJson = JSON.stringify(val, null, 2);
+      if (valJson === undefined) {
+        keepStart = i;
+        continue;
       }
+      const entryBytes = prettyObjectEntryBytes(key, valJson, 4);
+      const nextBytes = (serializableCount === 0 ? 2 : 0) + usedBytes + entryBytes;
+      if (nextBytes > remainingBudget) break;
+      usedBytes = nextBytes;
+      serializableCount++;
+      keepStart = i;
     }
-    payload[fieldName] = best;
-    return serializedPrettyJsonBytes(payload) <= maxBytes;
+    payload[fieldName] = keepStart === entries.length ? {} : Object.fromEntries(entries.slice(keepStart));
+    const totalBytes = emptyBytes + usedBytes;
+    return { fits: totalBytes <= maxBytes, totalBytes };
   }
-  return serializedPrettyJsonBytes(payload) <= maxBytes;
+  const totalBytes = knownTotalBytes ?? serializedPrettyJsonBytes(payload);
+  return { fits: totalBytes <= maxBytes, totalBytes };
 }
 
 /**
@@ -362,22 +467,74 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
       : rawGroups;
 
   const clonedSystem = systemMessages.map(cloneMessageShallow);
-  const clonedGroups = groups.map((g) => g.map(cloneMessageShallow));
+  let clonedGroups = null;
+  const rebuildMessages = () => [...clonedSystem, ...(clonedGroups ? clonedGroups.flat() : [])];
 
-  const rebuildMessages = () => [...clonedSystem, ...clonedGroups.flat()];
-
-  let droppedGroups = rawGroups.length - clonedGroups.length;
+  let droppedGroups = rawGroups.length - groups.length;
   let truncated = false;
   const trimmedFieldsSet = new Set();
 
-  payload.messages = rebuildMessages();
-  if (serializedPrettyJsonBytes(payload) <= budget) {
-    return {
-      totalBytes: serializedPrettyJsonBytes(payload),
-      droppedGroups,
-      truncated,
-      trimmedFields: [],
-    };
+  const tryFinalize = () => {
+    const exactBytes = serializedPrettyJsonBytes(payload);
+    if (exactBytes <= budget) {
+      return {
+        totalBytes: exactBytes,
+        droppedGroups,
+        truncated,
+        trimmedFields: Array.from(trimmedFieldsSet),
+      };
+    }
+    return exactBytes;
+  };
+
+  // Compute base payload overhead once (with empty messages array) and system message bytes once.
+  payload.messages = [];
+  let baseBytes = serializedPrettyJsonBytes(payload);
+  let systemBytes = 0;
+  for (let i = 0; i < clonedSystem.length; i++) {
+    if (messageExceedsBudgetLowerBound(clonedSystem[i], budget)) {
+      systemBytes = Number.POSITIVE_INFINITY;
+      break;
+    }
+    systemBytes += prettyArrayEntryBytes(clonedSystem[i], 4);
+    if (systemBytes > budget) {
+      systemBytes = Number.POSITIVE_INFINITY;
+      break;
+    }
+  }
+
+  const groupBytesCache = new Map();
+  const getGroupBytes = (idx) => {
+    let bytes = groupBytesCache.get(idx);
+    if (bytes === undefined) {
+      bytes = prettyGroupEntryBytes(groups[idx], budget);
+      groupBytesCache.set(idx, bytes);
+    }
+    return bytes;
+  };
+
+  // Initial tail-first additive fit check: stop scanning older groups as soon as budget is exceeded.
+  let allGroupsFit = true;
+  if (groups.length === 0) {
+    const totalWithoutGroups = clonedSystem.length === 0 ? baseBytes : baseBytes + 2 + systemBytes;
+    allGroupsFit = totalWithoutGroups <= budget;
+  } else {
+    let running = baseBytes + 2 + systemBytes;
+    for (let i = groups.length - 1; i >= 0; i--) {
+      const gBytes = getGroupBytes(i);
+      if (running + gBytes > budget) {
+        allGroupsFit = false;
+        break;
+      }
+      running += gBytes;
+    }
+  }
+
+  if (allGroupsFit) {
+    clonedGroups = groups.map((g) => g.map(cloneMessageShallow));
+    payload.messages = rebuildMessages();
+    const finalized = tryFinalize();
+    if (typeof finalized === "object") return finalized;
   }
 
   // Step 1: Prioritize trimming optional summary fields (e.g. lastSummary) by UTF-8 bytes.
@@ -385,33 +542,56 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
     (field) => typeof payload[field] === "string" && payload[field].length > 0,
   );
   if (activeSummaryFields.length > 0) {
-    const savedSummaries = new Map(activeSummaryFields.map((f) => [f, payload[f]]));
+    let summarySavings = 0;
     for (const field of activeSummaryFields) {
-      payload[field] = "";
+      summarySavings += jsonStringUtf8Bytes(payload[field]) - 2;
     }
-    const fitsWithoutSummaries = serializedPrettyJsonBytes(payload) <= budget;
-    for (const [field, original] of savedSummaries) {
-      payload[field] = original;
+    const emptySummariesBaseBytes = baseBytes - summarySavings;
+
+    let fitsWithoutSummaries = true;
+    let totalWithEmptySummaries = 0;
+    if (groups.length === 0) {
+      totalWithEmptySummaries =
+        clonedSystem.length === 0 ? emptySummariesBaseBytes : emptySummariesBaseBytes + 2 + systemBytes;
+      fitsWithoutSummaries = totalWithEmptySummaries <= budget;
+    } else {
+      let running = emptySummariesBaseBytes + 2 + systemBytes;
+      for (let i = groups.length - 1; i >= 0; i--) {
+        const gBytes = getGroupBytes(i);
+        if (running + gBytes > budget) {
+          fitsWithoutSummaries = false;
+          break;
+        }
+        running += gBytes;
+      }
+      totalWithEmptySummaries = running;
     }
 
     if (fitsWithoutSummaries) {
+      if (!clonedGroups) {
+        clonedGroups = groups.map((g) => g.map(cloneMessageShallow));
+        payload.messages = rebuildMessages();
+      }
+      let currentBytes = totalWithEmptySummaries + summarySavings;
       for (const field of activeSummaryFields) {
-        if (serializedPrettyJsonBytes(payload) <= budget) break;
+        if (currentBytes <= budget) break;
         const before = payload[field];
-        shrinkStringFieldToFit(payload, field, budget, summarySuffix);
+        const res = shrinkStringFieldToFit(payload, field, budget, summarySuffix, currentBytes);
+        currentBytes = res.totalBytes;
         if (payload[field] !== before) {
           truncated = true;
           trimmedFieldsSet.add(field);
         }
       }
-      if (serializedPrettyJsonBytes(payload) <= budget) {
-        return {
-          totalBytes: serializedPrettyJsonBytes(payload),
-          droppedGroups,
-          truncated,
-          trimmedFields: Array.from(trimmedFieldsSet),
-        };
+      if (currentBytes <= budget) {
+        const finalized = tryFinalize();
+        if (typeof finalized === "object") return finalized;
       }
+      // Refresh baseBytes if we unexpectedly fell through.
+      const savedMsgs = payload.messages;
+      payload.messages = [];
+      baseBytes = serializedPrettyJsonBytes(payload);
+      payload.messages = savedMsgs;
     } else {
       // Cap oversized optional summaries to a bounded UTF-8 share so they do not crowd out messages.
       const summaryShareBytes = Math.max(0, Math.floor(budget / 4));
@@ -426,6 +606,7 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
                 ? sliceUtf8ByCodePoints(before, summaryShareBytes)
                 : truncateUtf8Text(before, summaryShareBytes, summarySuffix);
           if (capped !== before) {
+            baseBytes += jsonStringUtf8Bytes(capped) - jsonStringUtf8Bytes(before);
             payload[field] = capped;
             truncated = true;
             trimmedFieldsSet.add(field);
@@ -435,28 +616,64 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
     }
   }
 
-  // Step 2: Drop oldest atomic message groups while more than 1 group remains.
-  while (clonedGroups.length > 1 && serializedPrettyJsonBytes(payload) > budget) {
-    clonedGroups.shift();
-    droppedGroups++;
+  // Step 2: Drop oldest atomic message groups while more than 1 group remains (single tail-first pass).
+  let currentBytes;
+  if (groups.length > 1) {
+    let running = baseBytes + 2 + systemBytes + getGroupBytes(groups.length - 1);
+    let keepStart = groups.length - 1;
+    if (running <= budget) {
+      for (let i = groups.length - 2; i >= 0; i--) {
+        const gBytes = getGroupBytes(i);
+        if (running + gBytes > budget) break;
+        running += gBytes;
+        keepStart = i;
+      }
+    }
+    if (keepStart > 0) {
+      droppedGroups += keepStart;
+    }
+    clonedGroups = groups.slice(keepStart).map((g) => g.map(cloneMessageShallow));
     payload.messages = rebuildMessages();
+    currentBytes = running;
+  } else {
+    if (!clonedGroups) {
+      clonedGroups = groups.map((g) => g.map(cloneMessageShallow));
+      payload.messages = rebuildMessages();
+    }
+    currentBytes =
+      clonedGroups.length === 0 && clonedSystem.length === 0
+        ? baseBytes
+        : baseBytes + 2 + systemBytes + (clonedGroups.length === 1 ? getGroupBytes(0) : 0);
   }
 
-  if (serializedPrettyJsonBytes(payload) <= budget) {
-    return {
-      totalBytes: serializedPrettyJsonBytes(payload),
-      droppedGroups,
-      truncated,
-      trimmedFields: Array.from(trimmedFieldsSet),
-    };
+  if (currentBytes <= budget) {
+    const finalized = tryFinalize();
+    if (typeof finalized === "object") return finalized;
+    currentBytes = finalized;
+    // Safe fallback if a formatting edge case caused a byte mismatch while >1 group remains.
+    while (clonedGroups.length > 1 && currentBytes > budget) {
+      clonedGroups.shift();
+      droppedGroups++;
+      payload.messages = rebuildMessages();
+      currentBytes = serializedPrettyJsonBytes(payload);
+    }
+    if (currentBytes <= budget) {
+      return {
+        totalBytes: currentBytes,
+        droppedGroups,
+        truncated,
+        trimmedFields: Array.from(trimmedFieldsSet),
+      };
+    }
   }
 
   // Step 3: Further shrink optional summary fields (down to "") before shrinking/dropping remaining messages.
   for (const field of optionalSummaryFields) {
-    if (serializedPrettyJsonBytes(payload) <= budget) break;
+    if (currentBytes <= budget) break;
     if (typeof payload[field] === "string" && payload[field].length > 0) {
       const before = payload[field];
-      shrinkStringFieldToFit(payload, field, budget, summarySuffix);
+      const res = shrinkStringFieldToFit(payload, field, budget, summarySuffix, currentBytes);
+      currentBytes = res.totalBytes;
       if (payload[field] !== before) {
         truncated = true;
         trimmedFieldsSet.add(field);
@@ -464,18 +681,15 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
     }
   }
 
-  if (serializedPrettyJsonBytes(payload) <= budget) {
-    return {
-      totalBytes: serializedPrettyJsonBytes(payload),
-      droppedGroups,
-      truncated,
-      trimmedFields: Array.from(trimmedFieldsSet),
-    };
+  if (currentBytes <= budget) {
+    const finalized = tryFinalize();
+    if (typeof finalized === "object") return finalized;
+    currentBytes = finalized;
   }
 
   // Step 4: If 1 atomic group remains and still exceeds budget, shrink its text contents
   // (tool outputs first, then user/assistant content) while keeping pairing intact.
-  if (clonedGroups.length === 1) {
+  if (clonedGroups.length === 1 && currentBytes > budget) {
     const startIdx = clonedSystem.length;
     const groupLen = clonedGroups[0].length;
     const order = [];
@@ -486,28 +700,31 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
       if (payload.messages[startIdx + i]?.role !== "tool") order.push(startIdx + i);
     }
     for (const msgIdx of order) {
-      if (serializedPrettyJsonBytes(payload) <= budget) break;
+      if (currentBytes <= budget) break;
       truncated = true;
-      shrinkMessageContentToFit(payload, msgIdx, budget, suffix);
+      const res = shrinkMessageContentToFit(payload, msgIdx, budget, suffix);
+      currentBytes = res.totalBytes;
     }
   }
 
   // Step 5: If still over budget and system messages exist, shrink system message content.
-  if (serializedPrettyJsonBytes(payload) > budget && clonedSystem.length > 0) {
+  if (currentBytes > budget && clonedSystem.length > 0) {
     for (let i = clonedSystem.length - 1; i >= 0; i--) {
-      if (serializedPrettyJsonBytes(payload) <= budget) break;
+      if (currentBytes <= budget) break;
       truncated = true;
-      shrinkMessageContentToFit(payload, i, budget, suffix);
+      const res = shrinkMessageContentToFit(payload, i, budget, suffix);
+      currentBytes = res.totalBytes;
     }
   }
 
   // Step 6: Trim optional non-message metadata fields before dropping the remaining messages.
-  if (serializedPrettyJsonBytes(payload) > budget) {
+  if (currentBytes > budget) {
     for (const field of optionalMetadataFields) {
-      if (serializedPrettyJsonBytes(payload) <= budget) break;
+      if (currentBytes <= budget) break;
       if (!(field in payload)) continue;
       const beforeBytes = serializedUtf8Bytes(payload[field]);
-      shrinkOptionalMetadataFieldToFit(payload, field, budget);
+      const res = shrinkOptionalMetadataFieldToFit(payload, field, budget, currentBytes);
+      currentBytes = res.totalBytes;
       if (serializedUtf8Bytes(payload[field]) < beforeBytes) {
         truncated = true;
         trimmedFieldsSet.add(field);
@@ -516,19 +733,35 @@ export function enforcePersistedHistoryBudget(payload, maxBytes, options = {}) {
   }
 
   // Step 7: Last resort for messages — drop the single remaining atomic group, then system messages.
-  if (serializedPrettyJsonBytes(payload) > budget && clonedGroups.length > 0) {
+  if (currentBytes > budget && clonedGroups.length > 0) {
     clonedGroups.shift();
     droppedGroups++;
     payload.messages = rebuildMessages();
+    currentBytes = serializedPrettyJsonBytes(payload);
   }
-  if (serializedPrettyJsonBytes(payload) > budget && clonedSystem.length > 0) {
+  if (currentBytes > budget && clonedSystem.length > 0) {
     clonedSystem.length = 0;
     payload.messages = rebuildMessages();
     truncated = true;
+    currentBytes = serializedPrettyJsonBytes(payload);
   }
 
-  // Step 8: Explicit fail-closed error when required fields alone cannot fit within budget.
-  const finalBytes = serializedPrettyJsonBytes(payload);
+  // Step 8: Final exact verification with safe fallback trim, then fail-closed error if required fields exceed budget.
+  let finalBytes = serializedPrettyJsonBytes(payload);
+  if (finalBytes > budget && clonedGroups.length > 0) {
+    while (clonedGroups.length > 0 && finalBytes > budget) {
+      clonedGroups.shift();
+      droppedGroups++;
+      payload.messages = rebuildMessages();
+      finalBytes = serializedPrettyJsonBytes(payload);
+    }
+  }
+  if (finalBytes > budget && clonedSystem.length > 0) {
+    clonedSystem.length = 0;
+    payload.messages = rebuildMessages();
+    truncated = true;
+    finalBytes = serializedPrettyJsonBytes(payload);
+  }
   if (finalBytes > budget) {
     const err = new RangeError(
       `Persisted history required fields (${finalBytes} bytes) exceed budget (${budget} bytes) even after trimming optional fields and messages.`,

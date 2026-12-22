@@ -1457,16 +1457,19 @@ class MagpieMcpServer {
     return html;
   }
 
-  async handleToolCall(name, rawArgs = {}, options = {}) {
-    const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
-    const cliMode = Boolean(options?.cliMode);
+  #requireSwarmId(explicitId) {
+    const swarmId = String(explicitId || "").trim();
+    if (!swarmId) throw new Error("'swarmId' is required.");
+    return swarmId;
+  }
 
-    if (name === "magpie_swarm") {
-      const topAllowWrite = assertOptionalBoolean(args.allowWrite, "allowWrite") ?? false;
-      const topAllowShell = assertOptionalBoolean(args.allowShell, "allowShell") ?? false;
-      const workers = normalizeWorkerDefinitions(args.workers);
-      assertVerifyCommandAllowedForSwarm(topAllowShell, args.verifyCommand, workers);
-      const swarmParams = {
+  async #startSwarm(args, { background, waitTimeoutSec }) {
+    const topAllowWrite = assertOptionalBoolean(args.allowWrite, "allowWrite") ?? false;
+    const topAllowShell = assertOptionalBoolean(args.allowShell, "allowShell") ?? false;
+    const workers = normalizeWorkerDefinitions(args.workers);
+    assertVerifyCommandAllowedForSwarm(topAllowShell, args.verifyCommand, workers);
+    return startMagpieSwarm(
+      {
         title: args.title,
         workers,
         model: args.model,
@@ -1481,17 +1484,93 @@ class MagpieMcpServer {
         maxSteps: args.maxSteps,
         maxBoardMessages: args.maxBoardMessages,
         concurrency: args.concurrency,
-        background: Boolean(args.background),
-        waitTimeoutSec: args.waitTimeoutSec,
+        background,
+        ...(waitTimeoutSec !== undefined ? { waitTimeoutSec } : {}),
         reasoningEffort: args.reasoningEffort,
         serviceTier: args.serviceTier,
         system: args.system,
-      };
-      const { snapshot, timedOutWaiting } = await startMagpieSwarm(swarmParams, process.env);
-      const trimmed = trimSnapshotForPayload(snapshot);
+      },
+      process.env,
+    );
+  }
+
+  async #postSwarmMessage(swarmId, args, { from, missingTextError }) {
+    const text = String(args.text || "").trim();
+    if (!text) throw new Error(missingTextError);
+    const to = normalizeRecipients(args.to);
+    const kind = String(args.kind || "message").trim() || "message";
+    const snapshot = await postToMagpieSwarm(swarmId, { from, to, kind, text }, process.env);
+    const isFailedAllBroadcast =
+      snapshot.status === "failed" && to.some((recipient) => recipient.toLowerCase() === "@all");
+    const warningKind = isFailedAllBroadcast
+      ? "failed_all_broadcast"
+      : snapshot.status !== "running"
+        ? "not_running"
+        : "none";
+    return { snapshot, to, kind, warningKind };
+  }
+
+  async #retrySwarm(swarmId, args) {
+    const workers =
+      args.workers !== undefined && args.workers !== null ? normalizeStringArrayArg(args.workers) : undefined;
+    const text = typeof args.text === "string" && args.text.trim() ? args.text.trim() : undefined;
+    const snapshot = await retryFailedWorkers(swarmId, { workers, text }, process.env);
+    const workerMentions =
+      workers && workers.length > 0 ? workers.map((w) => `@${w.replace(/^@/, "")}`).join(", ") : null;
+    return { snapshot, workerMentions };
+  }
+
+  async #stopSwarm(swarmId, args) {
+    const cleanupWorktrees = args.cleanupWorktrees !== undefined ? Boolean(args.cleanupWorktrees) : true;
+    const snapshot = await stopMagpieSwarm(swarmId, process.env, { cleanupWorktrees });
+    const cleanupErrors = Array.isArray(snapshot.worktreeCleanupErrors) ? snapshot.worktreeCleanupErrors : [];
+    const remainingCount = (snapshot.workers || []).filter((w) => w?.worktreePath).length;
+    const cleanupStatus = !cleanupWorktrees
+      ? "preserved"
+      : cleanupErrors.length > 0 || (remainingCount > 0 && !snapshot.worktreesCleanedUp)
+        ? "failed"
+        : "cleaned";
+    return { snapshot, cleanupStatus, cleanupErrors, remainingCount };
+  }
+
+  async #mergeSwarmWorktrees(swarmId) {
+    const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, process.env);
+    return {
+      text: formatWorktreeMergeMarkdown(snapshot, mergeResult),
+      structuredContent: {
+        swarm: trimSnapshotForPayload(snapshot),
+        mergeResult,
+      },
+    };
+  }
+
+  #buildUnchangedPollResponse(meta) {
+    this.stats.unchangedPolls++;
+    return {
+      text: `Swarm ${meta.swarmId}: unchanged (rev ${meta.revision})`,
+      structuredContent: {
+        unchanged: true,
+        swarmId: meta.swarmId,
+        revision: meta.revision,
+        updatedAt: meta.updatedAt,
+        status: meta.status,
+        canRetryLive: Boolean(meta.canRetryLive),
+      },
+    };
+  }
+
+  async handleToolCall(name, rawArgs = {}, options = {}) {
+    const args = rawArgs && typeof rawArgs === "object" ? rawArgs : {};
+    const cliMode = Boolean(options?.cliMode);
+
+    if (name === "magpie_swarm") {
+      const { snapshot, timedOutWaiting } = await this.#startSwarm(args, {
+        background: Boolean(args.background),
+        waitTimeoutSec: args.waitTimeoutSec,
+      });
       return {
         text: formatSwarmSnapshotMarkdown(snapshot, { timedOutWaiting }),
-        structuredContent: { swarm: trimmed },
+        structuredContent: { swarm: trimSnapshotForPayload(snapshot) },
       };
     }
 
@@ -1527,18 +1606,16 @@ class MagpieMcpServer {
       }
       if (action === "send") {
         const swarmId = await this.resolveSwarmId(args.swarmId);
-        const text = String(args.text || "").trim();
-        if (!text) throw new Error("'text' is required when action='send'.");
-        const to = normalizeRecipients(args.to);
-        const kind = String(args.kind || "message").trim() || "message";
-        const snapshot = await postToMagpieSwarm(swarmId, { from: "coordinator", to, kind, text }, process.env);
-        const isFailedAllBroadcast =
-          snapshot.status === "failed" && to.some((recipient) => recipient.toLowerCase() === "@all");
-        const headerNote = isFailedAllBroadcast
-          ? `Posted \`${kind}\` to ${to.join(", ")}. Broadcast \`@all\` does not wake completed workers on a failed swarm; use \`magpie_swarm_control\` with \`action: "retry"\` to recover failed workers (or mention \`@workerName\` explicitly).`
-          : snapshot.status !== "running"
-            ? `Posted \`${kind}\` to ${to.join(", ")}. Swarm is \`${snapshot.status}\`; no live worker is running to process this message.`
-            : `Posted \`${kind}\` to ${to.join(", ")}.`;
+        const { snapshot, to, kind, warningKind } = await this.#postSwarmMessage(swarmId, args, {
+          from: "coordinator",
+          missingTextError: "'text' is required when action='send'.",
+        });
+        const headerNote =
+          warningKind === "failed_all_broadcast"
+            ? `Posted \`${kind}\` to ${to.join(", ")}. Broadcast \`@all\` does not wake completed workers on a failed swarm; use \`magpie_swarm_control\` with \`action: "retry"\` to recover failed workers (or mention \`@workerName\` explicitly).`
+            : warningKind === "not_running"
+              ? `Posted \`${kind}\` to ${to.join(", ")}. Swarm is \`${snapshot.status}\`; no live worker is running to process this message.`
+              : `Posted \`${kind}\` to ${to.join(", ")}.`;
         return {
           text: formatSwarmSnapshotMarkdown(snapshot, { headerNote }),
           structuredContent: { swarm: trimSnapshotForPayload(snapshot) },
@@ -1546,14 +1623,10 @@ class MagpieMcpServer {
       }
       if (action === "retry") {
         const swarmId = await this.resolveSwarmId(args.swarmId);
-        const workers =
-          args.workers !== undefined && args.workers !== null ? normalizeStringArrayArg(args.workers) : undefined;
-        const text = typeof args.text === "string" && args.text.trim() ? args.text.trim() : undefined;
-        const snapshot = await retryFailedWorkers(swarmId, { workers, text }, process.env);
-        const headerNote =
-          workers && workers.length > 0
-            ? `Retried failed worker(s): ${workers.map((w) => `@${w.replace(/^@/, "")}`).join(", ")}.`
-            : "Retried failed worker(s).";
+        const { snapshot, workerMentions } = await this.#retrySwarm(swarmId, args);
+        const headerNote = workerMentions
+          ? `Retried failed worker(s): ${workerMentions}.`
+          : "Retried failed worker(s).";
         return {
           text: formatSwarmSnapshotMarkdown(snapshot, { headerNote }),
           structuredContent: { swarm: trimSnapshotForPayload(snapshot) },
@@ -1561,15 +1634,13 @@ class MagpieMcpServer {
       }
       if (action === "stop") {
         const swarmId = await this.resolveSwarmId(args.swarmId);
-        const cleanupWorktrees = args.cleanupWorktrees !== undefined ? Boolean(args.cleanupWorktrees) : true;
-        const snapshot = await stopMagpieSwarm(swarmId, process.env, { cleanupWorktrees });
-        const cleanupErrors = Array.isArray(snapshot.worktreeCleanupErrors) ? snapshot.worktreeCleanupErrors : [];
-        const remainingCount = (snapshot.workers || []).filter((w) => w?.worktreePath).length;
-        const headerNote = !cleanupWorktrees
-          ? "Swarm stop requested (isolated worktrees preserved)."
-          : cleanupErrors.length > 0 || (remainingCount > 0 && !snapshot.worktreesCleanedUp)
-            ? `Swarm stop requested, but ${remainingCount} worktree(s) could not be removed.`
-            : "Swarm stop requested.";
+        const { snapshot, cleanupStatus, remainingCount } = await this.#stopSwarm(swarmId, args);
+        const headerNote =
+          cleanupStatus === "preserved"
+            ? "Swarm stop requested (isolated worktrees preserved)."
+            : cleanupStatus === "failed"
+              ? `Swarm stop requested, but ${remainingCount} worktree(s) could not be removed.`
+              : "Swarm stop requested.";
         return {
           text: formatSwarmSnapshotMarkdown(snapshot, { headerNote }),
           structuredContent: { swarm: trimSnapshotForPayload(snapshot) },
@@ -1577,14 +1648,7 @@ class MagpieMcpServer {
       }
       if (action === "merge") {
         const swarmId = await this.resolveSwarmId(args.swarmId);
-        const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, process.env);
-        return {
-          text: formatWorktreeMergeMarkdown(snapshot, mergeResult),
-          structuredContent: {
-            swarm: trimSnapshotForPayload(snapshot),
-            mergeResult,
-          },
-        };
+        return this.#mergeSwarmWorktrees(swarmId);
       }
       throw new Error(`Unknown magpie_swarm_control action "${action}".`);
     }
@@ -1641,8 +1705,7 @@ class MagpieMcpServer {
     }
 
     if (name === "magpie_ui_get_swarm") {
-      const swarmId = String(args.swarmId || "").trim();
-      if (!swarmId) throw new Error("'swarmId' is required.");
+      const swarmId = this.#requireSwarmId(args.swarmId);
 
       const hasSinceRevision = Number.isInteger(args.sinceRevision);
       const sinceRevision = hasSinceRevision ? args.sinceRevision : null;
@@ -1653,18 +1716,7 @@ class MagpieMcpServer {
         const liveMeta = getMagpieSwarmLiveMeta(swarmId, process.env);
         if (liveMeta) {
           if (sinceRevision === liveMeta.revision) {
-            this.stats.unchangedPolls++;
-            return {
-              text: `Swarm ${liveMeta.swarmId}: unchanged (rev ${liveMeta.revision})`,
-              structuredContent: {
-                unchanged: true,
-                swarmId: liveMeta.swarmId,
-                revision: liveMeta.revision,
-                updatedAt: liveMeta.updatedAt,
-                status: liveMeta.status,
-                canRetryLive: Boolean(liveMeta.canRetryLive),
-              },
-            };
+            return this.#buildUnchangedPollResponse(liveMeta);
           }
 
           if (hasSinceSeq) {
@@ -1696,18 +1748,7 @@ class MagpieMcpServer {
           const diskSnap = await getMagpieSwarmSnapshot(swarmId, process.env);
           if (!diskSnap) throw new Error(`Swarm not found: ${swarmId}`);
           if (Number.isInteger(diskSnap.revision) && diskSnap.revision === sinceRevision) {
-            this.stats.unchangedPolls++;
-            return {
-              text: `Swarm ${diskSnap.swarmId}: unchanged (rev ${diskSnap.revision})`,
-              structuredContent: {
-                unchanged: true,
-                swarmId: diskSnap.swarmId,
-                revision: diskSnap.revision,
-                updatedAt: diskSnap.updatedAt,
-                status: diskSnap.status,
-                canRetryLive: Boolean(diskSnap.canRetryLive),
-              },
-            };
+            return this.#buildUnchangedPollResponse(diskSnap);
           }
           this.stats.fullFallbackPolls++;
           this.stats.trimCalls++;
@@ -1728,30 +1769,28 @@ class MagpieMcpServer {
     }
 
     if (name === "magpie_ui_post_message") {
-      const swarmId = String(args.swarmId || "").trim();
-      const text = String(args.text || "").trim();
-      if (!swarmId) throw new Error("'swarmId' is required.");
-      if (!text) throw new Error("'text' is required.");
-      const to = normalizeRecipients(args.to);
-      const kind = String(args.kind || "message").trim() || "message";
-      const swarm = await postToMagpieSwarm(swarmId, { from: "user", to, kind, text }, process.env);
-      const isFailedAllBroadcast =
-        swarm.status === "failed" && to.some((recipient) => recipient.toLowerCase() === "@all");
-      const deliveryWarning = isFailedAllBroadcast || swarm.status !== "running";
-      const deliveryWarningMessage = isFailedAllBroadcast
-        ? "Broadcast @all does not wake workers on a failed swarm; use Retry to recover failed workers (or mention @workerName explicitly)."
-        : swarm.status !== "running"
-          ? `Swarm is ${swarm.status} and no live worker is running to process this message.`
-          : null;
-      const replyText = isFailedAllBroadcast
-        ? `Posted ${kind} to ${to.join(", ")} in ${swarmId}. Broadcast @all does not wake completed workers on a failed swarm; use action="retry" to recover failed workers.`
-        : swarm.status !== "running"
-          ? `Posted ${kind} to ${to.join(", ")} in ${swarmId}, but swarm is ${swarm.status} and no live worker is running to process this message.`
-          : `Posted ${kind} to ${to.join(", ")} in ${swarmId}.`;
+      const swarmId = this.#requireSwarmId(args.swarmId);
+      const { snapshot, to, kind, warningKind } = await this.#postSwarmMessage(swarmId, args, {
+        from: "user",
+        missingTextError: "'text' is required.",
+      });
+      const deliveryWarning = warningKind !== "none";
+      const deliveryWarningMessage =
+        warningKind === "failed_all_broadcast"
+          ? "Broadcast @all does not wake workers on a failed swarm; use Retry to recover failed workers (or mention @workerName explicitly)."
+          : warningKind === "not_running"
+            ? `Swarm is ${snapshot.status} and no live worker is running to process this message.`
+            : null;
+      const replyText =
+        warningKind === "failed_all_broadcast"
+          ? `Posted ${kind} to ${to.join(", ")} in ${swarmId}. Broadcast @all does not wake completed workers on a failed swarm; use action="retry" to recover failed workers.`
+          : warningKind === "not_running"
+            ? `Posted ${kind} to ${to.join(", ")} in ${swarmId}, but swarm is ${snapshot.status} and no live worker is running to process this message.`
+            : `Posted ${kind} to ${to.join(", ")} in ${swarmId}.`;
       return {
         text: replyText,
         structuredContent: {
-          swarm: trimSnapshotForPayload(swarm),
+          swarm: trimSnapshotForPayload(snapshot),
           deliveryWarning,
           ...(deliveryWarningMessage ? { deliveryWarningMessage } : {}),
         },
@@ -1759,16 +1798,11 @@ class MagpieMcpServer {
     }
 
     if (name === "magpie_ui_retry_swarm") {
-      const swarmId = String(args.swarmId || "").trim();
-      if (!swarmId) throw new Error("'swarmId' is required.");
-      const workers =
-        args.workers !== undefined && args.workers !== null ? normalizeStringArrayArg(args.workers) : undefined;
-      const text = typeof args.text === "string" && args.text.trim() ? args.text.trim() : undefined;
-      const snapshot = await retryFailedWorkers(swarmId, { workers, text }, process.env);
-      const replyText =
-        workers && workers.length > 0
-          ? `Retried failed worker(s) in ${snapshot.swarmId}: ${workers.map((w) => `@${w.replace(/^@/, "")}`).join(", ")}.`
-          : `Retried failed worker(s) in ${snapshot.swarmId}.`;
+      const swarmId = this.#requireSwarmId(args.swarmId);
+      const { snapshot, workerMentions } = await this.#retrySwarm(swarmId, args);
+      const replyText = workerMentions
+        ? `Retried failed worker(s) in ${snapshot.swarmId}: ${workerMentions}.`
+        : `Retried failed worker(s) in ${snapshot.swarmId}.`;
       return {
         text: replyText,
         structuredContent: { swarm: trimSnapshotForPayload(snapshot) },
@@ -1776,67 +1810,30 @@ class MagpieMcpServer {
     }
 
     if (name === "magpie_ui_stop_swarm") {
-      const swarmId = String(args.swarmId || "").trim();
-      if (!swarmId) throw new Error("'swarmId' is required.");
-      const cleanupWorktrees = args.cleanupWorktrees !== undefined ? Boolean(args.cleanupWorktrees) : true;
-      const swarm = await stopMagpieSwarm(swarmId, process.env, { cleanupWorktrees });
-      const cleanupErrors = Array.isArray(swarm.worktreeCleanupErrors) ? swarm.worktreeCleanupErrors : [];
-      const remainingCount = (swarm.workers || []).filter((w) => w?.worktreePath).length;
-      let text;
-      if (!cleanupWorktrees) {
-        text = `Stopped swarm ${swarm.swarmId} (isolated worktrees preserved).`;
-      } else if (cleanupErrors.length > 0 || (remainingCount > 0 && !swarm.worktreesCleanedUp)) {
-        text = `Stopped swarm ${swarm.swarmId}, but ${remainingCount} worktree(s) could not be removed: ${cleanupErrors.join("; ")}`;
-      } else {
-        text = `Stopped swarm ${swarm.swarmId} and cleaned up temporary worktrees.`;
-      }
+      const swarmId = this.#requireSwarmId(args.swarmId);
+      const { snapshot, cleanupStatus, cleanupErrors, remainingCount } = await this.#stopSwarm(swarmId, args);
+      const text =
+        cleanupStatus === "preserved"
+          ? `Stopped swarm ${snapshot.swarmId} (isolated worktrees preserved).`
+          : cleanupStatus === "failed"
+            ? `Stopped swarm ${snapshot.swarmId}, but ${remainingCount} worktree(s) could not be removed: ${cleanupErrors.join("; ")}`
+            : `Stopped swarm ${snapshot.swarmId} and cleaned up temporary worktrees.`;
       return {
         text,
-        structuredContent: { swarm: trimSnapshotForPayload(swarm) },
+        structuredContent: { swarm: trimSnapshotForPayload(snapshot) },
       };
     }
 
     if (name === "magpie_ui_merge_worktrees") {
-      const swarmId = String(args.swarmId || "").trim();
-      if (!swarmId) throw new Error("'swarmId' is required.");
-      const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, process.env);
-      return {
-        text: formatWorktreeMergeMarkdown(snapshot, mergeResult),
-        structuredContent: {
-          swarm: trimSnapshotForPayload(snapshot),
-          mergeResult,
-        },
-      };
+      const swarmId = this.#requireSwarmId(args.swarmId);
+      return this.#mergeSwarmWorktrees(swarmId);
     }
 
     if (name === "magpie_ui_start_swarm") {
-      const topAllowWrite = assertOptionalBoolean(args.allowWrite, "allowWrite") ?? false;
-      const topAllowShell = assertOptionalBoolean(args.allowShell, "allowShell") ?? false;
-      const workers = normalizeWorkerDefinitions(args.workers);
-      assertVerifyCommandAllowedForSwarm(topAllowShell, args.verifyCommand, workers);
-      const { swarmId, snapshot } = await startMagpieSwarm(
-        {
-          title: args.title,
-          workers,
-          model: args.model,
-          endpoint: args.endpoint,
-          inheritWorkspaceRules: args.inheritWorkspaceRules,
-          workspaceRoot: this.resolveEffectiveCwd(args.workspaceRoot),
-          allowWrite: topAllowWrite,
-          allowShell: topAllowShell,
-          isolatedWorktree: Boolean(args.isolatedWorktree),
-          autoMergeWorktrees: Boolean(args.autoMergeWorktrees),
-          verifyCommand: args.verifyCommand,
-          maxSteps: args.maxSteps,
-          maxBoardMessages: args.maxBoardMessages,
-          concurrency: args.concurrency,
-          background: true,
-          reasoningEffort: args.reasoningEffort,
-          serviceTier: args.serviceTier,
-          system: args.system,
-        },
-        process.env,
-      );
+      const { swarmId, snapshot } = await this.#startSwarm(args, {
+        background: true,
+        waitTimeoutSec: undefined,
+      });
       return {
         text: `Started background swarm ${swarmId}.`,
         structuredContent: { swarm: trimSnapshotForPayload(snapshot) },

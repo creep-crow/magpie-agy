@@ -329,10 +329,15 @@ html[data-surface="full"] .app-shell {
 .worker-name-btn:focus-visible,
 .worker-summary:focus-visible,
 .form-error-summary a:focus-visible,
+#board-scroll:focus-visible,
 input[type="checkbox"]:focus-visible {
   outline: 2px solid var(--ring);
   outline-offset: 2px;
   box-shadow: 0 0 0 2px var(--bg-1);
+}
+
+#board-scroll:focus-visible {
+  outline-offset: -2px;
 }
 
 @media (forced-colors: active) {
@@ -351,10 +356,15 @@ input[type="checkbox"]:focus-visible {
   .worker-name-btn:focus-visible,
   .worker-summary:focus-visible,
   .form-error-summary a:focus-visible,
+  #board-scroll:focus-visible,
   input[type="checkbox"]:focus-visible {
     outline: 2px solid Highlight;
     outline-offset: 2px;
     box-shadow: none;
+  }
+
+  #board-scroll:focus-visible {
+    outline-offset: -2px;
   }
 }
 
@@ -1677,15 +1687,25 @@ html[data-surface="inline"] .pane-board .pane-scroll {
 .form-error-summary ul {
   margin: 0;
   padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
 }
 
 .form-error-summary li {
-  margin: 2px 0;
+  margin: 0;
 }
 
 .form-error-summary a {
+  display: inline-flex;
+  align-items: center;
+  min-height: 24px;
+  min-width: 24px;
+  padding: 2px 4px;
+  line-height: 1.35;
   color: inherit;
   text-decoration: underline;
+  border-radius: var(--r-sm);
 }
 
 @media (max-width: 640px) {
@@ -3809,9 +3829,10 @@ function renderHeader() {
   }
 }
 
-function renderStopConfirmPanel() {
+function renderStopConfirmPanel(opts) {
   const panel = document.getElementById("stop-confirm-panel");
   if (!panel) return;
+  const o = opts || {};
   const sw = state.activeSwarm;
 
   const showStopConfirm = Boolean(sw && sw.status === "running" && state.stopConfirmOpen);
@@ -3820,11 +3841,26 @@ function renderStopConfirmPanel() {
   );
 
   if (!showStopConfirm && !showDiscardConfirm) {
+    const focusWasInside = Boolean(document.activeElement && panel.contains(document.activeElement));
     panel.classList.add("hidden");
     panel.classList.remove("confirm-danger");
     panel.innerHTML = "";
+    if (overlayState.activeId === "stop-confirm-panel") {
+      deactivateOverlay("stop-confirm-panel", {
+        restoreFocus: o.restoreFocus !== undefined ? Boolean(o.restoreFocus) : focusWasInside,
+      });
+    }
     return;
   }
+
+  const wasActive = overlayState.activeId === "stop-confirm-panel";
+  const prevFocusedAction =
+    wasActive &&
+    document.activeElement &&
+    panel.contains(document.activeElement) &&
+    typeof document.activeElement.getAttribute === "function"
+      ? document.activeElement.getAttribute("data-action")
+      : null;
 
   const workers = Array.isArray(sw.workers) ? sw.workers : [];
   const isolatedWorkers = workers.filter((w) => w && (w.isolatedWorktree || w.worktreePath));
@@ -3850,7 +3886,7 @@ function renderStopConfirmPanel() {
     panel.classList.remove("hidden");
     panel.classList.add("confirm-danger");
     panel.innerHTML =
-      '<div class="confirm-card" role="alertdialog" aria-labelledby="stop-confirm-heading">' +
+      '<div class="confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="stop-confirm-heading" tabindex="-1">' +
       '<h3 id="stop-confirm-heading" class="confirm-title">确认丢弃已保留的独立工作树？</h3>' +
       '<p class="confirm-desc">删除后以下临时 Git Worktree 及未合并改动将永久清除，无法恢复：</p>' +
       (wtItems ? '<ul class="confirm-list">' + wtItems + "</ul>" : "") +
@@ -3864,66 +3900,86 @@ function renderStopConfirmPanel() {
       (busy ? " disabled" : "") +
       ">取消</button>" +
       "</div></div>";
-    return;
+  } else {
+    const activeWorkers = workers.filter(
+      (w) => w && (w.status === "working" || w.status === "waiting" || w.status === "pending")
+    );
+    const activeSummary =
+      activeWorkers.length > 0
+        ? activeWorkers
+            .map((w) => "@" + escapeHtml(w.name) + "（" + escapeHtml(formatStatusLabel(w.status)) + "）")
+            .join("、")
+        : "无正在执行的 Worker";
+    const hasWt = hasPreservedWorktrees(sw);
+    const wtItems = hasWt
+      ? isolatedWorkers
+          .map((w) => {
+            const mods = Array.isArray(w.filesModified) ? w.filesModified.length : 0;
+            return (
+              "<li><strong>@" +
+              escapeHtml(w.name) +
+              "</strong>" +
+              (mods > 0 ? "（已改 " + mods + " 个文件）" : "") +
+              (w.worktreePath ? " — <code>" + escapeHtml(w.worktreePath) + "</code>" : "") +
+              "</li>"
+            );
+          })
+          .join("")
+      : "";
+
+    panel.classList.remove("hidden", "confirm-danger");
+    panel.innerHTML =
+      '<div class="confirm-card" role="alertdialog" aria-modal="true" aria-labelledby="stop-confirm-heading" tabindex="-1">' +
+      '<h3 id="stop-confirm-heading" class="confirm-title">确认停止蜂群？</h3>' +
+      '<p class="confirm-desc">当前活跃 Worker：' +
+      activeSummary +
+      "。" +
+      (hasWt
+        ? "默认操作会保留独立 Git Worktree 以便后续检查、合并或丢弃。"
+        : "停止后将中止正在运行的 Worker，您之后可以克隆为新蜂群继续。") +
+      "</p>" +
+      (wtItems ? '<ul class="confirm-list">' + wtItems + "</ul>" : "") +
+      '<div class="confirm-actions">' +
+      (hasWt
+        ? '<button type="button" class="btn btn-sm btn-primary" data-action="confirm-stop-keep"' +
+          (busy ? " disabled" : "") +
+          ">" +
+          (busy ? "正在停止..." : "停止并保留工作树") +
+          "</button>" +
+          '<button type="button" class="btn btn-sm btn-danger" data-action="confirm-stop-delete"' +
+          (busy ? " disabled" : "") +
+          ">停止并删除工作树</button>"
+        : '<button type="button" class="btn btn-sm btn-danger" data-action="confirm-stop-keep"' +
+          (busy ? " disabled" : "") +
+          ">" +
+          (busy ? "正在停止..." : "确认停止蜂群") +
+          "</button>") +
+      '<button type="button" class="btn btn-sm btn-ghost" data-action="cancel-stop-confirm"' +
+      (busy ? " disabled" : "") +
+      ">取消</button>" +
+      "</div></div>";
   }
 
-  const activeWorkers = workers.filter(
-    (w) => w && (w.status === "working" || w.status === "waiting" || w.status === "pending")
-  );
-  const activeSummary =
-    activeWorkers.length > 0
-      ? activeWorkers
-          .map((w) => "@" + escapeHtml(w.name) + "（" + escapeHtml(formatStatusLabel(w.status)) + "）")
-          .join("、")
-      : "无正在执行的 Worker";
-  const hasWt = hasPreservedWorktrees(sw);
-  const wtItems = hasWt
-    ? isolatedWorkers
-        .map((w) => {
-          const mods = Array.isArray(w.filesModified) ? w.filesModified.length : 0;
-          return (
-            "<li><strong>@" +
-            escapeHtml(w.name) +
-            "</strong>" +
-            (mods > 0 ? "（已改 " + mods + " 个文件）" : "") +
-            (w.worktreePath ? " — <code>" + escapeHtml(w.worktreePath) + "</code>" : "") +
-            "</li>"
-          );
-        })
-        .join("")
-    : "";
-
-  panel.classList.remove("hidden", "confirm-danger");
-  panel.innerHTML =
-    '<div class="confirm-card" role="alertdialog" aria-labelledby="stop-confirm-heading">' +
-    '<h3 id="stop-confirm-heading" class="confirm-title">确认停止蜂群？</h3>' +
-    '<p class="confirm-desc">当前活跃 Worker：' +
-    activeSummary +
-    "。" +
-    (hasWt
-      ? "默认操作会保留独立 Git Worktree 以便后续检查、合并或丢弃。"
-      : "停止后将中止正在运行的 Worker，您之后可以克隆为新蜂群继续。") +
-    "</p>" +
-    (wtItems ? '<ul class="confirm-list">' + wtItems + "</ul>" : "") +
-    '<div class="confirm-actions">' +
-    (hasWt
-      ? '<button type="button" class="btn btn-sm btn-primary" data-action="confirm-stop-keep"' +
-        (busy ? " disabled" : "") +
-        ">" +
-        (busy ? "正在停止..." : "停止并保留工作树") +
-        "</button>" +
-        '<button type="button" class="btn btn-sm btn-danger" data-action="confirm-stop-delete"' +
-        (busy ? " disabled" : "") +
-        ">停止并删除工作树</button>"
-      : '<button type="button" class="btn btn-sm btn-danger" data-action="confirm-stop-keep"' +
-        (busy ? " disabled" : "") +
-        ">" +
-        (busy ? "正在停止..." : "确认停止蜂群") +
-        "</button>") +
-    '<button type="button" class="btn btn-sm btn-ghost" data-action="cancel-stop-confirm"' +
-    (busy ? " disabled" : "") +
-    ">取消</button>" +
-    "</div></div>";
+  const dialogCard = panel.querySelector('[role="alertdialog"]');
+  if (wasActive) {
+    overlayState.dialogEl = dialogCard || panel;
+    if (dialogCard) dialogCard.setAttribute("aria-modal", "true");
+    if (prevFocusedAction) {
+      const sameBtn = panel.querySelector('[data-action="' + prevFocusedAction + '"]');
+      if (sameBtn && !sameBtn.disabled) {
+        sameBtn.focus({ preventScroll: true });
+        return;
+      }
+    }
+    if (!panel.contains(document.activeElement)) {
+      focusOverlayInitialControl(panel, dialogCard || panel);
+    }
+  } else {
+    activateOverlay("stop-confirm-panel", panel, {
+      dialogEl: dialogCard || panel,
+      triggerEl: o.triggerEl,
+    });
+  }
 }
 
 function renderMergeConflictBannerHtml(sw, mergeObj) {
@@ -5685,6 +5741,244 @@ function buildDrawerShellHtml() {
   );
 }
 
+const overlayState = {
+  activeId: null,
+  containerEl: null,
+  dialogEl: null,
+  triggerEl: null,
+  inertElements: [],
+};
+
+const OVERLAY_FOCUSABLE_SELECTOR =
+  'a[href], area[href], input:not([disabled]):not([type="hidden"]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), iframe, [tabindex]:not([tabindex="-1"]), [contenteditable="true"]';
+
+function isElementVisibleFocusable(el) {
+  if (!el || el.nodeType !== 1 || !el.isConnected || el.disabled) return false;
+  if (typeof el.closest === "function" && el.closest('.hidden, [hidden], [inert], [aria-hidden="true"]')) {
+    return false;
+  }
+  if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+    const style = window.getComputedStyle(el);
+    if (style && (style.display === "none" || style.visibility === "hidden")) return false;
+  }
+  return true;
+}
+
+function getOverlayFocusableElements(root) {
+  if (!root || typeof root.querySelectorAll !== "function") return [];
+  return Array.from(root.querySelectorAll(OVERLAY_FOCUSABLE_SELECTOR)).filter(isElementVisibleFocusable);
+}
+
+function setElementInert(el, value) {
+  if (!el || el.nodeType !== 1) return;
+  if (value) {
+    el.setAttribute("inert", "");
+    el.inert = true;
+  } else {
+    el.inert = false;
+    el.removeAttribute("inert");
+  }
+}
+
+function collectBackgroundSiblingsForOverlay(containerEl) {
+  const targets = [];
+  const seen = new Set();
+  const addTarget = (el) => {
+    if (!el || el.nodeType !== 1 || el === containerEl || seen.has(el)) return;
+    if (typeof el.contains === "function" && el.contains(containerEl)) return;
+    seen.add(el);
+    targets.push(el);
+  };
+
+  const mainEl = document.getElementById("main-content");
+  if (mainEl) {
+    const appShell = mainEl.parentNode;
+    if (appShell && appShell.children) {
+      for (const sibling of Array.from(appShell.children)) {
+        if (sibling !== mainEl) addTarget(sibling);
+      }
+    }
+    if (mainEl.children) {
+      for (const child of Array.from(mainEl.children)) {
+        if (child !== containerEl && !(typeof child.contains === "function" && child.contains(containerEl))) {
+          addTarget(child);
+        }
+      }
+    }
+  }
+  return targets;
+}
+
+function clearBackgroundInert() {
+  for (const el of overlayState.inertElements) {
+    setElementInert(el, false);
+  }
+  overlayState.inertElements = [];
+  const skipLink = document.querySelector(".skip-link");
+  if (skipLink) setElementInert(skipLink, false);
+  const topbar = document.querySelector("header.topbar");
+  if (topbar) setElementInert(topbar, false);
+  const mainEl = document.getElementById("main-content");
+  if (mainEl) {
+    setElementInert(mainEl, false);
+    if (mainEl.children) {
+      for (const child of Array.from(mainEl.children)) {
+        setElementInert(child, false);
+      }
+    }
+  }
+}
+
+function focusOverlayInitialControl(containerEl, dialogEl) {
+  const root = dialogEl || containerEl;
+  if (!root) return false;
+  if (focusFirstControl(root)) return true;
+  if (!root.hasAttribute("tabindex")) root.setAttribute("tabindex", "-1");
+  root.focus({ preventScroll: true });
+  return true;
+}
+
+function focusSafeFallback() {
+  const candidates = [
+    document.getElementById("btn-new-swarm"),
+    document.getElementById("swarm-select"),
+    document.getElementById("main-content"),
+  ];
+  for (const el of candidates) {
+    if (el && el.isConnected && !el.disabled && !(typeof el.closest === "function" && el.closest(".hidden, [hidden], [inert]"))) {
+      el.focus({ preventScroll: true });
+      return true;
+    }
+  }
+  return false;
+}
+
+function activateOverlay(id, containerEl, opts) {
+  if (!containerEl || containerEl.classList.contains("hidden")) return;
+  const o = opts || {};
+  if (overlayState.activeId && overlayState.activeId !== id) {
+    deactivateOverlay(overlayState.activeId, { restoreFocus: false });
+  }
+  const dialogEl = o.dialogEl || containerEl;
+  dialogEl.setAttribute("aria-modal", "true");
+
+  const recordedTrigger =
+    o.triggerEl ||
+    (document.activeElement &&
+    document.activeElement !== document.body &&
+    !containerEl.contains(document.activeElement)
+      ? document.activeElement
+      : null);
+
+  clearBackgroundInert();
+  const bgTargets = collectBackgroundSiblingsForOverlay(containerEl);
+  for (const el of bgTargets) {
+    setElementInert(el, true);
+  }
+
+  overlayState.activeId = id;
+  overlayState.containerEl = containerEl;
+  overlayState.dialogEl = dialogEl;
+  overlayState.triggerEl = recordedTrigger;
+  overlayState.inertElements = bgTargets;
+
+  focusOverlayInitialControl(containerEl, dialogEl);
+}
+
+function deactivateOverlay(id, opts) {
+  const o = opts || {};
+  if (id && overlayState.activeId && overlayState.activeId !== id) {
+    return;
+  }
+  const prevContainer = overlayState.containerEl;
+  const prevTrigger = overlayState.triggerEl;
+  const hadActive = Boolean(overlayState.activeId);
+  const focusWasInside = Boolean(
+    prevContainer && document.activeElement && prevContainer.contains(document.activeElement)
+  );
+
+  overlayState.activeId = null;
+  overlayState.containerEl = null;
+  overlayState.dialogEl = null;
+  overlayState.triggerEl = null;
+  clearBackgroundInert();
+
+  if (!hadActive) return;
+
+  if (o.restoreFocus) {
+    if (isElementVisibleFocusable(prevTrigger)) {
+      prevTrigger.focus({ preventScroll: true });
+      return;
+    }
+    focusSafeFallback();
+    return;
+  }
+
+  if (focusWasInside || (prevContainer && document.activeElement === document.body)) {
+    focusSafeFallback();
+  }
+}
+
+function handleOverlayKeydown(ev) {
+  if (!overlayState.activeId) return;
+  const containerEl = overlayState.containerEl;
+  if (!containerEl || !containerEl.isConnected || containerEl.classList.contains("hidden")) {
+    deactivateOverlay(overlayState.activeId, { restoreFocus: false });
+    return;
+  }
+
+  if (ev.key === "Escape") {
+    if (overlayState.activeId === "launcher-drawer") {
+      ev.preventDefault();
+      closeLauncherDrawer({ restoreFocus: true });
+      return;
+    }
+    if (overlayState.activeId === "stop-confirm-panel") {
+      ev.preventDefault();
+      if (state.busyAction === "stop") return;
+      closeStopConfirmPanel({ restoreFocus: true });
+      return;
+    }
+    return;
+  }
+
+  if (ev.key === "Tab") {
+    const focusables = getOverlayFocusableElements(containerEl);
+    if (focusables.length === 0) {
+      ev.preventDefault();
+      const target = overlayState.dialogEl || containerEl;
+      if (!target.hasAttribute("tabindex")) target.setAttribute("tabindex", "-1");
+      target.focus({ preventScroll: true });
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement;
+    if (!containerEl.contains(active)) {
+      ev.preventDefault();
+      (ev.shiftKey ? last : first).focus({ preventScroll: true });
+      return;
+    }
+    if (ev.shiftKey) {
+      if (active === first || active === containerEl || active === overlayState.dialogEl) {
+        ev.preventDefault();
+        last.focus({ preventScroll: true });
+      }
+    } else if (active === last) {
+      ev.preventDefault();
+      first.focus({ preventScroll: true });
+    }
+  }
+}
+
+function closeStopConfirmPanel(opts) {
+  const restoreFocus = opts ? opts.restoreFocus !== false : true;
+  state.stopConfirmOpen = false;
+  state.discardConfirmOpen = false;
+  renderHeader();
+  renderStopConfirmPanel({ restoreFocus });
+}
+
 function renderLauncherPanels(opts) {
   const o = opts || {};
   const drawer = document.getElementById("launcher-drawer");
@@ -5698,6 +5992,8 @@ function renderLauncherPanels(opts) {
       } else {
         patchLaunchForm(existingForm, "drawer", o);
       }
+    } else if (overlayState.activeId === "launcher-drawer") {
+      deactivateOverlay("launcher-drawer", { restoreFocus: Boolean(o.restoreFocus) });
     }
   }
 
@@ -5728,16 +6024,21 @@ function focusFirstControl(root) {
   return false;
 }
 
-function openLauncherDrawer() {
+function openLauncherDrawer(triggerEl) {
+  if (state.stopConfirmOpen || state.discardConfirmOpen) {
+    state.stopConfirmOpen = false;
+    state.discardConfirmOpen = false;
+    renderStopConfirmPanel({ restoreFocus: false });
+  }
   state.drawerOpen = true;
   renderHeader();
   renderLauncherPanels({ syncTopFields: true, syncWorkers: true, forceSyncValues: true });
   const drawer = document.getElementById("launcher-drawer");
   if (drawer && !drawer.classList.contains("hidden")) {
-    if (!focusFirstControl(drawer)) {
-      if (!drawer.hasAttribute("tabindex")) drawer.setAttribute("tabindex", "-1");
-      drawer.focus({ preventScroll: true });
-    }
+    activateOverlay("launcher-drawer", drawer, {
+      dialogEl: drawer,
+      triggerEl: triggerEl || document.getElementById("btn-new-swarm"),
+    });
   }
 }
 
@@ -5745,10 +6046,9 @@ function closeLauncherDrawer(opts) {
   const restoreFocus = Boolean(opts && opts.restoreFocus);
   state.drawerOpen = false;
   renderHeader();
-  renderLauncherPanels();
-  if (restoreFocus) {
-    const newBtn = document.getElementById("btn-new-swarm");
-    if (newBtn) newBtn.focus();
+  renderLauncherPanels({ restoreFocus });
+  if (overlayState.activeId === "launcher-drawer") {
+    deactivateOverlay("launcher-drawer", { restoreFocus });
   }
 }
 
@@ -5968,7 +6268,7 @@ function renderAll() {
     renderBoardFeed();
     renderComposer();
   }
-  if (state.drawerOpen) {
+  if (state.drawerOpen && state.activeSwarm) {
     const drawer = document.getElementById("launcher-drawer");
     if (drawer) {
       if (!drawer.querySelector(".launch-form")) {
@@ -5976,6 +6276,14 @@ function renderAll() {
       } else {
         syncLaunchFormDynamicHints(drawer, "drawer");
       }
+    }
+  } else {
+    const drawer = document.getElementById("launcher-drawer");
+    if (drawer && !drawer.classList.contains("hidden")) {
+      drawer.classList.add("hidden");
+    }
+    if (overlayState.activeId === "launcher-drawer") {
+      deactivateOverlay("launcher-drawer", { restoreFocus: false });
     }
   }
 }
@@ -6006,10 +6314,15 @@ function wireEvents() {
   if (stopBtn) {
     stopBtn.addEventListener("click", () => {
       if (!state.activeSwarm || state.activeSwarm.status !== "running") return;
+      if (state.stopConfirmOpen) {
+        closeStopConfirmPanel({ restoreFocus: true });
+        return;
+      }
+      if (state.drawerOpen) closeLauncherDrawer({ restoreFocus: false });
       state.discardConfirmOpen = false;
-      state.stopConfirmOpen = !state.stopConfirmOpen;
+      state.stopConfirmOpen = true;
       renderHeader();
-      renderStopConfirmPanel();
+      renderStopConfirmPanel({ triggerEl: stopBtn });
     });
   }
 
@@ -6026,10 +6339,15 @@ function wireEvents() {
       ) {
         return;
       }
+      if (state.discardConfirmOpen) {
+        closeStopConfirmPanel({ restoreFocus: true });
+        return;
+      }
+      if (state.drawerOpen) closeLauncherDrawer({ restoreFocus: false });
       state.stopConfirmOpen = false;
-      state.discardConfirmOpen = !state.discardConfirmOpen;
+      state.discardConfirmOpen = true;
       renderHeader();
-      renderStopConfirmPanel();
+      renderStopConfirmPanel({ triggerEl: discardBtn });
     });
   }
 
@@ -6053,17 +6371,12 @@ function wireEvents() {
       if (state.drawerOpen) {
         closeLauncherDrawer({ restoreFocus: true });
       } else {
-        openLauncherDrawer();
+        openLauncherDrawer(newBtn);
       }
     });
   }
 
-  document.addEventListener("keydown", (ev) => {
-    if (ev.key === "Escape" && state.drawerOpen && state.activeSwarm) {
-      ev.preventDefault();
-      closeLauncherDrawer({ restoreFocus: true });
-    }
-  });
+  document.addEventListener("keydown", handleOverlayKeydown);
 
   const filterWorker = document.getElementById("filter-worker");
   if (filterWorker) {
@@ -6162,22 +6475,16 @@ function wireEvents() {
       ) {
         return;
       }
+      if (state.drawerOpen) closeLauncherDrawer({ restoreFocus: false });
       state.stopConfirmOpen = false;
       state.discardConfirmOpen = true;
       renderHeader();
-      renderStopConfirmPanel();
-      const confirmPanel = document.getElementById("stop-confirm-panel");
-      if (confirmPanel) {
-        focusFirstControl(confirmPanel);
-      }
+      renderStopConfirmPanel({ triggerEl: btn });
       return;
     }
 
     if (action === "cancel-stop-confirm") {
-      state.stopConfirmOpen = false;
-      state.discardConfirmOpen = false;
-      renderHeader();
-      renderStopConfirmPanel();
+      closeStopConfirmPanel({ restoreFocus: true });
       return;
     }
 
@@ -6521,7 +6828,7 @@ function buildHtmlDocument(cssText, bundledJs) {
       <div id="alerts-polite" role="status" aria-live="polite" aria-atomic="false"></div>
     </div>
     <div id="stop-confirm-panel" class="confirm-panel hidden"></div>
-    <div id="launcher-drawer" class="drawer-panel hidden" role="dialog" aria-modal="false" aria-labelledby="launcher-drawer-title"></div>
+    <div id="launcher-drawer" class="drawer-panel hidden" role="dialog" aria-modal="true" aria-labelledby="launcher-drawer-title"></div>
 
     <div id="idle-view" class="idle-wrap">
       <div class="idle-grid">
@@ -6564,7 +6871,7 @@ function buildHtmlDocument(cssText, bundledJs) {
             自动滚动
           </label>
         </div>
-        <div id="board-scroll" class="pane-scroll">
+        <div id="board-scroll" class="pane-scroll" tabindex="0" role="region" aria-labelledby="board-heading">
           <div id="board-feed" class="board-list" role="log" aria-live="polite" aria-relevant="additions text" aria-label="留言板消息流"></div>
         </div>
         <div id="composer-bar" class="composer">

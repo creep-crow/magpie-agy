@@ -4,21 +4,16 @@ import { StringDecoder } from "node:string_decoder";
 import { validateGatewayUrl } from "./config.mjs";
 import { mergeStreamUsage, normalizeChatUsage } from "./usage-accounting.mjs";
 
-const httpAgent = new http.Agent({
+const AGENT_POOL_OPTIONS = {
   keepAlive: true,
   keepAliveMsecs: 60_000,
   maxSockets: 32,
   maxFreeSockets: 16,
   scheduling: "lifo",
-});
+};
 
-const httpsAgent = new https.Agent({
-  keepAlive: true,
-  keepAliveMsecs: 60_000,
-  maxSockets: 32,
-  maxFreeSockets: 16,
-  scheduling: "lifo",
-});
+const httpAgent = new http.Agent(AGENT_POOL_OPTIONS);
+const httpsAgent = new https.Agent(AGENT_POOL_OPTIONS);
 
 function pickTransport(parsedUrl) {
   return parsedUrl.protocol === "https:" ? { mod: https, agent: httpsAgent } : { mod: http, agent: httpAgent };
@@ -57,50 +52,120 @@ function makeAbortError(signal) {
   return err;
 }
 
-/**
- * Fast pooled HTTP/HTTPS JSON request with TCP_NODELAY and keep-alive reuse.
- */
-export function requestJson(rawUrl, options = {}) {
+function prepareGatewayRequest(
+  rawUrl,
+  options,
+  { defaultMethod, defaultAccept, allowBufferBody = false, fallbackFalsyContentType = false },
+) {
   let parsedUrl;
   try {
     parsedUrl = validateGatewayUrl(rawUrl, options.env || process.env);
   } catch (err) {
-    return Promise.reject(err);
+    return { error: err };
   }
   const signal = options.signal || null;
   if (signal?.aborted) {
-    return Promise.reject(makeAbortError(signal));
+    return { error: makeAbortError(signal) };
   }
   const { mod, agent } = pickTransport(parsedUrl);
-  const method = options.method || "GET";
+  const method = options.method || defaultMethod;
   const payloadBuf =
     options.body !== undefined
-      ? Buffer.from(typeof options.body === "string" ? options.body : JSON.stringify(options.body), "utf8")
+      ? allowBufferBody && Buffer.isBuffer(options.body)
+        ? options.body
+        : Buffer.from(typeof options.body === "string" ? options.body : JSON.stringify(options.body), "utf8")
       : null;
-  const timeoutMs = options.timeoutMs || 30_000;
 
-  const headers = {
-    Accept: "application/json",
-    Connection: "keep-alive",
-    ...(options.headers || {}),
-  };
-  if (payloadBuf) {
+  const headers = fallbackFalsyContentType
+    ? {
+        Accept: defaultAccept,
+        Connection: "keep-alive",
+        ...(options.headers || {}),
+      }
+    : {
+        Accept: defaultAccept,
+        Connection: "keep-alive",
+        ...(payloadBuf ? { "Content-Type": "application/json" } : {}),
+        ...(options.headers || {}),
+        ...(payloadBuf ? { "Content-Length": payloadBuf.length } : {}),
+      };
+  if (fallbackFalsyContentType && payloadBuf) {
     headers["Content-Type"] = headers["Content-Type"] || "application/json";
     headers["Content-Length"] = payloadBuf.length;
   }
 
+  return { parsedUrl, signal, mod, agent, method, payloadBuf, headers };
+}
+
+function normalizeTransportError(err, signal, receivedAnyPayload) {
+  if (err?.name === "AbortError" || signal?.aborted) {
+    const abortErr = err?.name === "AbortError" ? err : makeAbortError(signal);
+    abortErr.retryable = false;
+    abortErr.receivedAnyPayload = receivedAnyPayload;
+    return abortErr;
+  }
+  err.retryable = !receivedAnyPayload;
+  err.receivedAnyPayload = receivedAnyPayload;
+  return err;
+}
+
+function bindAbortSignal(signal, { req, getActiveRes, getReceivedAnyPayload, onAbortError }) {
+  if (!signal) {
+    return () => {};
+  }
+  let attached = false;
+  const onAbort = () => {
+    attached = false;
+    const err = makeAbortError(signal);
+    err.receivedAnyPayload = getReceivedAnyPayload();
+    onAbortError(err);
+    const activeRes = getActiveRes();
+    if (activeRes && !activeRes.destroyed) {
+      activeRes.destroy();
+    }
+    if (!req.destroyed) {
+      req.destroy();
+    }
+  };
+  if (signal.aborted) {
+    onAbort();
+    return () => {};
+  }
+  attached = true;
+  signal.addEventListener("abort", onAbort, { once: true });
+  return () => {
+    if (attached) {
+      attached = false;
+      signal.removeEventListener("abort", onAbort);
+    }
+  };
+}
+
+/**
+ * Fast pooled HTTP/HTTPS JSON request with TCP_NODELAY and keep-alive reuse.
+ */
+export function requestJson(rawUrl, options = {}) {
+  const prepared = prepareGatewayRequest(rawUrl, options, {
+    defaultMethod: "GET",
+    defaultAccept: "application/json",
+    allowBufferBody: false,
+    fallbackFalsyContentType: true,
+  });
+  if (prepared.error) {
+    return Promise.reject(prepared.error);
+  }
+  const { parsedUrl, signal, mod, agent, method, payloadBuf, headers } = prepared;
+  const timeoutMs = options.timeoutMs || 30_000;
+
   return new Promise((resolve, reject) => {
     let settled = false;
     let activeRes = null;
-    let onAbort = null;
+    let detachAbort = () => {};
     let timer = null;
 
     const cleanup = () => {
       clearTimeout(timer);
-      if (signal && onAbort) {
-        signal.removeEventListener("abort", onAbort);
-        onAbort = null;
-      }
+      detachAbort();
     };
 
     const finishErr = (err) => {
@@ -133,18 +198,7 @@ export function requestJson(rawUrl, options = {}) {
     });
 
     req.on("socket", tuneSocket);
-    req.on("error", (err) => {
-      if (err?.name === "AbortError" || signal?.aborted) {
-        const abortErr = err?.name === "AbortError" ? err : makeAbortError(signal);
-        abortErr.retryable = false;
-        abortErr.receivedAnyPayload = false;
-        finishErr(abortErr);
-        return;
-      }
-      err.retryable = true;
-      err.receivedAnyPayload = false;
-      finishErr(err);
-    });
+    req.on("error", (err) => finishErr(normalizeTransportError(err, signal, false)));
 
     timer = setTimeout(() => {
       const err = new Error(`Request timed out after ${timeoutMs}ms (${rawUrl})`);
@@ -155,23 +209,13 @@ export function requestJson(rawUrl, options = {}) {
     }, timeoutMs);
     timer.unref?.();
 
-    if (signal) {
-      onAbort = () => {
-        const err = makeAbortError(signal);
-        finishErr(err);
-        if (activeRes && !activeRes.destroyed) {
-          activeRes.destroy();
-        }
-        if (!req.destroyed) {
-          req.destroy();
-        }
-      };
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
+    detachAbort = bindAbortSignal(signal, {
+      req,
+      getActiveRes: () => activeRes,
+      getReceivedAnyPayload: () => false,
+      onAbortError: finishErr,
+    });
+    if (settled) return;
 
     if (payloadBuf) req.write(payloadBuf);
     req.end();
@@ -184,37 +228,20 @@ export function requestJson(rawUrl, options = {}) {
  * if an upstream ignores `stream: true` and responds with `application/json`.
  */
 export function streamSseRequest(rawUrl, options = {}) {
-  let parsedUrl;
-  try {
-    parsedUrl = validateGatewayUrl(rawUrl, options.env || process.env);
-  } catch (err) {
-    return Promise.reject(err);
+  const prepared = prepareGatewayRequest(rawUrl, options, {
+    defaultMethod: "POST",
+    defaultAccept: "text/event-stream, application/json",
+    allowBufferBody: true,
+    fallbackFalsyContentType: false,
+  });
+  if (prepared.error) {
+    return Promise.reject(prepared.error);
   }
-  const signal = options.signal || null;
-  if (signal?.aborted) {
-    return Promise.reject(makeAbortError(signal));
-  }
-  const { mod, agent } = pickTransport(parsedUrl);
-  const method = options.method || "POST";
+  const { parsedUrl, signal, mod, agent, method, payloadBuf, headers } = prepared;
   const startedAt = options.startedAt || Date.now();
   const timeoutMs = options.timeoutMs || 180_000;
   const firstByteTimeoutMs = Math.min(timeoutMs, options.firstByteTimeoutMs || 60_000);
   const onEvent = typeof options.onEvent === "function" ? options.onEvent : null;
-
-  const payloadBuf =
-    options.body !== undefined
-      ? Buffer.isBuffer(options.body)
-        ? options.body
-        : Buffer.from(typeof options.body === "string" ? options.body : JSON.stringify(options.body), "utf8")
-      : null;
-
-  const headers = {
-    Accept: "text/event-stream, application/json",
-    Connection: "keep-alive",
-    ...(payloadBuf ? { "Content-Type": "application/json" } : {}),
-    ...(options.headers || {}),
-    ...(payloadBuf ? { "Content-Length": payloadBuf.length } : {}),
-  };
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -223,17 +250,14 @@ export function streamSseRequest(rawUrl, options = {}) {
     let firstByteAt = null;
     let firstContentAt = null;
     let activeRes = null;
-    let onAbort = null;
+    let detachAbort = () => {};
     let firstByteTimer = null;
     let overallTimer = null;
 
     const cleanup = () => {
       clearTimeout(overallTimer);
       clearTimeout(firstByteTimer);
-      if (signal && onAbort) {
-        signal.removeEventListener("abort", onAbort);
-        onAbort = null;
-      }
+      detachAbort();
     };
 
     const markFirstContent = () => {
@@ -298,18 +322,7 @@ export function streamSseRequest(rawUrl, options = {}) {
             reject(new Error(`Invalid JSON completion from ${rawUrl}: ${parseErr.message}`));
           }
         });
-        res.on("error", (err) => {
-          if (err?.name === "AbortError" || signal?.aborted) {
-            const abortErr = err?.name === "AbortError" ? err : makeAbortError(signal);
-            abortErr.retryable = false;
-            abortErr.receivedAnyPayload = receivedAnyBytes;
-            finishErr(abortErr);
-            return;
-          }
-          err.retryable = !receivedAnyBytes;
-          err.receivedAnyPayload = receivedAnyBytes;
-          finishErr(err);
-        });
+        res.on("error", (err) => finishErr(normalizeTransportError(err, signal, receivedAnyBytes)));
         return;
       }
 
@@ -433,33 +446,11 @@ export function streamSseRequest(rawUrl, options = {}) {
         });
       });
 
-      res.on("error", (err) => {
-        if (err?.name === "AbortError" || signal?.aborted) {
-          const abortErr = err?.name === "AbortError" ? err : makeAbortError(signal);
-          abortErr.retryable = false;
-          abortErr.receivedAnyPayload = streamedContent;
-          finishErr(abortErr);
-          return;
-        }
-        err.retryable = !streamedContent;
-        err.receivedAnyPayload = streamedContent;
-        finishErr(err);
-      });
+      res.on("error", (err) => finishErr(normalizeTransportError(err, signal, streamedContent)));
     });
 
     req.on("socket", tuneSocket);
-    req.on("error", (err) => {
-      if (err?.name === "AbortError" || signal?.aborted) {
-        const abortErr = err?.name === "AbortError" ? err : makeAbortError(signal);
-        abortErr.retryable = false;
-        abortErr.receivedAnyPayload = streamedContent;
-        finishErr(abortErr);
-        return;
-      }
-      err.retryable = !streamedContent;
-      err.receivedAnyPayload = streamedContent;
-      finishErr(err);
-    });
+    req.on("error", (err) => finishErr(normalizeTransportError(err, signal, streamedContent)));
 
     firstByteTimer = setTimeout(() => {
       if (!receivedAnyBytes) {
@@ -481,24 +472,13 @@ export function streamSseRequest(rawUrl, options = {}) {
     }, timeoutMs);
     overallTimer.unref?.();
 
-    if (signal) {
-      onAbort = () => {
-        const err = makeAbortError(signal);
-        err.receivedAnyPayload = streamedContent;
-        finishErr(err);
-        if (activeRes && !activeRes.destroyed) {
-          activeRes.destroy();
-        }
-        if (!req.destroyed) {
-          req.destroy();
-        }
-      };
-      if (signal.aborted) {
-        onAbort();
-        return;
-      }
-      signal.addEventListener("abort", onAbort, { once: true });
-    }
+    detachAbort = bindAbortSignal(signal, {
+      req,
+      getActiveRes: () => activeRes,
+      getReceivedAnyPayload: () => streamedContent,
+      onAbortError: finishErr,
+    });
+    if (settled) return;
 
     if (payloadBuf) req.write(payloadBuf);
     req.end();

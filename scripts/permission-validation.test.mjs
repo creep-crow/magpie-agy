@@ -140,7 +140,7 @@ test("createMagpieAgentActor preserves default and priorSession inheritance when
     assert.strictEqual(inheritedTrueActor.allowWrite, true);
     assert.strictEqual(inheritedTrueActor.allowShell, true);
 
-    // Resumed actor with priorSession allowShell=false rejects verifyCommand when allowShell is omitted
+    // Resumed actor with priorSession allowShell=false and empty allowedCommands rejects verifyCommand when allowShell is omitted
     await assert.rejects(
       () =>
         createMagpieAgentActor(
@@ -152,6 +152,21 @@ test("createMagpieAgentActor preserves default and priorSession inheritance when
           env,
         ),
       /'verifyCommand' requires 'allowShell: true'/i,
+    );
+
+    // Resumed actor with priorSession allowShell=true rejects verifyCommand explicitly denied by deniedCommands
+    await assert.rejects(
+      () =>
+        createMagpieAgentActor(
+          {
+            ...baseParams,
+            priorSession: { allowWrite: false, allowShell: true, workspaceRoot: tmpDir, messages: [] },
+            deniedCommands: ["echo"],
+            verifyCommand: "echo nope",
+          },
+          env,
+        ),
+      /blocked by shell policy/i,
     );
 
     // Resumed actor with explicit boolean overrides priorSession
@@ -344,7 +359,7 @@ test("MCP entry points reject non-boolean allowShell/allowWrite at top-level, wo
   });
 });
 
-test("startMagpieSwarm preserves worker permission inheritance when omitted and enforces verifyCommand before task creation", async () => {
+test("startMagpieSwarm preserves worker permission inheritance, enforces verifyCommand policy, and validates allowedCommands/deniedCommands", async () => {
   await withIsolatedDataDir(async ({ tmpDir, env }) => {
     // Omitted worker.allowShell inherits top-level allowShell=false (default when omitted) -> rejects worker verifyCommand
     await assert.rejects(
@@ -386,6 +401,56 @@ test("startMagpieSwarm preserves worker permission inheritance when omitted and 
         ),
       /'verifyCommand' requires 'allowShell: true'/i,
     );
+
+    // Explicitly denied verifyCommand is rejected even when allowShell=true
+    await assert.rejects(
+      () =>
+        startMagpieSwarm(
+          {
+            workspaceRoot: tmpDir,
+            allowShell: true,
+            deniedCommands: ["echo"],
+            verifyCommand: "echo nope",
+            workers: [{ name: "w1", task: "Inspect" }],
+          },
+          env,
+        ),
+      /blocked by shell policy/i,
+    );
+
+    for (const field of ["allowedCommands", "deniedCommands"]) {
+      for (const bad of ["npm test", 123, null, {}, [123]]) {
+        await assert.rejects(
+          () =>
+            startMagpieSwarm(
+              {
+                workspaceRoot: tmpDir,
+                [field]: bad,
+                workers: [{ name: "w1", task: "Inspect" }],
+              },
+              env,
+            ),
+          (err) => err instanceof Error && new RegExp(`'${field}`, "i").test(err.message),
+          `startMagpieSwarm must reject invalid top-level ${field}`,
+        );
+
+        await assert.rejects(
+          () =>
+            startMagpieSwarm(
+              {
+                workspaceRoot: tmpDir,
+                workers: [{ name: "w-bad-policy", task: "Inspect", [field]: bad }],
+              },
+              env,
+            ),
+          (err) =>
+            err instanceof Error &&
+            /Worker "w-bad-policy"/i.test(err.message) &&
+            new RegExp(`'${field}`, "i").test(err.message),
+          `startMagpieSwarm must reject invalid worker-level ${field}`,
+        );
+      }
+    }
 
     assert.deepEqual(await listMagpieSwarms(env), [], "No swarms should be created on validation failure");
   });

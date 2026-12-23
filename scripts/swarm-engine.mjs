@@ -12,6 +12,7 @@ import {
 import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
 import { fetchMagpieModels, resolveModelSelection } from "./magpie-client.mjs";
 import { createMetadataIndex, writeJsonAtomic } from "./metadata-index.mjs";
+import { assertOptionalCommandList, assertVerifyCommandAllowed, resolveShellPolicy } from "./shell-policy.mjs";
 import {
   aggregateUsageSummaries,
   assertOptionalMaxBudgetUsd,
@@ -1086,6 +1087,8 @@ function buildWorkerSnapshots(runtime) {
     verifyCommand: w.verifyCommand || "",
     allowWrite: Boolean(w.allowWrite),
     allowShell: Boolean(w.allowShell),
+    allowedCommands: [...(w.allowedCommands || [])],
+    deniedCommands: [...(w.deniedCommands || [])],
     protocolsUsed: [...(w.protocolsUsed || [])],
     dependsOn: [...w.dependsOn],
     phase: w.phase,
@@ -1160,6 +1163,8 @@ function buildSnapshot(runtime) {
     ownerPid: isRunning ? (runtime.ownerPid ?? process.pid) : null,
     ownerStartedAt: isRunning ? (runtime.ownerStartedAt ?? runtime.createdAt) : null,
     workspaceRoot: runtime.workspaceRoot,
+    allowedCommands: [...(runtime.allowedCommands || [])],
+    deniedCommands: [...(runtime.deniedCommands || [])],
     createdAt: runtime.createdAt,
     updatedAt: runtime.updatedAt,
     wallTimeMs,
@@ -2318,6 +2323,8 @@ async function executeWorkerJob(runtime, worker, reason) {
           seedFiles: worker.seedFiles,
           allowWrite: worker.allowWrite,
           allowShell: worker.allowShell,
+          allowedCommands: worker.allowedCommands,
+          deniedCommands: worker.deniedCommands,
           verifyCommand: worker.verifyCommand,
           maxSteps: worker.maxSteps,
           reasoningEffort: worker.reasoningEffort,
@@ -2406,8 +2413,10 @@ async function executeWorkerJob(runtime, worker, reason) {
         const nextMentionRaw = typeof args.nextMention === "string" ? args.nextMention.trim() : "";
 
         // Run verifyCommand if configured and dirty or not yet passing
+        const workerCanRunShell =
+          worker.allowShell || (Array.isArray(worker.allowedCommands) && worker.allowedCommands.length > 0);
         if (
-          worker.allowShell &&
+          workerCanRunShell &&
           worker.verifyCommand &&
           (ctx.tracker.dirtySinceVerify || !ctx.tracker.verifyResult || ctx.tracker.verifyResult.exitCode !== 0)
         ) {
@@ -3136,13 +3145,21 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
 
   const topAllowWrite = assertOptionalBoolean(params.allowWrite, "allowWrite") ?? false;
   const topAllowShell = assertOptionalBoolean(params.allowShell, "allowShell") ?? false;
+  const topAllowedCommands = assertOptionalCommandList(params.allowedCommands, "allowedCommands");
+  const topDeniedCommands = assertOptionalCommandList(params.deniedCommands, "deniedCommands");
   const topMaxBudgetUsd = assertOptionalMaxBudgetUsd(params.maxBudgetUsd, "maxBudgetUsd") ?? null;
   const topVerifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
-  if (topVerifyCommand && !topAllowShell) {
-    throw new Error("'verifyCommand' requires 'allowShell: true'.");
-  }
 
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
+  const topShellPolicy = resolveShellPolicy({
+    allowShell: topAllowShell,
+    allowedCommands: topAllowedCommands,
+    deniedCommands: topDeniedCommands,
+    config: cfg,
+  });
+  if (topVerifyCommand) {
+    assertVerifyCommandAllowed(topVerifyCommand, topShellPolicy);
+  }
   const workspaceRoot = canonicalizeExistingPath(params.workspaceRoot || process.cwd());
   const background = Boolean(params.background);
   const waitTimeoutSec = Math.max(1, Math.min(3600, Number(params.waitTimeoutSec) || DEFAULT_WAIT_TIMEOUT_SEC));
@@ -3181,19 +3198,31 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
 
     const specAllowWrite = assertOptionalBoolean(spec?.allowWrite, "allowWrite", `Worker "${rawName}"`);
     const specAllowShell = assertOptionalBoolean(spec?.allowShell, "allowShell", `Worker "${rawName}"`);
+    const specAllowedCommands = assertOptionalCommandList(
+      spec?.allowedCommands,
+      "allowedCommands",
+      `Worker "${rawName}"`,
+    );
+    const specDeniedCommands = assertOptionalCommandList(spec?.deniedCommands, "deniedCommands", `Worker "${rawName}"`);
     const workerMaxBudgetUsd =
       assertOptionalMaxBudgetUsd(spec?.maxBudgetUsd, "maxBudgetUsd", `Worker "${rawName}"`) ?? null;
     const workerAllowWrite = specAllowWrite !== undefined ? specAllowWrite : topAllowWrite;
     const workerAllowShell = specAllowShell !== undefined ? specAllowShell : topAllowShell;
+    const workerShellPolicy = resolveShellPolicy({
+      allowShell: workerAllowShell,
+      allowedCommands: specAllowedCommands !== undefined ? specAllowedCommands : topShellPolicy.allowedCommands,
+      deniedCommands: specDeniedCommands !== undefined ? specDeniedCommands : topShellPolicy.deniedCommands,
+      config: cfg,
+    });
     const rawVerifyCommand =
       spec?.verifyCommand !== undefined
         ? spec.verifyCommand
-        : workerAllowWrite && workerAllowShell
+        : workerAllowWrite && workerShellPolicy.canRunCommand
           ? topVerifyCommand
           : "";
     const verifyCommand = typeof rawVerifyCommand === "string" ? rawVerifyCommand.trim() : "";
-    if (verifyCommand && !workerAllowShell) {
-      throw new Error(`Worker "${rawName}" specifies 'verifyCommand' but 'allowShell' is false.`);
+    if (verifyCommand) {
+      assertVerifyCommandAllowed(verifyCommand, workerShellPolicy, `Worker "${rawName}"`);
     }
 
     return {
@@ -3209,6 +3238,8 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       customWorkspaceRoot: spec?.workspaceRoot ? canonicalizeExistingPath(spec.workspaceRoot) : null,
       allowWrite: workerAllowWrite,
       allowShell: workerAllowShell,
+      allowedCommands: [...workerShellPolicy.allowedCommands],
+      deniedCommands: [...workerShellPolicy.deniedCommands],
       isolatedWorktree: Boolean(
         spec?.isolatedWorktree !== undefined
           ? spec.isolatedWorktree
@@ -3309,6 +3340,8 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     ownerPid: process.pid,
     ownerStartedAt: nowIso,
     workspaceRoot,
+    allowedCommands: [...topShellPolicy.allowedCommands],
+    deniedCommands: [...topShellPolicy.deniedCommands],
     dataDir: cfg.dataDir,
     filePath: getSwarmFilePath(swarmId, env),
     env,

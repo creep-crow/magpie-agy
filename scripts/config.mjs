@@ -2,6 +2,9 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { readJsonFileWithRecoverySync, updateJsonFileLocked } from "./json-store.mjs";
+import { assertOptionalCommandList, DEFAULT_DENIED_COMMANDS } from "./shell-policy.mjs";
+
+export { DEFAULT_DENIED_COMMANDS };
 
 export const DEFAULT_TOS_BLOCKED_PROVIDERS = ["agy", "antigravity", "google-antigravity", "gemini-cli-agy"];
 
@@ -32,6 +35,8 @@ export const DEFAULT_CONFIG = {
   maxSessionHistoryBytes: 256 * 1024,
   maxAgentHistoryBytes: 512 * 1024,
   tosBlockedProviders: DEFAULT_TOS_BLOCKED_PROVIDERS,
+  allowedCommands: [],
+  deniedCommands: [...DEFAULT_DENIED_COMMANDS],
   aliases: DEFAULT_ALIASES,
 };
 
@@ -341,6 +346,34 @@ export function resolveRuntimeConfig(overrides = {}, env = process.env) {
     1024,
   );
 
+  const parseEnvCommandList = (envVal) => {
+    if (envVal === undefined) return undefined;
+    const raw = String(envVal).trim();
+    if (!raw) return [];
+    return raw
+      .split(/[\r\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  };
+
+  const allowedCommands =
+    overrides.allowedCommands !== undefined
+      ? assertOptionalCommandList(overrides.allowedCommands, "allowedCommands")
+      : env.MAGPIE_ALLOWED_COMMANDS !== undefined
+        ? parseEnvCommandList(env.MAGPIE_ALLOWED_COMMANDS)
+        : Array.isArray(stored.allowedCommands)
+          ? assertOptionalCommandList(stored.allowedCommands, "allowedCommands")
+          : [...DEFAULT_CONFIG.allowedCommands];
+
+  const deniedCommands =
+    overrides.deniedCommands !== undefined
+      ? assertOptionalCommandList(overrides.deniedCommands, "deniedCommands")
+      : env.MAGPIE_DENIED_COMMANDS !== undefined
+        ? parseEnvCommandList(env.MAGPIE_DENIED_COMMANDS)
+        : Array.isArray(stored.deniedCommands)
+          ? assertOptionalCommandList(stored.deniedCommands, "deniedCommands")
+          : [...DEFAULT_CONFIG.deniedCommands];
+
   return {
     baseUrl,
     apiKey: resolvedApiKey,
@@ -355,6 +388,8 @@ export function resolveRuntimeConfig(overrides = {}, env = process.env) {
     maxSessionHistoryBytes,
     maxAgentHistoryBytes,
     tosBlockedProviders: mergedBlocked,
+    allowedCommands,
+    deniedCommands,
     aliases: mergedAliases,
     configPath: getConfigFilePath(env),
     modelsCachePath: getModelsCacheFilePath(env),
@@ -427,6 +462,12 @@ export async function updateStoredConfig(patch = {}, env = process.env) {
             ...patch.extraBlockedProviders.map((s) => String(s).trim().toLowerCase()).filter(Boolean),
           ]),
         );
+      }
+      if (patch.allowedCommands !== undefined) {
+        next.allowedCommands = assertOptionalCommandList(patch.allowedCommands, "allowedCommands");
+      }
+      if (patch.deniedCommands !== undefined) {
+        next.deniedCommands = assertOptionalCommandList(patch.deniedCommands, "deniedCommands");
       }
 
       // Ensure legacy fast-tier keys are cleaned up if present

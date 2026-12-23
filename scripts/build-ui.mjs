@@ -2379,6 +2379,8 @@ const state = {
     maxBudgetUsd: "",
     allowWrite: true,
     allowShell: false,
+    allowedCommands: "",
+    deniedCommands: "",
     isolatedWorktree: false,
     workers: [
       {
@@ -3637,6 +3639,57 @@ function resolveClonedPermission(sw, workers, key) {
   return { value: first, defaultedOff: false, reason: "explicit" };
 }
 
+function parseCmdPrefixes(raw) {
+  return String(raw || "")
+    .split(/[\r\n,]+/)
+    .map((s) => s.trim())
+    .filter(Boolean);
+}
+
+function hasDraftShellAccess(allowShell, allowedCommands) {
+  return Boolean(allowShell) || parseCmdPrefixes(allowedCommands).length > 0;
+}
+
+function normalizeCmdList(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const trimmed = String(item || "").trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
+  }
+  return out;
+}
+
+function serializeCmdListKey(list) {
+  return JSON.stringify(list.map((s) => s.toLowerCase()).sort());
+}
+
+function resolveClonedCommandList(sw, workers, key, { unionOnMismatch = false } = {}) {
+  const topList = normalizeCmdList(sw && sw[key]);
+  if (!Array.isArray(workers) || workers.length === 0) {
+    return { value: topList, defaultedOff: false, reason: "explicit" };
+  }
+  const workerLists = workers.map((w) => {
+    if (w && Array.isArray(w[key])) {
+      return normalizeCmdList(w[key]);
+    }
+    return topList;
+  });
+  const firstKey = serializeCmdListKey(workerLists[0]);
+  if (workerLists.some((list) => serializeCmdListKey(list) !== firstKey)) {
+    if (unionOnMismatch) {
+      return { value: normalizeCmdList(workerLists.flat()), defaultedOff: true, reason: "mixed" };
+    }
+    return { value: [], defaultedOff: true, reason: "mixed" };
+  }
+  return { value: workerLists[0], defaultedOff: false, reason: "explicit" };
+}
+
 function handleCloneSwarm(triggerEl) {
   const sw = state.activeSwarm;
   if (!sw) return;
@@ -3650,6 +3703,15 @@ function handleCloneSwarm(triggerEl) {
 
   const writePerm = resolveClonedPermission(sw, workers, "allowWrite");
   const shellPerm = resolveClonedPermission(sw, workers, "allowShell");
+  const allowedCmdsPerm = resolveClonedCommandList(sw, workers, "allowedCommands");
+  const deniedCmdsPerm = resolveClonedCommandList(sw, workers, "deniedCommands", {
+    unionOnMismatch: true,
+  });
+  const shellPolicyMismatch =
+    shellPerm.defaultedOff || allowedCmdsPerm.defaultedOff || deniedCmdsPerm.defaultedOff;
+  const effectiveAllowShell = shellPolicyMismatch ? false : Boolean(shellPerm.value);
+  const effectiveAllowedCommands = shellPolicyMismatch ? [] : allowedCmdsPerm.value;
+  const canCloneVerify = effectiveAllowShell || effectiveAllowedCommands.length > 0;
 
   state.draft.title = nextTitle;
   state.draft.workspaceRoot = sw.workspaceRoot || state.draft.workspaceRoot || "";
@@ -3659,7 +3721,9 @@ function handleCloneSwarm(triggerEl) {
       : "";
   state.draft.isolatedWorktree = hasIsolatedWorktrees(sw);
   state.draft.allowWrite = writePerm.value;
-  state.draft.allowShell = shellPerm.value;
+  state.draft.allowShell = effectiveAllowShell;
+  state.draft.allowedCommands = effectiveAllowedCommands.join(", ");
+  state.draft.deniedCommands = deniedCmdsPerm.value.join(", ");
   state.draft.model = (workers[0] && workers[0].model) || state.draft.model || "";
   let clearedVerifyCount = 0;
   if (workers.length > 0) {
@@ -3667,7 +3731,7 @@ function handleCloneSwarm(triggerEl) {
       const sourceVerifyCommand = String(
         (w && w.verifyCommand) || (w && w.verifyResult && w.verifyResult.command) || ""
       ).trim();
-      if (!shellPerm.value && sourceVerifyCommand) {
+      if (!canCloneVerify && sourceVerifyCommand) {
         clearedVerifyCount += 1;
       }
       return {
@@ -3675,7 +3739,7 @@ function handleCloneSwarm(triggerEl) {
         role: String((w && w.role) || "author"),
         model: String((w && w.model) || ""),
         dependsOn: Array.isArray(w && w.dependsOn) ? w.dependsOn.join(", ") : "",
-        verifyCommand: shellPerm.value ? sourceVerifyCommand : "",
+        verifyCommand: canCloneVerify ? sourceVerifyCommand : "",
         task: String(
           (w && w.task) ||
             (w && w.lastSummary
@@ -3693,7 +3757,7 @@ function handleCloneSwarm(triggerEl) {
       ? document.activeElement
       : document.getElementById("btn-clone-swarm"));
   openLauncherDrawer(resolvedTrigger);
-  if (writePerm.defaultedOff || shellPerm.defaultedOff) {
+  if (writePerm.defaultedOff || shellPolicyMismatch) {
     const clearedSuffix =
       clearedVerifyCount > 0
         ? "；已清空 " + clearedVerifyCount + " 个 Worker 的校验命令"
@@ -4068,6 +4132,8 @@ function cloneDraft(draft) {
     maxBudgetUsd: String(d.maxBudgetUsd || ""),
     allowWrite: Boolean(d.allowWrite),
     allowShell: Boolean(d.allowShell),
+    allowedCommands: String(d.allowedCommands || ""),
+    deniedCommands: String(d.deniedCommands || ""),
     isolatedWorktree: Boolean(d.isolatedWorktree),
     workers: Array.isArray(d.workers)
       ? d.workers.map((w) => ({
@@ -4297,14 +4363,15 @@ function validateDraft(draft, scope) {
       byName.set(name, entry);
     }
 
+    const hasShellAccess = hasDraftShellAccess(d.allowShell, d.allowedCommands);
     const verifyCommand = String(w.verifyCommand || "").trim();
-    if (verifyCommand && !d.allowShell) {
+    if (verifyCommand && !hasShellAccess) {
       errors.push({
         fieldId: getLaunchFieldId(scope, "verifyCommand", i),
         message:
           "@" +
           (name || "Worker " + (i + 1)) +
-          " 填写了校验命令，请先勾选「允许执行命令」或清空校验命令。",
+          " 填写了校验命令，请先勾选「允许执行命令」或配置允许命令前缀，或清空校验命令。",
       });
       workerValid = false;
     }
@@ -4316,7 +4383,7 @@ function validateDraft(draft, scope) {
     };
     if (w.model && String(w.model).trim()) spec.model = String(w.model).trim();
     if (deps.length > 0) spec.dependsOn = deps;
-    if (d.allowShell && verifyCommand) {
+    if (hasShellAccess && verifyCommand) {
       spec.verifyCommand = verifyCommand;
     }
     if (workerValid) {
@@ -4400,7 +4467,10 @@ function validateDraft(draft, scope) {
 
 async function handleLaunchSwarm(formRoot) {
   syncDraftFromForm(formRoot);
-  syncLaunchFormVerifyShellHints(formRoot, Boolean(state.draft.allowShell));
+  syncLaunchFormVerifyShellHints(
+    formRoot,
+    hasDraftShellAccess(state.draft.allowShell, state.draft.allowedCommands)
+  );
   const scope = (formRoot && formRoot.getAttribute("data-launch-scope")) || "idle";
   const d = state.draft;
   const validation = validateDraft(d, scope);
@@ -4423,6 +4493,14 @@ async function handleLaunchSwarm(formRoot) {
   if (d.model && d.model.trim()) payload.model = d.model.trim();
   if (d.workspaceRoot && d.workspaceRoot.trim()) {
     payload.workspaceRoot = d.workspaceRoot.trim();
+  }
+  const parsedAllowed = parseCmdPrefixes(d.allowedCommands);
+  const parsedDenied = parseCmdPrefixes(d.deniedCommands);
+  if (parsedAllowed.length > 0) {
+    payload.allowedCommands = parsedAllowed;
+  }
+  if (parsedDenied.length > 0) {
+    payload.deniedCommands = parsedDenied;
   }
   if (validation.maxBudgetUsd !== null) {
     payload.maxBudgetUsd = validation.maxBudgetUsd;
@@ -6480,13 +6558,13 @@ function renderFormField(opts) {
   );
 }
 
-function getVerifyShellHintState(verifyCommand, allowShell) {
-  if (allowShell) return "enabled";
+function getVerifyShellHintState(verifyCommand, hasShellAccess) {
+  if (hasShellAccess) return "enabled";
   return String(verifyCommand || "").trim() ? "warn" : "note";
 }
 
-function renderVerifyShellHintHtml(verifyCommand, allowShell) {
-  const hintState = getVerifyShellHintState(verifyCommand, allowShell);
+function renderVerifyShellHintHtml(verifyCommand, hasShellAccess) {
+  const hintState = getVerifyShellHintState(verifyCommand, hasShellAccess);
   if (hintState === "enabled") return "";
   if (hintState === "warn") {
     return (
@@ -6499,10 +6577,10 @@ function renderVerifyShellHintHtml(verifyCommand, allowShell) {
       "</div>"
     );
   }
-  return '<div class="verify-shell-note">需勾选上方「允许执行命令」才能运行校验命令。</div>';
+  return '<div class="verify-shell-note">需勾选上方「允许执行命令」或配置允许命令前缀才能运行校验命令。</div>';
 }
 
-function syncVerifyShellHintInRow(rowEl, allowShell, verifyCommandOverride) {
+function syncVerifyShellHintInRow(rowEl, hasShellAccess, verifyCommandOverride) {
   if (!rowEl) return;
   const verifyInput = rowEl.querySelector('[data-field="verifyCommand"]');
   const cmdVal =
@@ -6511,28 +6589,33 @@ function syncVerifyShellHintInRow(rowEl, allowShell, verifyCommandOverride) {
       : verifyInput
       ? verifyInput.value
       : "";
-  const nextState = getVerifyShellHintState(cmdVal, Boolean(allowShell));
+  const nextState = getVerifyShellHintState(cmdVal, Boolean(hasShellAccess));
   if (verifyInput) {
     verifyInput.classList.toggle("input-warning", nextState === "warn");
   }
   const slot = rowEl.querySelector("[data-verify-shell-slot]");
   if (slot && slot.getAttribute("data-verify-shell-state") !== nextState) {
     slot.setAttribute("data-verify-shell-state", nextState);
-    slot.innerHTML = renderVerifyShellHintHtml(cmdVal, Boolean(allowShell));
+    slot.innerHTML = renderVerifyShellHintHtml(cmdVal, Boolean(hasShellAccess));
   }
 }
 
-function syncLaunchFormVerifyShellHints(formRoot, allowShellOverride) {
+function getFormShellAccess(formRoot) {
+  const shellEl = formRoot ? formRoot.querySelector('[data-top-check="allowShell"]') : null;
+  const allowedEl = formRoot ? formRoot.querySelector('[data-top-field="allowedCommands"]') : null;
+  const allowShell = shellEl ? Boolean(shellEl.checked) : Boolean(state.draft.allowShell);
+  const allowedCommands = allowedEl ? allowedEl.value : state.draft.allowedCommands;
+  return hasDraftShellAccess(allowShell, allowedCommands);
+}
+
+function syncLaunchFormVerifyShellHints(formRoot, hasShellAccessOverride) {
   if (!formRoot) return;
-  const shellEl = formRoot.querySelector('[data-top-check="allowShell"]');
-  const allowShell =
-    allowShellOverride !== undefined
-      ? Boolean(allowShellOverride)
-      : shellEl
-      ? Boolean(shellEl.checked)
-      : Boolean(state.draft.allowShell);
+  const hasShellAccess =
+    hasShellAccessOverride !== undefined
+      ? Boolean(hasShellAccessOverride)
+      : getFormShellAccess(formRoot);
   formRoot.querySelectorAll(".worker-draft-row").forEach((rowEl) => {
-    syncVerifyShellHintInRow(rowEl, allowShell);
+    syncVerifyShellHintInRow(rowEl, hasShellAccess);
   });
 }
 
@@ -6653,7 +6736,10 @@ function renderWorkerFieldset(scope, w, idx, totalWorkers, listId) {
         '<input id="' +
         escapeHtml(verifyId) +
         '" class="input mono' +
-        (getVerifyShellHintState(w.verifyCommand, Boolean(state.draft.allowShell)) === "warn"
+        (getVerifyShellHintState(
+          w.verifyCommand,
+          hasDraftShellAccess(state.draft.allowShell, state.draft.allowedCommands)
+        ) === "warn"
           ? " input-warning"
           : "") +
         '" data-field="verifyCommand" placeholder="校验命令（可选，如 npm test 或 node --check ...）" value="' +
@@ -6661,9 +6747,15 @@ function renderWorkerFieldset(scope, w, idx, totalWorkers, listId) {
         '" />',
       afterControlHtml:
         '<div class="verify-shell-hint-slot" data-verify-shell-slot data-verify-shell-state="' +
-        getVerifyShellHintState(w.verifyCommand, Boolean(state.draft.allowShell)) +
+        getVerifyShellHintState(
+          w.verifyCommand,
+          hasDraftShellAccess(state.draft.allowShell, state.draft.allowedCommands)
+        ) +
         '">' +
-        renderVerifyShellHintHtml(w.verifyCommand, Boolean(state.draft.allowShell)) +
+        renderVerifyShellHintHtml(
+          w.verifyCommand,
+          hasDraftShellAccess(state.draft.allowShell, state.draft.allowedCommands)
+        ) +
         "</div>",
     }) +
     "</fieldset>"
@@ -6696,6 +6788,8 @@ function buildLaunchFormHtml(scope) {
   const allowWriteId = getLaunchFieldId(scope, "allowWrite");
   const allowShellId = getLaunchFieldId(scope, "allowShell");
   const isolatedId = getLaunchFieldId(scope, "isolatedWorktree");
+  const allowedCmdsId = getLaunchFieldId(scope, "allowedCommands");
+  const deniedCmdsId = getLaunchFieldId(scope, "deniedCommands");
 
   const launching = state.busyAction === "launch";
   const isGatewayOffline = Boolean(state.gateway && state.gateway.online === false);
@@ -6792,6 +6886,28 @@ function buildLaunchFormHtml(scope) {
     (d.isolatedWorktree ? " checked" : "") +
     " /> 独立 Git Worktree 隔离</label>" +
     "</div>" +
+    '<div class="form-grid">' +
+    renderFormField({
+      id: allowedCmdsId,
+      label: "允许命令前缀 (allowedCommands)",
+      controlHtml:
+        '<input id="' +
+        escapeHtml(allowedCmdsId) +
+        '" class="input mono" data-top-field="allowedCommands" placeholder="可选，逗号分隔，如 npm test, git status" value="' +
+        escapeHtml(d.allowedCommands) +
+        '" />',
+    }) +
+    renderFormField({
+      id: deniedCmdsId,
+      label: "禁止命令前缀 (deniedCommands)",
+      controlHtml:
+        '<input id="' +
+        escapeHtml(deniedCmdsId) +
+        '" class="input mono" data-top-field="deniedCommands" placeholder="可选，逗号分隔（默认拒绝 rm, sudo, git push 等）" value="' +
+        escapeHtml(d.deniedCommands) +
+        '" />',
+    }) +
+    "</div>" +
     '<div class="worker-draft-list">' +
     workerRows +
     "</div>" +
@@ -6814,6 +6930,8 @@ function syncDraftFromForm(formRoot) {
   const titleEl = formRoot.querySelector('[data-top-field="title"]');
   const modelEl = formRoot.querySelector('[data-top-field="model"]');
   const wsEl = formRoot.querySelector('[data-top-field="workspaceRoot"]');
+  const allowedCmdsEl = formRoot.querySelector('[data-top-field="allowedCommands"]');
+  const deniedCmdsEl = formRoot.querySelector('[data-top-field="deniedCommands"]');
   const budgetEl = formRoot.querySelector('[data-top-field="maxBudgetUsd"]');
   const writeEl = formRoot.querySelector('[data-top-check="allowWrite"]');
   const shellEl = formRoot.querySelector('[data-top-check="allowShell"]');
@@ -6822,6 +6940,8 @@ function syncDraftFromForm(formRoot) {
   if (titleEl) state.draft.title = titleEl.value;
   if (modelEl) state.draft.model = modelEl.value;
   if (wsEl) state.draft.workspaceRoot = wsEl.value;
+  if (allowedCmdsEl) state.draft.allowedCommands = allowedCmdsEl.value;
+  if (deniedCmdsEl) state.draft.deniedCommands = deniedCmdsEl.value;
   if (budgetEl) state.draft.maxBudgetUsd = budgetEl.value;
   if (writeEl) state.draft.allowWrite = writeEl.checked;
   if (shellEl) state.draft.allowShell = shellEl.checked;
@@ -6884,7 +7004,10 @@ function patchWorkerRowElement(rowEl, scope, w, idx, totalWorkers, listId, force
     }
   }
 
-  syncVerifyShellHintInRow(rowEl, Boolean(state.draft.allowShell));
+  syncVerifyShellHintInRow(
+    rowEl,
+    hasDraftShellAccess(state.draft.allowShell, state.draft.allowedCommands)
+  );
 
   const removeBtn = rowEl.querySelector('[data-action="remove-worker"]');
   if (removeBtn) {
@@ -6937,6 +7060,8 @@ function patchLaunchForm(formRoot, scope, opts) {
       ["title", d.title],
       ["model", d.model],
       ["workspaceRoot", d.workspaceRoot],
+      ["allowedCommands", d.allowedCommands],
+      ["deniedCommands", d.deniedCommands],
       ["maxBudgetUsd", d.maxBudgetUsd],
     ];
     for (const [key, val] of topFields) {
@@ -6963,7 +7088,10 @@ function patchLaunchForm(formRoot, scope, opts) {
   const existingRows = Array.from(listEl.querySelectorAll(":scope > .worker-draft-row"));
   if (!o.syncWorkers && existingRows.length === d.workers.length) {
     if (o.syncTopFields) {
-      syncLaunchFormVerifyShellHints(formRoot, Boolean(d.allowShell));
+      syncLaunchFormVerifyShellHints(
+        formRoot,
+        hasDraftShellAccess(d.allowShell, d.allowedCommands)
+      );
     }
     return;
   }
@@ -8320,19 +8448,29 @@ function wireEvents() {
     if (target.getAttribute("data-top-check") === "allowShell") {
       const enabled = Boolean(target.checked);
       state.draft.allowShell = enabled;
-      if (enabled) {
+      const hasShellAccess = getFormShellAccess(formRoot);
+      if (hasShellAccess) {
         formRoot
           .querySelectorAll('[data-field="verifyCommand"][aria-invalid="true"]')
           .forEach((el) => {
             clearLaunchFieldError(el);
           });
       }
-      syncLaunchFormVerifyShellHints(formRoot, enabled);
+      syncLaunchFormVerifyShellHints(formRoot, hasShellAccess);
+    } else if (target.getAttribute("data-top-field") === "allowedCommands") {
+      state.draft.allowedCommands = target.value;
+      const hasShellAccess = getFormShellAccess(formRoot);
+      if (hasShellAccess) {
+        formRoot
+          .querySelectorAll('[data-field="verifyCommand"][aria-invalid="true"]')
+          .forEach((el) => {
+            clearLaunchFieldError(el);
+          });
+      }
+      syncLaunchFormVerifyShellHints(formRoot, hasShellAccess);
     } else if (target.getAttribute("data-field") === "verifyCommand") {
       const rowEl = target.closest(".worker-draft-row");
-      const shellEl = formRoot.querySelector('[data-top-check="allowShell"]');
-      const allowShell = shellEl ? Boolean(shellEl.checked) : Boolean(state.draft.allowShell);
-      syncVerifyShellHintInRow(rowEl, allowShell, target.value);
+      syncVerifyShellHintInRow(rowEl, getFormShellAccess(formRoot), target.value);
     }
   };
   document.addEventListener("input", handleLaunchFieldEdit);

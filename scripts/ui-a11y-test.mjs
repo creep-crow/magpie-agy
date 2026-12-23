@@ -1761,7 +1761,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     });
   }
 
-  function pushStoppedSwarm({ swarmId, title, workers, allowWrite, allowShell }) {
+  function pushStoppedSwarm({ swarmId, title, workers, allowWrite, allowShell, allowedCommands, deniedCommands }) {
     const swarm = {
       swarmId,
       title,
@@ -1774,6 +1774,8 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     };
     if (allowWrite !== undefined) swarm.allowWrite = allowWrite;
     if (allowShell !== undefined) swarm.allowShell = allowShell;
+    if (allowedCommands !== undefined) swarm.allowedCommands = allowedCommands;
+    if (deniedCommands !== undefined) swarm.deniedCommands = deniedCommands;
     dispatchWindowMessage({
       jsonrpc: "2.0",
       method: "ui/notifications/tool-result",
@@ -1880,9 +1882,14 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     workers,
     allowWrite,
     allowShell,
+    allowedCommands,
+    deniedCommands,
     presetDraftChecks,
     expectedAllowWrite,
     expectedAllowShell,
+    expectedVerifyCommand,
+    expectedAllowedCommands,
+    expectedDeniedCommands,
   }) {
     if (presetDraftChecks) {
       const existingForm = document.querySelector("#launcher-drawer .launch-form");
@@ -1894,7 +1901,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       }
     }
 
-    pushStoppedSwarm({ swarmId, title: label, workers, allowWrite, allowShell });
+    pushStoppedSwarm({ swarmId, title: label, workers, allowWrite, allowShell, allowedCommands, deniedCommands });
     await flushMicrotasks();
 
     const cloneBtn = document.getElementById("btn-clone-swarm");
@@ -1955,21 +1962,44 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       `[${label}] Launch payload allowShell must be ${expectedAllowShell} (no permission escalation)`,
     );
     const verifyInputs = Array.from(form.querySelectorAll('[data-field="verifyCommand"]'));
-    if (!expectedAllowShell) {
-      for (const vInput of verifyInputs) {
+    if (expectedVerifyCommand !== undefined) {
+      assert.equal(
+        verifyInputs[0]?.value,
+        expectedVerifyCommand,
+        `[${label}] Cloned verifyCommand input must match expected value`,
+      );
+      assert.equal(
+        launchArgs.workers?.[0]?.verifyCommand,
+        expectedVerifyCommand || undefined,
+        `[${label}] Launch payload worker verifyCommand must match expected value`,
+      );
+    } else if (!expectedAllowShell && (!expectedAllowedCommands || expectedAllowedCommands.length === 0)) {
+      for (let i = 0; i < verifyInputs.length; i++) {
         assert.equal(
-          vInput.value,
+          verifyInputs[i].value,
           "",
-          `[${label}] Cloned verifyCommand input must be cleared when allowShell is false`,
+          `[${label}] Cloned worker ${i + 1} verifyCommand must be cleared when shell is off`,
         );
-      }
-      for (const w of launchArgs.workers || []) {
         assert.equal(
-          w.verifyCommand,
+          launchArgs.workers?.[i]?.verifyCommand,
           undefined,
-          `[${label}] Launch payload worker must omit verifyCommand when allowShell is false`,
+          `[${label}] Launch payload worker ${i + 1} must omit verifyCommand when shell is off`,
         );
       }
+    }
+    if (expectedAllowedCommands !== undefined) {
+      assert.deepEqual(
+        Array.from(launchArgs.allowedCommands || []),
+        expectedAllowedCommands,
+        `[${label}] Launch payload allowedCommands must match cloned policy`,
+      );
+    }
+    if (expectedDeniedCommands !== undefined) {
+      assert.deepEqual(
+        Array.from(launchArgs.deniedCommands || []),
+        expectedDeniedCommands,
+        `[${label}] Launch payload deniedCommands must match cloned policy`,
+      );
     }
     return { form, launchArgs, cloneToastText };
   }
@@ -1998,11 +2028,13 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       expectedAllowShell: false,
     });
 
-    // 2. Read-only researcher with historical verifyResult: { ok: false } and verifyCommand
+    // 2. Read-only researcher with decoupled verifyCommand & scoped shell policy
     await cloneAndVerifyLaunch({
       label: "read-only with historical verifyResult",
       swarmId: "sw_clone_ro_verify",
       presetDraftChecks: { allowWrite: true, allowShell: true },
+      allowedCommands: ["npm test", "git status"],
+      deniedCommands: ["npm test -- --watch"],
       workers: [
         {
           name: "researcher",
@@ -2018,6 +2050,9 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       ],
       expectedAllowWrite: false,
       expectedAllowShell: false,
+      expectedVerifyCommand: "npm test",
+      expectedAllowedCommands: ["npm test", "git status"],
+      expectedDeniedCommands: ["npm test -- --watch"],
     });
 
     // 3. Explicit uniform read-write + shell (verifyCommand preserved when allowShell=true)
@@ -2148,7 +2183,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       `Expected legacy clone toast to report cleared verifyCommand count, got: ${legacyClone.cloneToastText}`,
     );
 
-    // 7b. Mixed shell permissions with multiple saved verifyCommands must report cleared count in clone toast
+    // 7b. Mixed shell permissions with multiple saved verifyCommands must NOT silently restore them and must report cleared count
     const mixedVerifyClone = await cloneAndVerifyLaunch({
       label: "mixed shell permissions with saved verifyCommands",
       swarmId: "sw_clone_mixed_shell_verify",
@@ -2176,13 +2211,172 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       ],
       expectedAllowWrite: true,
       expectedAllowShell: false,
+      expectedAllowedCommands: [],
     });
     assert.ok(
       mixedVerifyClone.cloneToastText.includes("已清空 2 个 Worker 的校验命令"),
       `Expected mixed-shell clone toast to report 2 cleared verifyCommands, got: ${mixedVerifyClone.cloneToastText}`,
     );
 
-    // 8. verifyCommand with allowShell unchecked shows inline warning, blocks silent omission, and succeeds after enable-allow-shell
+    // 7c. Mixed allowedCommands permissions across workers must NOT silently restore allowedCommands or verifyCommand
+    const mixedAllowedCmdsClone = await cloneAndVerifyLaunch({
+      label: "mixed allowedCommands workers with saved verifyCommand",
+      swarmId: "sw_clone_mixed_allowed_cmds",
+      allowedCommands: ["npm test"],
+      workers: [
+        {
+          name: "author",
+          role: "author",
+          task: "Implement feature",
+          allowWrite: true,
+          allowShell: false,
+          allowedCommands: ["npm test"],
+          verifyCommand: "npm test",
+          phase: 0,
+          status: "stopped",
+        },
+        {
+          name: "researcher",
+          role: "researcher",
+          task: "Inspect code",
+          allowWrite: true,
+          allowShell: false,
+          allowedCommands: [],
+          phase: 1,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: true,
+      expectedAllowShell: false,
+      expectedAllowedCommands: [],
+    });
+    assert.ok(
+      mixedAllowedCmdsClone.cloneToastText.includes("已清空 1 个 Worker 的校验命令"),
+      `Expected mixed allowedCommands clone toast to report 1 cleared verifyCommand, got: ${mixedAllowedCmdsClone.cloneToastText}`,
+    );
+
+    // 7d. Two shell-enabled workers with different non-empty allowedCommands prefixes and per-worker deniedCommands
+    // must default allowShell and verifyCommand off (never escalate to unrestricted shell) and preserve deny rules
+    const mixedShellScopedClone = await cloneAndVerifyLaunch({
+      label: "two shell-enabled workers with different prefixes and deny rules",
+      swarmId: "sw_clone_mixed_shell_scoped",
+      allowShell: true,
+      workers: [
+        {
+          name: "builder",
+          role: "author",
+          task: "Run build tests",
+          allowWrite: true,
+          allowShell: true,
+          allowedCommands: ["npm test"],
+          deniedCommands: ["npm test -- --watch"],
+          verifyCommand: "npm test",
+          phase: 0,
+          status: "stopped",
+        },
+        {
+          name: "inspector",
+          role: "verifier",
+          task: "Check git status",
+          allowWrite: true,
+          allowShell: true,
+          allowedCommands: ["git status"],
+          deniedCommands: ["git status --ignored"],
+          verifyCommand: "git status",
+          phase: 1,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: true,
+      expectedAllowShell: false,
+      expectedAllowedCommands: [],
+      expectedDeniedCommands: ["npm test -- --watch", "git status --ignored"],
+    });
+    assert.ok(
+      mixedShellScopedClone.cloneToastText.includes("已清空 2 个 Worker 的校验命令"),
+      `Expected mixed shell-scoped clone toast to report 2 cleared verifyCommands, got: ${mixedShellScopedClone.cloneToastText}`,
+    );
+
+    // 7e. Two shell-enabled workers with identical allowedCommands but different per-worker deniedCommands
+    // must default allowShell and verifyCommand off and preserve union of deny rules
+    const mixedDenyOnlyClone = await cloneAndVerifyLaunch({
+      label: "two shell-enabled workers with differing per-worker deniedCommands",
+      swarmId: "sw_clone_mixed_deny_only",
+      allowShell: true,
+      workers: [
+        {
+          name: "worker-a",
+          role: "author",
+          task: "Run tests A",
+          allowWrite: true,
+          allowShell: true,
+          allowedCommands: ["npm test"],
+          deniedCommands: ["npm test -- --watch"],
+          verifyCommand: "npm test",
+          phase: 0,
+          status: "stopped",
+        },
+        {
+          name: "worker-b",
+          role: "verifier",
+          task: "Run tests B",
+          allowWrite: true,
+          allowShell: true,
+          allowedCommands: ["npm test"],
+          deniedCommands: ["npm test -- --update"],
+          verifyCommand: "npm test",
+          phase: 1,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: true,
+      expectedAllowShell: false,
+      expectedAllowedCommands: [],
+      expectedDeniedCommands: ["npm test -- --watch", "npm test -- --update"],
+    });
+    assert.ok(
+      mixedDenyOnlyClone.cloneToastText.includes("已清空 2 个 Worker 的校验命令"),
+      `Expected mixed deny-only clone toast to report 2 cleared verifyCommands, got: ${mixedDenyOnlyClone.cloneToastText}`,
+    );
+
+    // 7f. Uniform per-worker allowedCommands and deniedCommands (with top-level omitted) must be preserved
+    await cloneAndVerifyLaunch({
+      label: "uniform per-worker prefixes and deny rules",
+      swarmId: "sw_clone_uniform_worker_policy",
+      workers: [
+        {
+          name: "worker-a",
+          role: "author",
+          task: "Run tests A",
+          allowWrite: true,
+          allowShell: true,
+          allowedCommands: ["npm test"],
+          deniedCommands: ["rm", "git push"],
+          verifyCommand: "npm test",
+          phase: 0,
+          status: "stopped",
+        },
+        {
+          name: "worker-b",
+          role: "verifier",
+          task: "Run tests B",
+          allowWrite: true,
+          allowShell: true,
+          allowedCommands: ["npm test"],
+          deniedCommands: ["git push", "rm"],
+          verifyCommand: "npm test",
+          phase: 1,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: true,
+      expectedAllowShell: true,
+      expectedVerifyCommand: "npm test",
+      expectedAllowedCommands: ["npm test"],
+      expectedDeniedCommands: ["rm", "git push"],
+    });
+
+    // 8. verifyCommand with allowShell unchecked and empty allowedCommands shows inline warning, blocks launch, and succeeds after enable-allow-shell
     const newSwarmBtn = document.getElementById("btn-new-swarm");
     assert.ok(newSwarmBtn, "Expected #btn-new-swarm button");
     newSwarmBtn.click();
@@ -2190,12 +2384,15 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     const drawerForm = document.querySelector("#launcher-drawer .launch-form");
     assert.ok(drawerForm, "Expected open .launch-form in #launcher-drawer");
     const manualShellCheck = drawerForm.querySelector('[data-top-check="allowShell"]');
+    const manualAllowedInput = drawerForm.querySelector('[data-top-field="allowedCommands"]');
     const manualLaunchBtn = drawerForm.querySelector('[data-action="submit-launch"]');
-    assert.ok(manualShellCheck && manualLaunchBtn);
+    assert.ok(manualShellCheck && manualAllowedInput && manualLaunchBtn);
 
-    // Reset to 2-worker DAG preset with allowShell unchecked and fill required tasks
+    // Reset to 2-worker DAG preset with allowShell unchecked and allowedCommands empty
     manualShellCheck.checked = false;
     manualShellCheck.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+    manualAllowedInput.value = "";
+    manualAllowedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
     const dagPresetBtn = drawerForm.querySelector('[data-action="preset-dag"]');
     assert.ok(dagPresetBtn, "Expected preset-dag button");
     dagPresetBtn.click();
@@ -2282,7 +2479,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       "undo-preset must re-sync inline verifyCommand warnings for restored draft",
     );
 
-    // Submitting with allowShell unchecked must BLOCK launch and show validation errors
+    // Submitting with allowShell unchecked and allowedCommands empty must BLOCK launch and show validation errors
     const beforeBlockedCount = hostCalls.filter(
       (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm",
     ).length;
@@ -2314,7 +2511,33 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       "Error summary must instruct user to enable 允许执行命令 or clear 校验命令",
     );
 
-    // Clicking enable-allow-shell on row 0 enables allowShell and clears warnings & errors across ALL worker rows
+    // 8b. Typing scoped allowedCommands clears inline warnings & errors and allows launch with allowShell=false
+    manualAllowedInput.value = "npm test, node --check";
+    manualAllowedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    assert.equal(
+      drawerForm.querySelectorAll(".verify-shell-warning").length,
+      0,
+      "Configuring allowedCommands must clear inline verifyCommand warnings",
+    );
+    assert.equal(
+      restoredVerifyInputs[0].getAttribute("aria-invalid"),
+      null,
+      "Configuring allowedCommands must clear aria-invalid on worker 1 verifyCommand",
+    );
+    assert.equal(
+      restoredVerifyInputs[1].getAttribute("aria-invalid"),
+      null,
+      "Configuring allowedCommands must clear aria-invalid on worker 2 verifyCommand",
+    );
+
+    // Clearing allowedCommands restores inline warnings, then clicking enable-allow-shell clears them across all rows
+    manualAllowedInput.value = "";
+    manualAllowedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    assert.equal(
+      drawerForm.querySelectorAll(".verify-shell-warning").length,
+      2,
+      "Clearing allowedCommands while allowShell is false must restore inline warnings",
+    );
     const enableShellBtn = restoredRows[0].querySelector('[data-action="enable-allow-shell"]');
     assert.ok(enableShellBtn, "Expected enable-allow-shell button in worker row 0");
     enableShellBtn.click();
@@ -2329,16 +2552,6 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       drawerForm.querySelectorAll(".verify-shell-note").length,
       0,
       "Clicking enable-allow-shell must hide helper notes across all worker rows",
-    );
-    assert.equal(
-      restoredVerifyInputs[0].getAttribute("aria-invalid"),
-      null,
-      "Clicking enable-allow-shell must clear aria-invalid on worker 1 verifyCommand",
-    );
-    assert.equal(
-      restoredVerifyInputs[1].getAttribute("aria-invalid"),
-      null,
-      "Clicking enable-allow-shell must clear aria-invalid on worker 2 verifyCommand",
     );
     assert.equal(
       errSummary.classList.contains("has-errors"),

@@ -15,6 +15,7 @@ import {
   runMagpieCouncil,
   warmupMagpieGateway,
 } from "./magpie-client.mjs";
+import { assertOptionalCommandList, assertVerifyCommandAllowed, resolveShellPolicy } from "./shell-policy.mjs";
 import {
   discardMagpieSwarmWorktrees,
   getMagpieSwarmDeltaSnapshot,
@@ -164,6 +165,12 @@ function normalizeWorkerDefinitions(rawWorkers) {
     if (w.allowShell !== undefined) {
       out.allowShell = assertOptionalBoolean(w.allowShell, "allowShell", `Worker "${workerLabel}"`);
     }
+    if (w.allowedCommands !== undefined) {
+      out.allowedCommands = assertOptionalCommandList(w.allowedCommands, "allowedCommands", `Worker "${workerLabel}"`);
+    }
+    if (w.deniedCommands !== undefined) {
+      out.deniedCommands = assertOptionalCommandList(w.deniedCommands, "deniedCommands", `Worker "${workerLabel}"`);
+    }
     if (w.isolatedWorktree !== undefined) out.isolatedWorktree = Boolean(w.isolatedWorktree);
     if (w.verifyCommand !== undefined) out.verifyCommand = w.verifyCommand;
     if (w.maxSteps !== undefined) out.maxSteps = Number(w.maxSteps);
@@ -180,11 +187,26 @@ function normalizeWorkerDefinitions(rawWorkers) {
   });
 }
 
-function assertVerifyCommandAllowedForSwarm(allowShell, verifyCommand, workers) {
+function assertVerifyCommandAllowedForSwarm(
+  allowShell,
+  allowedCommands,
+  deniedCommands,
+  verifyCommand,
+  workers,
+  config,
+) {
   const topAllowShell = assertOptionalBoolean(allowShell, "allowShell") ?? false;
+  const topAllowedCommands = assertOptionalCommandList(allowedCommands, "allowedCommands");
+  const topDeniedCommands = assertOptionalCommandList(deniedCommands, "deniedCommands");
+  const topShellPolicy = resolveShellPolicy({
+    allowShell: topAllowShell,
+    allowedCommands: topAllowedCommands,
+    deniedCommands: topDeniedCommands,
+    config,
+  });
   const topVerify = typeof verifyCommand === "string" ? verifyCommand.trim() : "";
-  if (topVerify && !topAllowShell) {
-    throw new Error("'verifyCommand' requires 'allowShell: true'.");
+  if (topVerify) {
+    assertVerifyCommandAllowed(topVerify, topShellPolicy);
   }
   for (let i = 0; i < workers.length; i++) {
     const w = workers[i];
@@ -193,9 +215,23 @@ function assertVerifyCommandAllowedForSwarm(allowShell, verifyCommand, workers) 
       w.allowShell !== undefined
         ? assertOptionalBoolean(w.allowShell, "allowShell", `Worker "${label}"`)
         : topAllowShell;
+    const workerAllowedCommands =
+      w.allowedCommands !== undefined
+        ? assertOptionalCommandList(w.allowedCommands, "allowedCommands", `Worker "${label}"`)
+        : topShellPolicy.allowedCommands;
+    const workerDeniedCommands =
+      w.deniedCommands !== undefined
+        ? assertOptionalCommandList(w.deniedCommands, "deniedCommands", `Worker "${label}"`)
+        : topShellPolicy.deniedCommands;
+    const workerShellPolicy = resolveShellPolicy({
+      allowShell: workerAllowShell,
+      allowedCommands: workerAllowedCommands,
+      deniedCommands: workerDeniedCommands,
+      config,
+    });
     const workerVerify = typeof w.verifyCommand === "string" ? w.verifyCommand.trim() : "";
-    if (workerVerify && !workerAllowShell) {
-      throw new Error(`Worker "${label}" specifies 'verifyCommand' but 'allowShell' is false.`);
+    if (workerVerify) {
+      assertVerifyCommandAllowed(workerVerify, workerShellPolicy, `Worker "${label}"`);
     }
   }
 }
@@ -1104,6 +1140,16 @@ const TOOL_DEFINITIONS = [
               },
               allowWrite: { type: "boolean" },
               allowShell: { type: "boolean" },
+              allowedCommands: {
+                type: "array",
+                items: { type: "string" },
+                description: "Optional per-worker shell command prefix allowlist.",
+              },
+              deniedCommands: {
+                type: "array",
+                items: { type: "string" },
+                description: "Optional per-worker shell command prefix denylist (longest-prefix precedence).",
+              },
               isolatedWorktree: {
                 type: "boolean",
                 description: "Run this worker in its own isolated git worktree branch.",
@@ -1146,6 +1192,17 @@ const TOOL_DEFINITIONS = [
         allowShell: {
           type: "boolean",
           description: "Enable workspace-confined run_command for workers (default false).",
+        },
+        allowedCommands: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional shell command prefix allowlist for scoped run_command execution.",
+        },
+        deniedCommands: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional shell command prefix denylist (longest-prefix precedence; overrides built-in high-risk defaults).",
         },
         isolatedWorktree: {
           type: "boolean",
@@ -1278,6 +1335,17 @@ const TOOL_DEFINITIONS = [
         },
         allowWrite: { type: "boolean", description: "Allow apply_edits/edit_file/write_file inside workspaceRoot." },
         allowShell: { type: "boolean", description: "Allow workspace-confined run_command for tests/builds." },
+        allowedCommands: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional shell command prefix allowlist for scoped run_command execution.",
+        },
+        deniedCommands: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional shell command prefix denylist (longest-prefix precedence; overrides built-in high-risk defaults).",
+        },
         verifyCommand: {
           type: "string",
           description: "Optional command run automatically after edits to verify & self-heal.",
@@ -1578,6 +1646,8 @@ const TOOL_DEFINITIONS = [
         workspaceRoot: { type: "string" },
         allowWrite: { type: "boolean" },
         allowShell: { type: "boolean" },
+        allowedCommands: { type: "array", items: { type: "string" } },
+        deniedCommands: { type: "array", items: { type: "string" } },
         isolatedWorktree: { type: "boolean" },
         autoMergeWorktrees: { type: "boolean" },
         verifyCommand: { type: "string" },
@@ -1765,9 +1835,19 @@ class MagpieMcpServer {
   async #startSwarm(args, { background, waitTimeoutSec }) {
     const topAllowWrite = assertOptionalBoolean(args.allowWrite, "allowWrite") ?? false;
     const topAllowShell = assertOptionalBoolean(args.allowShell, "allowShell") ?? false;
+    const topAllowedCommands = assertOptionalCommandList(args.allowedCommands, "allowedCommands");
+    const topDeniedCommands = assertOptionalCommandList(args.deniedCommands, "deniedCommands");
     const topMaxBudgetUsd = assertOptionalMaxBudgetUsd(args.maxBudgetUsd, "maxBudgetUsd");
     const workers = normalizeWorkerDefinitions(args.workers);
-    assertVerifyCommandAllowedForSwarm(topAllowShell, args.verifyCommand, workers);
+    const cfg = resolveRuntimeConfig({}, process.env);
+    assertVerifyCommandAllowedForSwarm(
+      topAllowShell,
+      topAllowedCommands,
+      topDeniedCommands,
+      args.verifyCommand,
+      workers,
+      cfg,
+    );
     return startMagpieSwarm(
       {
         title: args.title,
@@ -1778,6 +1858,8 @@ class MagpieMcpServer {
         workspaceRoot: this.resolveEffectiveCwd(args.workspaceRoot),
         allowWrite: topAllowWrite,
         allowShell: topAllowShell,
+        allowedCommands: topAllowedCommands,
+        deniedCommands: topDeniedCommands,
         isolatedWorktree: Boolean(args.isolatedWorktree),
         autoMergeWorktrees: Boolean(args.autoMergeWorktrees),
         verifyCommand: args.verifyCommand,
@@ -2309,12 +2391,21 @@ class MagpieMcpServer {
       const isResume = Boolean(args.resumeAgentId && String(args.resumeAgentId).trim());
       const explicitAllowWrite = assertOptionalBoolean(args.allowWrite, "allowWrite");
       const explicitAllowShell = assertOptionalBoolean(args.allowShell, "allowShell");
+      const explicitAllowedCommands = assertOptionalCommandList(args.allowedCommands, "allowedCommands");
+      const explicitDeniedCommands = assertOptionalCommandList(args.deniedCommands, "deniedCommands");
       const validatedMaxBudgetUsd = assertOptionalMaxBudgetUsd(args.maxBudgetUsd, "maxBudgetUsd");
       const resolvedAllowWrite = explicitAllowWrite !== undefined ? explicitAllowWrite : isResume ? undefined : false;
       const resolvedAllowShell = explicitAllowShell !== undefined ? explicitAllowShell : isResume ? undefined : false;
       const trimmedVerifyCommand = typeof args.verifyCommand === "string" ? args.verifyCommand.trim() : "";
-      if (trimmedVerifyCommand && resolvedAllowShell === false) {
-        throw new Error("'verifyCommand' requires 'allowShell: true'.");
+      if (trimmedVerifyCommand && !isResume) {
+        const cfg = resolveRuntimeConfig({}, process.env);
+        const effectivePolicy = resolveShellPolicy({
+          allowShell: resolvedAllowShell,
+          allowedCommands: explicitAllowedCommands,
+          deniedCommands: explicitDeniedCommands,
+          config: cfg,
+        });
+        assertVerifyCommandAllowed(trimmedVerifyCommand, effectivePolicy);
       }
       const res = await runMagpieAgentTask(
         {
@@ -2328,6 +2419,8 @@ class MagpieMcpServer {
           seedFiles: normalizeStringArrayArg(args.seedFiles),
           allowWrite: resolvedAllowWrite,
           allowShell: resolvedAllowShell,
+          allowedCommands: explicitAllowedCommands,
+          deniedCommands: explicitDeniedCommands,
           verifyCommand: args.verifyCommand,
           maxSteps: args.maxSteps,
           ...(validatedMaxBudgetUsd !== undefined ? { maxBudgetUsd: validatedMaxBudgetUsd } : {}),
@@ -2345,6 +2438,8 @@ class MagpieMcpServer {
           resolvedModel: res.resolvedModel,
           provider: res.provider,
           protocolsUsed: res.protocolsUsed || [],
+          allowedCommands: res.allowedCommands || [],
+          deniedCommands: res.deniedCommands || [],
           stepsExecuted: res.stepsExecuted,
           exhaustedBudget: Boolean(res.exhaustedBudget),
           maxBudgetUsd: res.maxBudgetUsd ?? null,

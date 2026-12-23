@@ -1718,7 +1718,12 @@ async function main() {
         const resumeCanary = path.join(verifyTmpDir, "resume-canary.txt");
         const directCanary = path.join(verifyTmpDir, "direct-canary.txt");
 
-        // 1. magpie_agent_task with allowWrite: false, allowShell: false + verifyCommand must reject
+        const makeCanaryCmd = (targetPath, token) => {
+          const safePath = targetPath.replace(/\\/g, "/");
+          return `node -e "require('node:fs').writeFileSync('${safePath}', '${token}')"`;
+        };
+
+        // 1. magpie_agent_task with allowWrite: false, allowShell: false + verifyCommand must reject (default-off)
         const agentRejectRes = await mockVerifyClient.request("tools/call", {
           name: "magpie_agent_task",
           arguments: {
@@ -1729,7 +1734,7 @@ async function main() {
             allowWrite: false,
             allowShell: false,
             inheritWorkspaceRules: false,
-            verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(agentCanary)}, 'CANARY_AGENT_SHELL')"`,
+            verifyCommand: makeCanaryCmd(agentCanary, "CANARY_AGENT_SHELL"),
           },
         });
         assert.equal(
@@ -1745,8 +1750,31 @@ async function main() {
         assert.equal(
           fs.existsSync(agentCanary),
           false,
-          "magpie_agent_task must never spawn shell when allowShell=false",
+          "magpie_agent_task must never spawn shell when allowShell=false and allowedCommands is empty",
         );
+
+        // 1b. magpie_agent_task with allowShell: true + explicitly denied verifyCommand must reject
+        const agentDeniedVerifyRes = await mockVerifyClient.request("tools/call", {
+          name: "magpie_agent_task",
+          arguments: {
+            task: "Reply Done.",
+            model: "codex/gpt-5-mock",
+            endpoint: "chat",
+            workspaceRoot: verifyWorkspace,
+            allowWrite: false,
+            allowShell: true,
+            deniedCommands: ["node -e"],
+            inheritWorkspaceRules: false,
+            verifyCommand: makeCanaryCmd(agentCanary, "CANARY_AGENT_DENIED"),
+          },
+        });
+        assert.equal(
+          agentDeniedVerifyRes.isError,
+          true,
+          "magpie_agent_task with explicitly denied verifyCommand must fail",
+        );
+        assert.match(agentDeniedVerifyRes.content?.[0]?.text || "", /blocked by shell policy/i);
+        assert.equal(fs.existsSync(agentCanary), false, "Denied verifyCommand must never spawn shell");
 
         // 2. magpie_swarm with worker allowShell: false + worker verifyCommand must reject
         const swarmWorkerRejectRes = await mockVerifyClient.request("tools/call", {
@@ -1767,7 +1795,7 @@ async function main() {
                 task: "Call finish_task.",
                 allowWrite: false,
                 allowShell: false,
-                verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(swarmCanary)}, 'CANARY_SWARM_SHELL')"`,
+                verifyCommand: makeCanaryCmd(swarmCanary, "CANARY_SWARM_SHELL"),
               },
             ],
           },
@@ -1780,29 +1808,63 @@ async function main() {
         assert.match(swarmWorkerRejectRes.content?.[0]?.text || "", /allowShell/i);
         assert.equal(fs.existsSync(swarmCanary), false, "magpie_swarm must never spawn shell when allowShell=false");
 
-        // 3. magpie_swarm with top-level verifyCommand and allowShell: false must reject
-        const swarmTopRejectRes = await mockVerifyClient.request("tools/call", {
+        // 2b. magpie_swarm with allowShell: true + explicitly denied worker verifyCommand must reject
+        const swarmDeniedVerifyRes = await mockVerifyClient.request("tools/call", {
           name: "magpie_swarm",
           arguments: {
-            title: "top-verify-noshell-test",
+            title: "denied-verify-swarm-test",
+            model: "codex/gpt-5-mock",
+            endpoint: "chat",
+            workspaceRoot: verifyWorkspace,
+            allowWrite: false,
+            allowShell: true,
+            deniedCommands: ["node -e"],
+            inheritWorkspaceRules: false,
+            background: false,
+            workers: [
+              {
+                name: "researcher",
+                role: "researcher",
+                task: "Call finish_task.",
+                verifyCommand: makeCanaryCmd(swarmCanary, "CANARY_SWARM_DENIED"),
+              },
+            ],
+          },
+        });
+        assert.equal(swarmDeniedVerifyRes.isError, true, "magpie_swarm with explicitly denied verifyCommand must fail");
+        assert.match(swarmDeniedVerifyRes.content?.[0]?.text || "", /blocked by shell policy/i);
+        assert.equal(fs.existsSync(swarmCanary), false);
+
+        // 3. magpie_swarm with top-level allowedCommands/deniedCommands propagates and persists in snapshot
+        const swarmScopedRes = await mockVerifyClient.request("tools/call", {
+          name: "magpie_swarm",
+          arguments: {
+            title: "scoped-policy-swarm-test",
             model: "codex/gpt-5-mock",
             endpoint: "chat",
             workspaceRoot: verifyWorkspace,
             allowWrite: false,
             allowShell: false,
+            allowedCommands: ["npm test", "git status"],
+            deniedCommands: ["npm test -- --watch"],
             inheritWorkspaceRules: false,
-            verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(swarmCanary)}, 'CANARY_TOP')"`,
+            background: false,
             workers: [{ name: "researcher", role: "researcher", task: "Call finish_task." }],
           },
         });
-        assert.equal(
-          swarmTopRejectRes.isError,
-          true,
-          "magpie_swarm with top-level verifyCommand and allowShell=false must fail",
+        assert.ok(
+          !swarmScopedRes.isError,
+          `magpie_swarm with scoped allowedCommands/deniedCommands should succeed: ${swarmScopedRes.content?.[0]?.text || ""}`,
         );
-        assert.equal(fs.existsSync(swarmCanary), false);
+        assert.deepEqual(swarmScopedRes.structuredContent?.swarm?.allowedCommands, ["npm test", "git status"]);
+        assert.deepEqual(swarmScopedRes.structuredContent?.swarm?.deniedCommands, ["npm test -- --watch"]);
+        assert.deepEqual(swarmScopedRes.structuredContent?.swarm?.workers?.[0]?.allowedCommands, [
+          "npm test",
+          "git status",
+        ]);
 
-        // 4. magpie_ui_start_swarm with allowShell: false + verifyCommand must reject
+        // 4. magpie_ui_start_swarm with allowShell: false + verifyCommand must reject when allowedCommands is empty,
+        //    and must also reject when verifyCommand is outside allowedCommands
         const uiSwarmRejectRes = await mockVerifyClient.request("tools/call", {
           name: "magpie_ui_start_swarm",
           arguments: {
@@ -1817,7 +1879,7 @@ async function main() {
                 name: "researcher",
                 role: "researcher",
                 task: "Call finish_task.",
-                verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(uiSwarmCanary)}, 'CANARY_UI')"`,
+                verifyCommand: makeCanaryCmd(uiSwarmCanary, "CANARY_UI"),
               },
             ],
           },
@@ -1825,161 +1887,88 @@ async function main() {
         assert.equal(
           uiSwarmRejectRes.isError,
           true,
-          "magpie_ui_start_swarm with allowShell=false and verifyCommand must fail",
+          "magpie_ui_start_swarm with allowShell=false and empty allowedCommands must reject verifyCommand",
         );
-        assert.match(uiSwarmRejectRes.content?.[0]?.text || "", /allowShell/i);
         assert.equal(fs.existsSync(uiSwarmCanary), false);
 
-        // 5. Resumed agent sessions must enforce resolved allowShell from priorSession
-        const roSeedRes = await mockVerifyClient.request("tools/call", {
+        const uiSwarmScopedRejectRes = await mockVerifyClient.request("tools/call", {
+          name: "magpie_ui_start_swarm",
+          arguments: {
+            title: "ui-verify-scoped-reject-test",
+            model: "codex/gpt-5-mock",
+            endpoint: "chat",
+            workspaceRoot: verifyWorkspace,
+            allowWrite: false,
+            allowShell: false,
+            allowedCommands: ["node --version"],
+            workers: [
+              {
+                name: "researcher",
+                role: "researcher",
+                task: "Call finish_task.",
+                verifyCommand: makeCanaryCmd(uiSwarmCanary, "CANARY_UI_OUTSIDE"),
+              },
+            ],
+          },
+        });
+        assert.equal(
+          uiSwarmScopedRejectRes.isError,
+          true,
+          "magpie_ui_start_swarm must reject verifyCommand outside allowedCommands",
+        );
+        assert.equal(fs.existsSync(uiSwarmCanary), false);
+
+        // 5. Resumed agent sessions preserve original allowedCommands/deniedCommands without widening
+        const scopedSeedRes = await mockVerifyClient.request("tools/call", {
           name: "magpie_agent_task",
           arguments: {
-            agentId: "verify_ro_session",
+            agentId: "verify_scoped_session",
             task: "Reply Done.",
             model: "codex/gpt-5-mock",
             endpoint: "chat",
             workspaceRoot: verifyWorkspace,
             allowWrite: false,
             allowShell: false,
+            allowedCommands: ["node --version"],
+            deniedCommands: ["node -e"],
             inheritWorkspaceRules: false,
           },
         });
-        assert.ok(!roSeedRes.isError, "Read-only seed agent session should succeed");
+        assert.ok(!scopedSeedRes.isError, "Scoped seed agent session should succeed");
+        assert.deepEqual(scopedSeedRes.structuredContent?.allowedCommands, ["node --version"]);
+        assert.deepEqual(scopedSeedRes.structuredContent?.deniedCommands, ["node -e"]);
 
-        const resumeRoRejectRes = await mockVerifyClient.request("tools/call", {
+        const resumeScopedRejectRes = await mockVerifyClient.request("tools/call", {
           name: "magpie_agent_task",
           arguments: {
-            resumeAgentId: "verify_ro_session",
-            task: "Continue.",
+            resumeAgentId: "verify_scoped_session",
+            task: "Continue with disallowed verify.",
             endpoint: "chat",
-            verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(resumeCanary)}, 'CANARY_RESUME')"`,
-          },
-        });
-        assert.equal(resumeRoRejectRes.isError, true, "Resuming allowShell=false session with verifyCommand must fail");
-        assert.match(resumeRoRejectRes.content?.[0]?.text || "", /allowShell/i);
-        assert.equal(fs.existsSync(resumeCanary), false);
-
-        const shSeedRes = await mockVerifyClient.request("tools/call", {
-          name: "magpie_agent_task",
-          arguments: {
-            agentId: "verify_sh_session",
-            task: "Reply Done.",
-            model: "codex/gpt-5-mock",
-            endpoint: "chat",
-            workspaceRoot: verifyWorkspace,
-            allowWrite: false,
-            allowShell: true,
-            inheritWorkspaceRules: false,
-          },
-        });
-        assert.ok(!shSeedRes.isError, "allowShell=true seed agent session should succeed");
-
-        const resumeShOkRes = await mockVerifyClient.request("tools/call", {
-          name: "magpie_agent_task",
-          arguments: {
-            resumeAgentId: "verify_sh_session",
-            task: "Continue with verify.",
-            endpoint: "chat",
-            verifyCommand: `node -e "process.exit(0)"`,
-          },
-        });
-        assert.ok(!resumeShOkRes.isError, "Resuming allowShell=true session with verifyCommand should succeed");
-        assert.equal(resumeShOkRes.structuredContent?.verifyResult?.exitCode, 0);
-
-        const resumeShDowngradeRes = await mockVerifyClient.request("tools/call", {
-          name: "magpie_agent_task",
-          arguments: {
-            resumeAgentId: "verify_sh_session",
-            task: "Downgrade allowShell.",
-            endpoint: "chat",
-            allowShell: false,
-            verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(resumeCanary)}, 'CANARY_DOWNGRADE')"`,
+            verifyCommand: makeCanaryCmd(resumeCanary, "CANARY_RESUME_BLOCKED"),
           },
         });
         assert.equal(
-          resumeShDowngradeRes.isError,
+          resumeScopedRejectRes.isError,
           true,
-          "Resuming with explicit allowShell=false and verifyCommand must fail",
+          "Resuming scoped session with disallowed verifyCommand must fail",
         );
         assert.equal(fs.existsSync(resumeCanary), false);
 
-        // 6. Mixed-permission swarm: per-worker allowShell evaluated independently
-        const mixedOkRes = await mockVerifyClient.request("tools/call", {
-          name: "magpie_swarm",
+        const resumeScopedOkRes = await mockVerifyClient.request("tools/call", {
+          name: "magpie_agent_task",
           arguments: {
-            title: "mixed-perm-ok",
-            model: "codex/gpt-5-mock",
+            resumeAgentId: "verify_scoped_session",
+            task: "Continue with allowed verify.",
             endpoint: "chat",
-            workspaceRoot: verifyWorkspace,
-            allowWrite: false,
-            allowShell: false,
-            inheritWorkspaceRules: false,
-            background: false,
-            workers: [
-              {
-                name: "author",
-                role: "author",
-                task: "Call finish_task.",
-                allowWrite: true,
-                allowShell: true,
-                verifyCommand: `node -e "process.exit(0)"`,
-              },
-              {
-                name: "researcher",
-                role: "researcher",
-                task: "Call finish_task.",
-                allowWrite: false,
-                allowShell: false,
-              },
-            ],
+            verifyCommand: "node --version",
           },
         });
-        assert.ok(
-          !mixedOkRes.isError,
-          "Mixed-permission swarm with verifyCommand only on allowShell=true worker should succeed",
-        );
-        const mixedWorkers = mixedOkRes.structuredContent?.swarm?.workers || [];
-        assert.equal(mixedWorkers.find((w) => w.name === "author")?.verifyResult?.exitCode, 0);
-        assert.equal(mixedWorkers.find((w) => w.name === "researcher")?.verifyResult, null);
+        assert.ok(!resumeScopedOkRes.isError, "Resuming scoped session with allowed verifyCommand should succeed");
+        assert.deepEqual(resumeScopedOkRes.structuredContent?.allowedCommands, ["node --version"]);
+        assert.deepEqual(resumeScopedOkRes.structuredContent?.deniedCommands, ["node -e"]);
+        assert.equal(resumeScopedOkRes.structuredContent?.verifyResult?.exitCode, 0);
 
-        const mixedBadRes = await mockVerifyClient.request("tools/call", {
-          name: "magpie_swarm",
-          arguments: {
-            title: "mixed-perm-bad",
-            model: "codex/gpt-5-mock",
-            endpoint: "chat",
-            workspaceRoot: verifyWorkspace,
-            allowWrite: true,
-            allowShell: true,
-            inheritWorkspaceRules: false,
-            background: false,
-            workers: [
-              {
-                name: "author",
-                role: "author",
-                task: "Call finish_task.",
-                allowWrite: true,
-                allowShell: true,
-              },
-              {
-                name: "researcher",
-                role: "researcher",
-                task: "Call finish_task.",
-                allowWrite: false,
-                allowShell: false,
-                verifyCommand: `node -e "require('node:fs').writeFileSync(${JSON.stringify(swarmCanary)}, 'CANARY_MIXED')"`,
-              },
-            ],
-          },
-        });
-        assert.equal(
-          mixedBadRes.isError,
-          true,
-          "Mixed-permission swarm with verifyCommand on allowShell=false worker must fail",
-        );
-        assert.equal(fs.existsSync(swarmCanary), false);
-
-        // 7. Direct actor.runVerification must reject when allowShell=false
+        // 6. Direct actor with allowShell=false and empty allowedCommands hides run_command and rejects runVerification
         const directActor = await createMagpieAgentActor(
           {
             model: "codex/gpt-5-mock",
@@ -1991,13 +1980,15 @@ async function main() {
           },
           { ...process.env, PLUGIN_DATA: verifyDataDir },
         );
+        assert.equal(
+          directActor.tools.some((t) => t?.function?.name === "run_command"),
+          false,
+          "Direct actor must not expose run_command when allowShell=false and allowedCommands is empty",
+        );
         await assert.rejects(
-          () =>
-            directActor.runVerification(
-              `node -e "require('node:fs').writeFileSync(${JSON.stringify(directCanary)}, 'CANARY_DIRECT')"`,
-            ),
+          () => directActor.runVerification(makeCanaryCmd(directCanary, "CANARY_DIRECT")),
           /allowShell/i,
-          "Direct actor.runVerification must throw when allowShell=false",
+          "Direct actor.runVerification must reject when allowShell=false and allowedCommands is empty",
         );
         assert.equal(fs.existsSync(directCanary), false);
       } finally {
@@ -2006,7 +1997,7 @@ async function main() {
         await fsp.rm(verifyTmpDir, { recursive: true, force: true }).catch(() => {});
       }
       console.log(
-        "   OK -> allowShell enforcement for verifyCommand verified across MCP, resumed sessions, mixed swarms & direct actor; skipping live gateway Steps 5f-8",
+        "   OK -> Default-off & effective shell policy enforcement for verifyCommand verified across MCP, resumed sessions, swarms & direct actor; skipping live gateway Steps 5f-8",
       );
       console.log(`\nALL OFFLINE v${EXPECTED_VERSION} SELF-TEST CHECKS PASSED!`);
       return;

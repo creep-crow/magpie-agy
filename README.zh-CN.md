@@ -76,7 +76,7 @@ node scripts/mcp-server.mjs --cli swarm-status --id SWARM_ID --board --since 0
 
 ### 编辑、验证与合并
 
-- 文件编辑需要 `allowWrite`。Shell 命令使用你的本机账号权限，即使关闭文件编辑也可能改动文件。只为可信任务启用 `allowShell`。使用 `npm test` 等 `verifyCommand` 需要命令执行权限，非零退出码会将成员标记为失败。
+- 文件编辑需要 `allowWrite`。Shell 命令使用你的本机账号权限，即使关闭文件编辑也可能改动文件。只为可信任务启用 `allowShell`，或通过 `config.json`、CLI `--allow-cmd`/`--deny-cmd`、MCP 参数或蜂群启动表单配置受限的 `allowedCommands` 与 `deniedCommands`（采用最长前缀优先、等长拒绝，默认拦截 `rm`、`sudo`、`git push`、`curl | sh`、`Remove-Item`，并在受限策略下拦截复合命令与命令替换绕过）。`verifyCommand`（如 `npm test`）在未开启 `allowShell` 且 `allowedCommands` 为空时默认禁用，并且始终受当前生效的 `allowedCommands` / `deniedCommands` 策略约束；非零退出码会将成员标记为失败。
 - 在 Git 项目中启用 `isolatedWorktree` 并保持 `autoMergeWorktrees` 关闭，即可先审阅再手动合并。使用独立工作树的后续成员可以在合并前检查前置成员的改动。
 - 合并前先核对看板上的文件和验证结果。只有已完成的成员可以参与合并。若目标文件的基线已变、多人修改同一路径或本地改动产生冲突，先检查提示中的路径。写入中断后会尝试回滚，如有恢复失败，请保留提示中的备份。
 - 停止蜂群时可能清理临时工作树。请先检查或备份尚未合并的文件。

@@ -76,6 +76,56 @@ function normalizeStringArrayArg(val) {
   return [];
 }
 
+function normalizeOptionalWorkerFilterArg(rawWorkers) {
+  if (rawWorkers === undefined) return undefined;
+  if (rawWorkers === null) {
+    throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
+  }
+  const validateArray = (items) => {
+    if (items.length === 0) {
+      throw new Error("'workers' cannot be empty; omit 'workers' to target all workers.");
+    }
+    const seen = new Set();
+    const cleanedNames = [];
+    for (const item of items) {
+      if (typeof item !== "string") {
+        throw new Error("'workers' must contain only non-empty worker name strings.");
+      }
+      const cleaned = item.trim().replace(/^@/, "").trim();
+      if (!cleaned) {
+        throw new Error("'workers' must contain only non-empty worker name strings.");
+      }
+      if (seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      cleanedNames.push(cleaned);
+    }
+    return cleanedNames;
+  };
+  if (Array.isArray(rawWorkers)) {
+    return validateArray(rawWorkers);
+  }
+  if (typeof rawWorkers === "string") {
+    const trimmed = rawWorkers.trim();
+    if (!trimmed) {
+      throw new Error("'workers' cannot be empty; omit 'workers' to target all workers.");
+    }
+    if (trimmed.startsWith("[")) {
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
+      }
+      return validateArray(parsed);
+    }
+    return validateArray(trimmed.split(/[\r\n,]+/));
+  }
+  throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
+}
+
 function normalizeObjectArrayArg(val, fieldName) {
   if (Array.isArray(val)) return val;
   if (typeof val === "string" && val.trim().startsWith("[")) {
@@ -1661,12 +1711,11 @@ class MagpieMcpServer {
   }
 
   async #mergeSwarmWorktrees(swarmId, args = {}) {
-    const workers =
-      args.workers !== undefined && args.workers !== null ? normalizeStringArrayArg(args.workers) : undefined;
+    const workers = normalizeOptionalWorkerFilterArg(args.workers);
     const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(
       swarmId,
       process.env,
-      workers && workers.length > 0 ? { workers } : {},
+      workers !== undefined ? { workers } : {},
     );
     return {
       text: formatWorktreeMergeMarkdown(snapshot, mergeResult),
@@ -1678,12 +1727,11 @@ class MagpieMcpServer {
   }
 
   async #previewSwarmWorktrees(swarmId, args = {}) {
-    const workers =
-      args.workers !== undefined && args.workers !== null ? normalizeStringArrayArg(args.workers) : undefined;
+    const workers = normalizeOptionalWorkerFilterArg(args.workers);
     const file = typeof args.file === "string" && args.file.trim() ? args.file.trim() : undefined;
     const maxBytes = Number.isFinite(Number(args.maxBytes)) ? Number(args.maxBytes) : undefined;
     const { snapshot, diffPreview } = await previewMagpieSwarmWorktrees(swarmId, process.env, {
-      ...(workers && workers.length > 0 ? { workers } : {}),
+      ...(workers !== undefined ? { workers } : {}),
       ...(file ? { file } : {}),
       ...(maxBytes !== undefined ? { maxBytes } : {}),
     });
@@ -1697,12 +1745,11 @@ class MagpieMcpServer {
   }
 
   async #discardSwarmWorktrees(swarmId, args = {}) {
-    const workers =
-      args.workers !== undefined && args.workers !== null ? normalizeStringArrayArg(args.workers) : undefined;
+    const workers = normalizeOptionalWorkerFilterArg(args.workers);
     const { snapshot, discardResult } = await discardMagpieSwarmWorktrees(
       swarmId,
       process.env,
-      workers && workers.length > 0 ? { workers } : {},
+      workers !== undefined ? { workers } : {},
     );
     return {
       text: formatWorktreeDiscardMarkdown(snapshot, discardResult),

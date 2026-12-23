@@ -3443,6 +3443,7 @@ async function handleMergeWorktrees(workerNames) {
   const cleanWorkers = Array.isArray(workerNames)
     ? workerNames.map((n) => String(n || "").replace(/^@/, "").trim()).filter(Boolean)
     : [];
+  if (workerNames !== undefined && cleanWorkers.length === 0) return;
   const payload = { swarmId: targetSwarmId };
   if (cleanWorkers.length > 0) payload.workers = cleanWorkers;
 
@@ -3530,6 +3531,7 @@ async function handleDiscardWorktrees(workerNames) {
   const cleanWorkers = Array.isArray(workerNames)
     ? workerNames.map((n) => String(n || "").replace(/^@/, "").trim()).filter(Boolean)
     : [];
+  if (workerNames !== undefined && cleanWorkers.length === 0) return;
   const payload = { swarmId: targetSwarmId };
   if (cleanWorkers.length > 0) payload.workers = cleanWorkers;
 

@@ -1054,6 +1054,8 @@ function buildWorkerSnapshots(runtime) {
     status: w.status,
     isolatedWorktree: Boolean(w.isolatedWorktree),
     worktreePath: w.worktreePath || null,
+    worktreeMerged: Boolean(w.worktreeMerged),
+    worktreeDiscarded: Boolean(w.worktreeDiscarded),
     branch: w.branch || null,
     baseCommit: w.baseCommit || null,
     mainBaseCommit: w.mainBaseCommit || null,
@@ -1128,6 +1130,7 @@ function buildSnapshot(runtime) {
     overlappingFiles: computeOverlappingFiles(workers),
     worktreesCleanedUp: Boolean(runtime.worktreesCleanedUp),
     worktreeCleanupErrors: [...(runtime.worktreeCleanupErrors || [])],
+    mergedWorktreeWorkers: Array.from(getMergedWorkerNameSet(runtime)),
     worktreeMergeSummary: buildMergeSummarySnapshot(runtime.worktreeMergeSummary),
   };
 }
@@ -2376,24 +2379,84 @@ function buildCachedMergeResult(cached, fallbackSkippedWorkers = []) {
 }
 
 function normalizeWorkerNameFilter(rawWorkers) {
-  if (rawWorkers === undefined || rawWorkers === null) return null;
+  if (rawWorkers === undefined) return null;
   if (!Array.isArray(rawWorkers)) {
-    throw new Error("'workers' must be an array of worker names.");
+    throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
+  }
+  if (rawWorkers.length === 0) {
+    throw new Error("'workers' cannot be empty; omit 'workers' to target all workers.");
   }
   const seen = new Set();
   const names = [];
   for (const raw of rawWorkers) {
-    const cleaned = String(raw || "")
-      .trim()
-      .replace(/^@/, "");
-    if (!cleaned || seen.has(cleaned)) continue;
+    if (typeof raw !== "string") {
+      throw new Error("'workers' must contain only non-empty worker name strings.");
+    }
+    const cleaned = raw.trim().replace(/^@/, "").trim();
+    if (!cleaned) {
+      throw new Error("'workers' must contain only non-empty worker name strings.");
+    }
+    if (seen.has(cleaned)) continue;
     seen.add(cleaned);
     names.push(cleaned);
   }
-  return names.length > 0 ? names : null;
+  return names;
 }
 
-function findUnmergedAncestorConflicts(allWorkers, selectedNameSet) {
+function getMergedWorkerNameSet(runtimeOrSnapshot) {
+  const merged = new Set();
+  for (const w of runtimeOrSnapshot?.workers || []) {
+    if (w?.worktreeMerged === true && typeof w.name === "string" && w.name) {
+      merged.add(w.name);
+    }
+  }
+  for (const name of runtimeOrSnapshot?.mergedWorktreeWorkers || []) {
+    if (typeof name === "string" && name) {
+      merged.add(name);
+    }
+  }
+  if (
+    runtimeOrSnapshot?.worktreeMergeSummary?.ok === true &&
+    Array.isArray(runtimeOrSnapshot.worktreeMergeSummary.mergedWorkers)
+  ) {
+    for (const name of runtimeOrSnapshot.worktreeMergeSummary.mergedWorkers) {
+      if (typeof name === "string" && name) {
+        merged.add(name);
+      }
+    }
+  }
+  return merged;
+}
+
+function assertSwarmNotRunningForWorktreeMutation(target, safeId, actionLabel) {
+  if (!target || typeof target !== "object") return;
+  if (target.status === "running") {
+    const ownerPid = target.ownerPid;
+    const foreignAlive =
+      Number.isInteger(ownerPid) && ownerPid > 0 && ownerPid !== process.pid && isProcessAlive(ownerPid);
+    const ownerNote = foreignAlive ? ` (owned by active process PID ${ownerPid})` : "";
+    throw new Error(
+      `Cannot ${actionLabel} worktrees while swarm "${safeId}" is still running${ownerNote}. Stop the swarm first.`,
+    );
+  }
+  const allWorkers = Array.isArray(target.workers) ? target.workers : [];
+  const activeWorkers = allWorkers.filter(
+    (w) => w && (w.isRunningTurn || w.queuedInScheduler || w.status === "working" || w.status === "waiting"),
+  );
+  if (
+    activeWorkers.length > 0 ||
+    (target.runningCount || 0) > 0 ||
+    (Array.isArray(target.queue) && target.queue.length > 0)
+  ) {
+    const activeNames = activeWorkers.map((w) => `@${w.name}`).join(", ");
+    const detail = activeNames ? ` (${activeNames})` : "";
+    throw new Error(
+      `Cannot ${actionLabel} worktrees while worker(s) in swarm "${safeId}" are still active${detail}. Stop the swarm first.`,
+    );
+  }
+}
+
+function findUnmergedAncestorConflicts(allWorkers, selectedNameSet, mergedNameSet = new Set()) {
   const byName = new Map((allWorkers || []).map((w) => [w.name, w]));
   const allNameSet = new Set(byName.keys());
   const transitiveDeps = resolveTransitiveDependsOn(allWorkers || [], allNameSet);
@@ -2403,11 +2466,11 @@ function findUnmergedAncestorConflicts(allWorkers, selectedNameSet) {
     const ancestors = transitiveDeps.get(name) || [];
     const missingUnmerged = [];
     for (const ancName of ancestors) {
-      if (selectedNameSet.has(ancName)) continue;
       const anc = byName.get(ancName);
-      if (anc?.isolatedWorktree && anc.worktreePath && fs.existsSync(anc.worktreePath)) {
-        missingUnmerged.push(ancName);
-      }
+      if (!anc?.isolatedWorktree) continue;
+      if (selectedNameSet.has(ancName) && anc.status === "done") continue;
+      if (mergedNameSet.has(ancName) || anc.worktreeMerged === true) continue;
+      missingUnmerged.push(ancName);
     }
     if (missingUnmerged.length > 0) {
       missingUnmerged.sort((a, b) => a.localeCompare(b));
@@ -2521,34 +2584,34 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, option
 
   const existingNameSet = new Set(existingWorktrees.map((w) => w.name));
 
-  // Enforce DAG dependency ordering when selectively merging a subset of workers:
-  // refuse to merge a downstream worker while an isolated upstream ancestor still has an unmerged worktree on disk.
-  if (requestedSet) {
-    const depConflicts = findUnmergedAncestorConflicts(allWorkers, existingNameSet);
-    if (depConflicts.length > 0) {
-      const depDetails = depConflicts
-        .map(
-          (c) =>
-            `@${c.workers[0]} requires unmerged ancestor(s): ${c.missingDependencies.map((d) => `@${d}`).join(", ")}`,
-        )
-        .join("; ");
-      const depResult = {
-        ok: false,
-        mergedWorkers: [],
-        conflicts: depConflicts,
-        filesApplied: [],
-        skippedWorkers: cloneSkippedWorkers(skippedWorkers),
-        reason: `Selective merge blocked by unmerged DAG dependencies: ${depDetails}.`,
-      };
-      await recordWorktreeMergeOutcome(
-        runtimeOrSnapshot,
-        isLive,
-        depResult,
-        `Worktree merge aborted: ${depResult.reason}`,
-        env,
-      );
-      return depResult;
-    }
+  // Enforce DAG dependency ordering for both selective and unfiltered merges:
+  // refuse to merge a downstream worker unless every isolated upstream ancestor has already been
+  // merged cleanly or is included in this merge batch (missing, failed, or discarded ancestors block merge).
+  const mergedNameSet = getMergedWorkerNameSet(runtimeOrSnapshot);
+  const depConflicts = findUnmergedAncestorConflicts(allWorkers, existingNameSet, mergedNameSet);
+  if (depConflicts.length > 0) {
+    const depDetails = depConflicts
+      .map(
+        (c) =>
+          `@${c.workers[0]} requires unmerged ancestor(s): ${c.missingDependencies.map((d) => `@${d}`).join(", ")}`,
+      )
+      .join("; ");
+    const depResult = {
+      ok: false,
+      mergedWorkers: [],
+      conflicts: depConflicts,
+      filesApplied: [],
+      skippedWorkers: cloneSkippedWorkers(skippedWorkers),
+      reason: `Worktree merge blocked by unmerged DAG dependencies: ${depDetails}.`,
+    };
+    await recordWorktreeMergeOutcome(
+      runtimeOrSnapshot,
+      isLive,
+      depResult,
+      `Worktree merge aborted: ${depResult.reason}`,
+      env,
+    );
+    return depResult;
   }
 
   const effectiveDeps = resolveTransitiveDependsOn(allWorkers, existingNameSet);
@@ -2573,6 +2636,13 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, option
   // Clean up eligible worker worktrees only when the entire merge succeeded (keep all worktrees intact on conflict for retry, and preserve skipped/unselected worktrees).
   const mergedSet = new Set(mergeResult.mergedWorkers);
   const mergedWorktreeWorkers = mergeResult.ok ? existingWorktrees.filter((w) => mergedSet.has(w.name)) : [];
+  if (mergeResult.ok && mergedWorktreeWorkers.length > 0) {
+    for (const w of mergedWorktreeWorkers) {
+      w.worktreeMerged = true;
+      w.worktreeDiscarded = false;
+    }
+    runtimeOrSnapshot.mergedWorktreeWorkers = Array.from(new Set([...mergedNameSet, ...mergeResult.mergedWorkers]));
+  }
   const toCleanup = mergedWorktreeWorkers.map((w) => ({
     worktreePath: w.worktreePath,
     branch: w.branch || getWorkerWorktreeBranch(runtimeOrSnapshot.swarmId, w.name),
@@ -2604,10 +2674,7 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, option
     ? {
         ...mergeResult,
         mergedWorkers: Array.from(
-          new Set([
-            ...(prevSummary?.ok === true && Array.isArray(prevSummary.mergedWorkers) ? prevSummary.mergedWorkers : []),
-            ...mergeResult.mergedWorkers,
-          ]),
+          new Set([...getMergedWorkerNameSet(runtimeOrSnapshot), ...mergeResult.mergedWorkers]),
         ),
         filesApplied: Array.from(
           new Set([
@@ -2855,6 +2922,8 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       filesRead: [],
       filesModified: [],
       diffStat: "",
+      worktreeMerged: false,
+      worktreeDiscarded: false,
       verifyResult: null,
       tokens: buildWorkerTokensFromUsage(),
       lastSummary: "",
@@ -2945,6 +3014,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     workerMap: new Map(workerStates.map((w) => [w.name, w])),
     worktreesCleanedUp: false,
     worktreeCleanupErrors: [],
+    mergedWorktreeWorkers: [],
     worktreeMergeSummary: null,
     queue: [],
     runningCount: 0,
@@ -3541,6 +3611,8 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
     w.error = null;
     w.stagingConflicts = null;
     w.verifyResult = null;
+    w.worktreeMerged = false;
+    w.worktreeDiscarded = false;
     w.failedByUpstreamCascade = false;
     w.waitingOnPeer = null;
     w.inbox = [];
@@ -3989,8 +4061,9 @@ export async function previewMagpieSwarmWorktrees(swarmId, env = process.env, op
     maxLines: options?.maxLines,
   });
 
-  // Attach worker status metadata and any DAG unmerged-dependency conflicts for filtered previews
-  const depConflicts = requestedSet ? findUnmergedAncestorConflicts(allWorkers, candidateNameSet) : [];
+  // Attach worker status metadata and any DAG unmerged-dependency conflicts (for both filtered and unfiltered previews)
+  const mergedNameSet = getMergedWorkerNameSet(target);
+  const depConflicts = findUnmergedAncestorConflicts(allWorkers, candidateNameSet, mergedNameSet);
   if (depConflicts.length > 0) {
     preview.conflicts = [...preview.conflicts, ...depConflicts];
     preview.ok = false;
@@ -4024,6 +4097,7 @@ export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env, opti
   const live = active && active.dataDir === dataDir ? active : getRecentRecoverableRuntime(dataDir, safeId);
 
   if (live) {
+    assertSwarmNotRunningForWorktreeMutation(live, safeId, "merge");
     const mergeResult = await performWorktreeMerge(live, env, options);
     const snap = buildSnapshot(live);
     if (live.status !== "running") {
@@ -4039,6 +4113,7 @@ export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env, opti
   if (!diskSnap) {
     throw new Error(`Swarm "${safeId}" not found.`);
   }
+  assertSwarmNotRunningForWorktreeMutation(diskSnap, safeId, "merge");
   const mergeResult = await performWorktreeMerge(diskSnap, env, options);
   return {
     snapshot: diskSnap,
@@ -4063,6 +4138,8 @@ export async function discardMagpieSwarmWorktrees(swarmId, env = process.env, op
   if (!target) {
     throw new Error(`Swarm "${safeId}" not found.`);
   }
+
+  assertSwarmNotRunningForWorktreeMutation(target, safeId, "discard");
 
   const allWorkers = Array.isArray(target.workers) ? target.workers : [];
   const allWorkerByName = new Map(allWorkers.map((w) => [w.name, w]));
@@ -4130,6 +4207,7 @@ export async function discardMagpieSwarmWorktrees(swarmId, env = process.env, op
     const absWt = path.resolve(w.worktreePath);
     if (removedSet.has(absWt) || !fs.existsSync(absWt)) {
       w.worktreePath = null;
+      w.worktreeDiscarded = true;
       discardedWorkers.push(w.name);
     } else {
       failedWorkers.push(w);

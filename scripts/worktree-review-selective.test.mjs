@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
@@ -42,7 +42,15 @@ async function initTempGitRepo(prefix = "magpie-wt-review-") {
   return { tmpRoot, repoDir, dataDir, baseCommit };
 }
 
-async function seedPersistedSwarm({ dataDir, swarmId, repoDir, baseCommit, status = "done", workers }) {
+async function seedPersistedSwarm({
+  dataDir,
+  swarmId,
+  repoDir,
+  baseCommit,
+  status = "done",
+  ownerPid = null,
+  workers,
+}) {
   const swarmsDir = path.join(dataDir, "swarms");
   await fsp.mkdir(swarmsDir, { recursive: true });
   const now = new Date().toISOString();
@@ -51,6 +59,7 @@ async function seedPersistedSwarm({ dataDir, swarmId, repoDir, baseCommit, statu
     title: "Worktree Review Test Swarm",
     objective: "Test selective merge and diff review",
     status,
+    ownerPid,
     mode: "worktree",
     workspaceRoot: repoDir,
     worktreesCleanedUp: false,
@@ -488,6 +497,480 @@ test("MCP tools expose diff preview, selective merge, and selective discard via 
     } else {
       process.env.MAGPIE_BRIDGE_DATA_DIR = prevDataDir;
     }
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("empty and invalid workers filters are rejected at both engine and MCP layers and leave worktrees intact", async () => {
+  const { tmpRoot, repoDir, dataDir, baseCommit } = await initTempGitRepo("magpie-empty-filter-");
+  const env = { ...process.env, MAGPIE_BRIDGE_DATA_DIR: dataDir };
+  const prevDataDir = process.env.MAGPIE_BRIDGE_DATA_DIR;
+  process.env.MAGPIE_BRIDGE_DATA_DIR = dataDir;
+  try {
+    const swarmId = "swarm-empty-filter";
+    const wtA = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId,
+      workerName: "alpha",
+      dataDir,
+      baseCommit,
+    });
+    const wtB = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId,
+      workerName: "beta",
+      dataDir,
+      baseCommit,
+    });
+
+    await fsp.writeFile(path.join(wtA.worktreePath, "a.txt"), "alpha\n", "utf8");
+    await fsp.writeFile(path.join(wtB.worktreePath, "b.txt"), "beta\n", "utf8");
+
+    await seedPersistedSwarm({
+      dataDir,
+      swarmId,
+      repoDir,
+      baseCommit,
+      status: "completed",
+      workers: [
+        {
+          name: "alpha",
+          status: "done",
+          dependsOn: [],
+          isolatedWorktree: true,
+          worktreePath: wtA.worktreePath,
+          branch: wtA.branch,
+          baseCommit,
+        },
+        {
+          name: "beta",
+          status: "done",
+          dependsOn: [],
+          isolatedWorktree: true,
+          worktreePath: wtB.worktreePath,
+          branch: wtB.branch,
+          baseCommit,
+        },
+      ],
+    });
+
+    const invalidEngineSelections = [[], [""], ["  ", "@"], ["alpha", ""], ["alpha", 42], null, 123, "alpha"];
+    for (const badWorkers of invalidEngineSelections) {
+      await assert.rejects(() => mergeMagpieSwarmWorktrees(swarmId, env, { workers: badWorkers }), /'workers'/);
+      await assert.rejects(() => discardMagpieSwarmWorktrees(swarmId, env, { workers: badWorkers }), /'workers'/);
+      await assert.rejects(() => previewMagpieSwarmWorktrees(swarmId, env, { workers: badWorkers }), /'workers'/);
+    }
+
+    const server = new MagpieMcpServer({ workspaceDir: repoDir, env });
+    const invalidMcpSelections = [[], [""], ["  ", "@"], ["alpha", ""], null, "", "[]", 123];
+    for (const badWorkers of invalidMcpSelections) {
+      for (const action of ["diff", "merge", "discard"]) {
+        await assert.rejects(
+          () =>
+            server.handleToolCall("magpie_swarm_control", {
+              swarmId,
+              action,
+              workers: badWorkers,
+            }),
+          /'workers'/,
+          `control action=${action} should reject workers=${JSON.stringify(badWorkers)}`,
+        );
+      }
+      for (const toolName of [
+        "magpie_ui_preview_worktree_diff",
+        "magpie_ui_merge_worktrees",
+        "magpie_ui_discard_worktrees",
+      ]) {
+        await assert.rejects(
+          () =>
+            server.handleToolCall(toolName, {
+              swarmId,
+              workers: badWorkers,
+            }),
+          /'workers'/,
+          `${toolName} should reject workers=${JSON.stringify(badWorkers)}`,
+        );
+      }
+    }
+
+    // All worktrees and repoRoot must remain completely untouched
+    assert.equal(fs.existsSync(wtA.worktreePath), true);
+    assert.equal(fs.existsSync(wtB.worktreePath), true);
+    assert.equal(fs.existsSync(path.join(repoDir, "a.txt")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, "b.txt")), false);
+
+    // Omitting `workers` still targets all workers
+    const omittedMerge = await server.handleToolCall("magpie_ui_merge_worktrees", { swarmId });
+    assert.equal(omittedMerge.isError, undefined);
+    assert.equal(omittedMerge.structuredContent.mergeResult.ok, true);
+    assert.deepEqual(omittedMerge.structuredContent.mergeResult.mergedWorkers.sort(), ["alpha", "beta"]);
+    assert.equal(fs.existsSync(path.join(repoDir, "a.txt")), true);
+    assert.equal(fs.existsSync(path.join(repoDir, "b.txt")), true);
+  } finally {
+    if (prevDataDir === undefined) {
+      delete process.env.MAGPIE_BRIDGE_DATA_DIR;
+    } else {
+      process.env.MAGPIE_BRIDGE_DATA_DIR = prevDataDir;
+    }
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("running swarms including foreign-process snapshots reject merge and discard and leave worktrees intact", async () => {
+  const { tmpRoot, repoDir, dataDir, baseCommit } = await initTempGitRepo("magpie-running-guard-");
+  const env = { ...process.env, MAGPIE_BRIDGE_DATA_DIR: dataDir };
+  const prevDataDir = process.env.MAGPIE_BRIDGE_DATA_DIR;
+  process.env.MAGPIE_BRIDGE_DATA_DIR = dataDir;
+  const foreignProc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30000)"], { stdio: "ignore" });
+  try {
+    assert.ok(Number.isInteger(foreignProc.pid) && foreignProc.pid > 0 && foreignProc.pid !== process.pid);
+    const swarmId = "swarm-running-foreign";
+    const wtDone = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId,
+      workerName: "alpha",
+      dataDir,
+      baseCommit,
+    });
+    const wtWorking = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId,
+      workerName: "beta",
+      dataDir,
+      baseCommit,
+    });
+
+    await fsp.writeFile(path.join(wtDone.worktreePath, "alpha.txt"), "done edit\n", "utf8");
+    await fsp.writeFile(path.join(wtWorking.worktreePath, "beta.txt"), "in-progress edit\n", "utf8");
+
+    // Note: `isRunningTurn` is intentionally absent, matching real persisted snapshots on disk
+    await seedPersistedSwarm({
+      dataDir,
+      swarmId,
+      repoDir,
+      baseCommit,
+      status: "running",
+      ownerPid: foreignProc.pid,
+      workers: [
+        {
+          name: "alpha",
+          status: "done",
+          dependsOn: [],
+          isolatedWorktree: true,
+          worktreePath: wtDone.worktreePath,
+          branch: wtDone.branch,
+          baseCommit,
+        },
+        {
+          name: "beta",
+          status: "working",
+          dependsOn: [],
+          isolatedWorktree: true,
+          worktreePath: wtWorking.worktreePath,
+          branch: wtWorking.branch,
+          baseCommit,
+        },
+      ],
+    });
+
+    // Engine rejects both unfiltered and selective merge/discard on running foreign-owned swarm
+    await assert.rejects(() => mergeMagpieSwarmWorktrees(swarmId, env), /still running/i);
+    await assert.rejects(() => mergeMagpieSwarmWorktrees(swarmId, env, { workers: ["alpha"] }), /still running/i);
+    await assert.rejects(() => discardMagpieSwarmWorktrees(swarmId, env), /still running/i);
+    await assert.rejects(() => discardMagpieSwarmWorktrees(swarmId, env, { workers: ["alpha"] }), /still running/i);
+
+    // MCP tools also reject
+    const server = new MagpieMcpServer({ workspaceDir: repoDir, env });
+    await assert.rejects(
+      () => server.handleToolCall("magpie_ui_merge_worktrees", { swarmId, workers: ["alpha"] }),
+      new RegExp(`still running.*PID ${foreignProc.pid}`, "i"),
+    );
+    await assert.rejects(
+      () => server.handleToolCall("magpie_ui_discard_worktrees", { swarmId, workers: ["alpha"] }),
+      new RegExp(`still running.*PID ${foreignProc.pid}`, "i"),
+    );
+
+    // Read-only preview is still allowed
+    const { diffPreview } = await previewMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(diffPreview.workers.length, 2);
+
+    // Worktrees and repoRoot remain intact
+    assert.equal(fs.existsSync(wtDone.worktreePath), true);
+    assert.equal(fs.existsSync(wtWorking.worktreePath), true);
+    assert.equal(fs.existsSync(path.join(repoDir, "alpha.txt")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, "beta.txt")), false);
+  } finally {
+    try {
+      foreignProc.kill("SIGKILL");
+    } catch {
+      // ignore
+    }
+    if (prevDataDir === undefined) {
+      delete process.env.MAGPIE_BRIDGE_DATA_DIR;
+    } else {
+      process.env.MAGPIE_BRIDGE_DATA_DIR = prevDataDir;
+    }
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("discarded or missing DAG ancestor blocks dependent worker in filtered and unfiltered preview and merge", async () => {
+  const { tmpRoot, repoDir, dataDir, baseCommit } = await initTempGitRepo("magpie-discarded-anc-");
+  const env = { ...process.env, MAGPIE_BRIDGE_DATA_DIR: dataDir };
+  try {
+    // Part A: Discarded ancestor blocks both unfiltered and selective merge/preview
+    const swarmId = "swarm-discarded-parent";
+    const wtApi = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId,
+      workerName: "api",
+      dataDir,
+      baseCommit,
+    });
+    const wtUi = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId,
+      workerName: "ui",
+      dataDir,
+      baseCommit,
+    });
+    const wtDocs = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId,
+      workerName: "docs",
+      dataDir,
+      baseCommit,
+    });
+
+    await fsp.writeFile(path.join(wtApi.worktreePath, "api.js"), "export const api = 1;\n", "utf8");
+    await fsp.writeFile(path.join(wtUi.worktreePath, "ui.js"), "export const ui = 2;\n", "utf8");
+    await fsp.writeFile(path.join(wtDocs.worktreePath, "docs.md"), "# Docs\n", "utf8");
+
+    await seedPersistedSwarm({
+      dataDir,
+      swarmId,
+      repoDir,
+      baseCommit,
+      status: "completed",
+      workers: [
+        {
+          name: "api",
+          status: "done",
+          dependsOn: [],
+          isolatedWorktree: true,
+          worktreePath: wtApi.worktreePath,
+          branch: wtApi.branch,
+          baseCommit,
+        },
+        {
+          name: "ui",
+          status: "done",
+          dependsOn: ["api"],
+          isolatedWorktree: true,
+          worktreePath: wtUi.worktreePath,
+          branch: wtUi.branch,
+          baseCommit,
+        },
+        {
+          name: "docs",
+          status: "done",
+          dependsOn: [],
+          isolatedWorktree: true,
+          worktreePath: wtDocs.worktreePath,
+          branch: wtDocs.branch,
+          baseCommit,
+        },
+      ],
+    });
+
+    // Discard upstream parent "api"
+    const { discardResult } = await discardMagpieSwarmWorktrees(swarmId, env, { workers: ["api"] });
+    assert.equal(discardResult.ok, true);
+    assert.equal(fs.existsSync(wtApi.worktreePath), false);
+
+    // Unfiltered preview must report unmerged-dependency for "ui"
+    const { diffPreview: unfilteredPreview } = await previewMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(unfilteredPreview.ok, false);
+    assert.ok(
+      unfilteredPreview.conflicts.some(
+        (c) => c.reason === "unmerged-dependency" && c.workers.includes("ui") && c.missingDependencies.includes("api"),
+      ),
+    );
+
+    // Filtered preview for "ui" must also report unmerged-dependency
+    const { diffPreview: filteredPreview } = await previewMagpieSwarmWorktrees(swarmId, env, { workers: ["ui"] });
+    assert.equal(filteredPreview.ok, false);
+    assert.ok(
+      filteredPreview.conflicts.some(
+        (c) => c.reason === "unmerged-dependency" && c.workers.includes("ui") && c.missingDependencies.includes("api"),
+      ),
+    );
+
+    // Unfiltered merge must abort atomically and leave ui + docs worktrees and repoRoot intact
+    const { mergeResult: unfilteredMerge } = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(unfilteredMerge.ok, false);
+    assert.ok(
+      unfilteredMerge.conflicts.some(
+        (c) => c.reason === "unmerged-dependency" && c.workers.includes("ui") && c.missingDependencies.includes("api"),
+      ),
+    );
+    assert.equal(fs.existsSync(path.join(repoDir, "ui.js")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, "docs.md")), false);
+    assert.equal(fs.existsSync(wtUi.worktreePath), true);
+    assert.equal(fs.existsSync(wtDocs.worktreePath), true);
+
+    // Selective merge of "ui" must also abort and leave ui worktree intact
+    const { mergeResult: selectiveUiMerge } = await mergeMagpieSwarmWorktrees(swarmId, env, { workers: ["ui"] });
+    assert.equal(selectiveUiMerge.ok, false);
+    assert.equal(fs.existsSync(path.join(repoDir, "ui.js")), false);
+    assert.equal(fs.existsSync(wtUi.worktreePath), true);
+
+    // Independent worker "docs" can still be selectively merged while "ui" stays intact
+    const { mergeResult: selectiveDocsMerge } = await mergeMagpieSwarmWorktrees(swarmId, env, { workers: ["docs"] });
+    assert.equal(selectiveDocsMerge.ok, true);
+    assert.equal(fs.existsSync(path.join(repoDir, "docs.md")), true);
+    assert.equal(fs.existsSync(wtDocs.worktreePath), false);
+    assert.equal(fs.existsSync(wtUi.worktreePath), true);
+
+    // Part B: Missing (externally deleted) ancestor worktree also blocks dependent worker
+    const swarmIdMissing = "swarm-missing-parent";
+    const wtP = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId: swarmIdMissing,
+      workerName: "parent",
+      dataDir,
+      baseCommit,
+    });
+    const wtC = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId: swarmIdMissing,
+      workerName: "child",
+      dataDir,
+      baseCommit,
+    });
+    await fsp.writeFile(path.join(wtC.worktreePath, "child.js"), "export const child = 1;\n", "utf8");
+    await seedPersistedSwarm({
+      dataDir,
+      swarmId: swarmIdMissing,
+      repoDir,
+      baseCommit,
+      status: "completed",
+      workers: [
+        {
+          name: "parent",
+          status: "done",
+          dependsOn: [],
+          isolatedWorktree: true,
+          worktreePath: wtP.worktreePath,
+          branch: wtP.branch,
+          baseCommit,
+        },
+        {
+          name: "child",
+          status: "done",
+          dependsOn: ["parent"],
+          isolatedWorktree: true,
+          worktreePath: wtC.worktreePath,
+          branch: wtC.branch,
+          baseCommit,
+        },
+      ],
+    });
+    // Externally remove parent worktree path without merging it
+    await fsp.rm(wtP.worktreePath, { recursive: true, force: true });
+
+    const { diffPreview: missingPreview } = await previewMagpieSwarmWorktrees(swarmIdMissing, env);
+    assert.equal(missingPreview.ok, false);
+    assert.ok(
+      missingPreview.conflicts.some(
+        (c) =>
+          c.reason === "unmerged-dependency" && c.workers.includes("child") && c.missingDependencies.includes("parent"),
+      ),
+    );
+    const { mergeResult: missingMerge } = await mergeMagpieSwarmWorktrees(swarmIdMissing, env);
+    assert.equal(missingMerge.ok, false);
+    assert.equal(fs.existsSync(path.join(repoDir, "child.js")), false);
+    assert.equal(fs.existsSync(wtC.worktreePath), true);
+
+    // Part C: Successfully merged ancestor remains recognized even after an unrelated failed merge
+    const swarmIdSeq = "swarm-merged-survives-fail";
+    const wtBase = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId: swarmIdSeq,
+      workerName: "base",
+      dataDir,
+      baseCommit,
+    });
+    const wtDep = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId: swarmIdSeq,
+      workerName: "dep",
+      dataDir,
+      baseCommit,
+    });
+    const wtOther = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId: swarmIdSeq,
+      workerName: "other",
+      dataDir,
+      baseCommit,
+    });
+    await fsp.writeFile(path.join(wtBase.worktreePath, "base.js"), "export const b = 1;\n", "utf8");
+    await fsp.writeFile(path.join(wtDep.worktreePath, "dep.js"), "export const d = 2;\n", "utf8");
+    await fsp.writeFile(path.join(wtOther.worktreePath, "README.md"), "# conflicting edit\n", "utf8");
+    await seedPersistedSwarm({
+      dataDir,
+      swarmId: swarmIdSeq,
+      repoDir,
+      baseCommit,
+      status: "completed",
+      workers: [
+        {
+          name: "base",
+          status: "done",
+          dependsOn: [],
+          isolatedWorktree: true,
+          worktreePath: wtBase.worktreePath,
+          branch: wtBase.branch,
+          baseCommit,
+        },
+        {
+          name: "dep",
+          status: "done",
+          dependsOn: ["base"],
+          isolatedWorktree: true,
+          worktreePath: wtDep.worktreePath,
+          branch: wtDep.branch,
+          baseCommit,
+        },
+        {
+          name: "other",
+          status: "done",
+          dependsOn: [],
+          isolatedWorktree: true,
+          worktreePath: wtOther.worktreePath,
+          branch: wtOther.branch,
+          baseCommit,
+        },
+      ],
+    });
+
+    const { mergeResult: baseMerged } = await mergeMagpieSwarmWorktrees(swarmIdSeq, env, { workers: ["base"] });
+    assert.equal(baseMerged.ok, true);
+
+    // Dirty README.md in repoDir so merging "other" fails and overwrites worktreeMergeSummary with ok=false
+    await fsp.writeFile(path.join(repoDir, "README.md"), "# dirty main\n", "utf8");
+    const { mergeResult: otherFailed } = await mergeMagpieSwarmWorktrees(swarmIdSeq, env, { workers: ["other"] });
+    assert.equal(otherFailed.ok, false);
+
+    // Restore clean README.md, then verify "dep" STILL sees "base" as successfully merged and merges cleanly!
+    runGit(["checkout", "--", "README.md"], repoDir);
+    const { diffPreview: depPreview } = await previewMagpieSwarmWorktrees(swarmIdSeq, env, { workers: ["dep"] });
+    assert.equal(depPreview.ok, true);
+    const { mergeResult: depMerged } = await mergeMagpieSwarmWorktrees(swarmIdSeq, env, { workers: ["dep"] });
+    assert.equal(depMerged.ok, true);
+    assert.equal(fs.existsSync(path.join(repoDir, "dep.js")), true);
+  } finally {
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
 });

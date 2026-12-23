@@ -371,9 +371,7 @@ test("swarm-level maxBudgetUsd stops swarm, posts board notice, and preserves is
       "Partial edits in isolated worktree must remain intact",
     );
 
-    const budgetBoardMsg = snap.board.find(
-      (m) => m.from === "system" && /USD budget cap/i.test(m.text),
-    );
+    const budgetBoardMsg = snap.board.find((m) => m.from === "system" && /USD budget cap/i.test(m.text));
     assert.ok(budgetBoardMsg, "Expected system budget-limit notice on swarm board");
 
     // Verify delta snapshot carries budget and USD spend fields

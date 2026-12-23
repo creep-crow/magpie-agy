@@ -80,6 +80,7 @@ The second worker waits for the first to finish. Use the board to read the hando
 - In a Git project, set `isolatedWorktree` to `true` and keep `autoMergeWorktrees` off for manual review. Dependent workers in isolated worktrees can review changes from their prerequisites before merging into your workspace.
 - Review the board’s file list and verification results. Only completed workers are eligible for merge. If a target file has changed since the worker started, edits overlap or local changes conflict, inspect the reported paths before trying again. A failed write triggers a rollback attempt. If restoration is incomplete, keep the reported backups.
 - Review or back up any unmerged files before stopping a swarm. Stopping it can remove its temporary worktrees.
+- Pass `--max-budget-usd <usd>` on the CLI `agent` command or `maxBudgetUsd` on `magpie_agent_task` and `magpie_swarm` (top-level and per-worker) to enforce hard USD spend caps. When a swarm stops due to a budget cap, isolated git worktrees are preserved for inspection or merge. Because usage settles per API response, parallel in-flight worker calls can overshoot a swarm-wide cap by at most one active request per concurrent worker.
 
 ## Terminal reference
 

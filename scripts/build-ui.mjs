@@ -328,6 +328,7 @@ html[data-surface="full"] .app-shell {
 .recent-item:focus-visible,
 .worker-name-btn:focus-visible,
 .worker-summary:focus-visible,
+.badge-verify-toggle:focus-visible,
 .form-error-summary a:focus-visible,
 #board-scroll:focus-visible,
 input[type="checkbox"]:focus-visible {
@@ -355,6 +356,7 @@ input[type="checkbox"]:focus-visible {
   .recent-item:focus-visible,
   .worker-name-btn:focus-visible,
   .worker-summary:focus-visible,
+  .badge-verify-toggle:focus-visible,
   .form-error-summary a:focus-visible,
   #board-scroll:focus-visible,
   input[type="checkbox"]:focus-visible {
@@ -1021,6 +1023,22 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   color: var(--tx-danger);
 }
 
+.badge-verify-toggle {
+  font-family: var(--mono);
+  cursor: pointer;
+  appearance: none;
+  -webkit-appearance: none;
+  transition: filter 120ms ease, box-shadow 120ms ease;
+}
+
+.badge-verify-toggle:hover {
+  filter: brightness(0.96);
+}
+
+.badge-verify-toggle.expanded {
+  box-shadow: inset 0 0 0 1px currentColor;
+}
+
 .badge-worktree {
   font-family: var(--mono);
   color: var(--tx-2);
@@ -1109,6 +1127,126 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   padding: 5px 7px;
   white-space: pre-wrap;
   word-break: break-word;
+}
+
+.verify-drawer {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--bd-1);
+  border-radius: var(--r-md);
+  background: var(--bg-2);
+  overflow: hidden;
+  min-width: 0;
+}
+
+.verify-drawer-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 9px;
+  background: var(--bg-3);
+  border-bottom: 1px solid var(--bd-2);
+  min-width: 0;
+}
+
+.verify-drawer-cmd {
+  font-family: var(--mono);
+  font-size: 11px;
+  color: var(--tx-1);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.verify-drawer-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.verify-drawer-duration {
+  font-family: var(--mono);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--tx-2);
+}
+
+.verify-drawer-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px;
+  max-height: 320px;
+  overflow-y: auto;
+  min-width: 0;
+}
+
+.verify-pane {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px 8px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--bd-2);
+  background: var(--bg-1);
+  min-width: 0;
+}
+
+.verify-pane-stderr {
+  background: var(--bg-danger);
+  border-color: var(--bd-danger);
+}
+
+.verify-pane-label {
+  font-size: 10px;
+  font-weight: 700;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--tx-3);
+}
+
+.verify-pane-stderr .verify-pane-label {
+  color: var(--tx-danger);
+}
+
+.verify-pane-pre {
+  margin: 0;
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow: auto;
+  color: var(--tx-2);
+}
+
+.verify-pane-stderr .verify-pane-pre {
+  color: var(--tx-danger);
+}
+
+.verify-pane-pre.verify-pane-empty {
+  color: var(--tx-3);
+  font-style: italic;
+}
+
+.verify-drawer-actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 6px;
+  padding: 6px 8px;
+  background: var(--bg-1);
+  border-top: 1px solid var(--bd-2);
+}
+
+.verify-drawer-actions .btn {
+  font-size: 11px;
+  padding: 3px 8px;
 }
 
 .files-row {
@@ -2221,6 +2359,7 @@ const state = {
   filterKind: "all",
   autoScroll: true,
   expandedWorkers: new Set(),
+  expandedVerifyLogs: new Set(),
   lastRenderedBoardKey: "",
   lastRenderedSeqCount: 0,
   lastBoardFilterKey: "",
@@ -2237,6 +2376,7 @@ const state = {
     title: "",
     model: "",
     workspaceRoot: "",
+    maxBudgetUsd: "",
     allowWrite: true,
     allowShell: false,
     isolatedWorktree: false,
@@ -2364,6 +2504,40 @@ function formatTokens(n) {
   return String(num);
 }
 
+function formatUsd(val) {
+  if (typeof val !== "number" || !Number.isFinite(val)) return null;
+  if (val === 0) return "$0.00";
+  const abs = Math.abs(val);
+  const sign = val < 0 ? "-" : "";
+  if (abs < 0.0001) return sign + "$" + abs.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+  if (abs < 0.01) return sign + "$" + abs.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+  if (abs < 10) {
+    const fixed4 = abs.toFixed(4);
+    const trimmed = fixed4.replace(/0+$/, "");
+    const parts = trimmed.split(".");
+    const decimals = parts[1] || "";
+    if (decimals.length <= 2) return sign + "$" + abs.toFixed(2);
+    return sign + "$" + trimmed;
+  }
+  return sign + "$" + abs.toFixed(2);
+}
+
+function hasWorkerUnpricedSpend(w) {
+  if (!w || !w.tokens) return false;
+  const tok = w.tokens;
+  const hasCost = typeof tok.estimatedCostUsd === "number" && Number.isFinite(tok.estimatedCostUsd);
+  const unpricedCalls =
+    Number(tok.unpricedCalls || 0) +
+    Number((tok.failedAttemptUsage && tok.failedAttemptUsage.unpricedCalls) || 0);
+  if (unpricedCalls > 0) return true;
+  const reported = Number(tok.reportedUsageCalls || 0);
+  const failed = Number((tok.failedAttemptUsage && tok.failedAttemptUsage.attempts) || 0);
+  const totalTok =
+    Number(tok.total || tok.totalTokens || 0) ||
+    Number(tok.prompt || 0) + Number(tok.completion || 0);
+  return !hasCost && (reported > 0 || failed > 0 || totalTok > 0);
+}
+
 function formatClockTime(ts) {
   if (!ts) return "";
   const d = new Date(ts);
@@ -2487,6 +2661,14 @@ function formatKindLabel(kind) {
   return KIND_LABELS[key] || String(kind || "消息");
 }
 
+function formatVerifyDuration(ms) {
+  if (ms == null) return "";
+  const num = Number(ms);
+  if (!Number.isFinite(num) || num < 0) return "";
+  if (num < 1000) return Math.round(num) + "ms";
+  return (num / 1000).toFixed(1) + "s";
+}
+
 function getVerifyBadgeInfo(verifyResult) {
   if (verifyResult == null) return null;
   if (typeof verifyResult === "boolean") {
@@ -2494,6 +2676,12 @@ function getVerifyBadgeInfo(verifyResult) {
       ok: verifyResult,
       label: verifyResult ? "校验通过" : "校验失败",
       detail: "",
+      command: "",
+      exitCode: verifyResult ? 0 : null,
+      timedOut: false,
+      durationMs: null,
+      stdout: "",
+      stderr: "",
     };
   }
   if (typeof verifyResult === "string") {
@@ -2503,6 +2691,12 @@ function getVerifyBadgeInfo(verifyResult) {
       ok,
       label: ok ? "校验通过" : "校验失败",
       detail: verifyResult,
+      command: "",
+      exitCode: ok ? 0 : null,
+      timedOut: false,
+      durationMs: null,
+      stdout: ok ? verifyResult : "",
+      stderr: ok ? "" : verifyResult,
     };
   }
   if (typeof verifyResult === "object") {
@@ -2512,18 +2706,98 @@ function getVerifyBadgeInfo(verifyResult) {
         : typeof verifyResult.passed === "boolean"
         ? verifyResult.passed
         : verifyResult.exitCode === 0;
+    const command = typeof verifyResult.command === "string" ? verifyResult.command : "";
+    const exitCode =
+      verifyResult.exitCode != null && Number.isFinite(Number(verifyResult.exitCode))
+        ? Number(verifyResult.exitCode)
+        : null;
+    const timedOut = Boolean(verifyResult.timedOut);
+    const durationMs =
+      verifyResult.durationMs != null && Number.isFinite(Number(verifyResult.durationMs))
+        ? Number(verifyResult.durationMs)
+        : null;
+    const stdout = typeof verifyResult.stdout === "string" ? verifyResult.stdout : "";
+    const stderr = typeof verifyResult.stderr === "string" ? verifyResult.stderr : "";
     const detail =
       verifyResult.summary ||
       verifyResult.output ||
-      verifyResult.command ||
-      (verifyResult.exitCode != null ? "退出码 " + verifyResult.exitCode : "");
+      command ||
+      (timedOut ? "校验超时" : exitCode != null ? "退出码 " + exitCode : "");
+    let label = ok ? "校验通过" : "校验失败";
+    if (!ok) {
+      if (timedOut) {
+        label = exitCode != null ? "校验超时 · EXIT " + exitCode : "校验超时";
+      } else if (exitCode != null) {
+        label = "校验失败 · EXIT " + exitCode;
+      }
+    }
     return {
       ok,
-      label: ok ? "校验通过" : "校验失败",
+      label,
       detail: String(detail || ""),
+      command,
+      exitCode,
+      timedOut,
+      durationMs,
+      stdout,
+      stderr,
     };
   }
   return null;
+}
+
+function formatVerifyClipboardText(workerName, verify) {
+  const parts = [];
+  if (workerName) parts.push("Worker: @" + workerName);
+  if (verify.command) parts.push("Command: " + verify.command);
+  const statusParts = [];
+  if (verify.timedOut) statusParts.push("TIMEOUT");
+  if (verify.exitCode != null) statusParts.push("EXIT " + verify.exitCode);
+  else statusParts.push(verify.ok ? "PASS" : "FAIL");
+  const dur = formatVerifyDuration(verify.durationMs);
+  if (dur) statusParts.push(dur);
+  parts.push("Status: " + statusParts.join(" · "));
+  if (verify.stderr) {
+    parts.push("");
+    parts.push("STDERR:");
+    parts.push(verify.stderr);
+  }
+  if (verify.stdout) {
+    parts.push("");
+    parts.push("STDOUT:");
+    parts.push(verify.stdout);
+  }
+  return parts.join("\n");
+}
+
+async function copyTextToClipboard(text) {
+  if (navigator && navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    try {
+      await navigator.clipboard.writeText(text);
+      return true;
+    } catch (_) {
+      // fall through to textarea fallback
+    }
+  }
+  if (typeof document !== "undefined" && typeof document.execCommand === "function" && document.body) {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "readonly");
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    ta.style.pointerEvents = "none";
+    document.body.appendChild(ta);
+    try {
+      ta.focus();
+      ta.select();
+      return Boolean(document.execCommand("copy"));
+    } catch (_) {
+      return false;
+    } finally {
+      if (ta.parentNode) ta.parentNode.removeChild(ta);
+    }
+  }
+  return false;
 }
 
 function isTerminalSwarmStatus(status) {
@@ -2936,6 +3210,7 @@ function applyStructuredData(data) {
       state.discardConfirmOpen = false;
       state.stopConfirmError = null;
       resetReviewDrawerState();
+      state.expandedVerifyLogs.clear();
       resetRenderGuards();
     }
     if (data.swarm.status !== "running") {
@@ -3183,6 +3458,7 @@ async function selectSwarm(swarmId) {
     state.pollError = null;
     state.pausedElapsedMs = null;
     state.busyAction = null;
+    state.expandedVerifyLogs.clear();
     resetRenderGuards();
     syncTimers();
     renderAll();
@@ -3377,6 +3653,10 @@ function handleCloneSwarm(triggerEl) {
 
   state.draft.title = nextTitle;
   state.draft.workspaceRoot = sw.workspaceRoot || state.draft.workspaceRoot || "";
+  state.draft.maxBudgetUsd =
+    typeof sw.maxBudgetUsd === "number" && Number.isFinite(sw.maxBudgetUsd)
+      ? String(sw.maxBudgetUsd)
+      : "";
   state.draft.isolatedWorktree = hasIsolatedWorktrees(sw);
   state.draft.allowWrite = writePerm.value;
   state.draft.allowShell = shellPerm.value;
@@ -3785,6 +4065,7 @@ function cloneDraft(draft) {
     title: String(d.title || ""),
     model: String(d.model || ""),
     workspaceRoot: String(d.workspaceRoot || ""),
+    maxBudgetUsd: String(d.maxBudgetUsd || ""),
     allowWrite: Boolean(d.allowWrite),
     allowShell: Boolean(d.allowShell),
     isolatedWorktree: Boolean(d.isolatedWorktree),
@@ -3936,6 +4217,27 @@ function validateDraft(draft, scope) {
   const byName = new Map();
   const errors = [];
   const depErrorFields = new Set();
+
+  let parsedMaxBudgetUsd = null;
+  const rawBudget = String(d.maxBudgetUsd == null ? "" : d.maxBudgetUsd).trim();
+  if (rawBudget) {
+    if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(rawBudget)) {
+      errors.push({
+        fieldId: getLaunchFieldId(scope, "maxBudgetUsd"),
+        message: "预算上限 (USD) 必须是大于 0 的数字（例如 5.00）。",
+      });
+    } else {
+      const budgetNum = Number(rawBudget);
+      if (!Number.isFinite(budgetNum) || budgetNum <= 0) {
+        errors.push({
+          fieldId: getLaunchFieldId(scope, "maxBudgetUsd"),
+          message: "预算上限 (USD) 必须大于 0。",
+        });
+      } else {
+        parsedMaxBudgetUsd = budgetNum;
+      }
+    }
+  }
 
   if (workersList.length === 0) {
     errors.push({
@@ -4092,6 +4394,7 @@ function validateDraft(draft, scope) {
     ok: errors.length === 0,
     errors,
     workers: errors.length === 0 ? cleanedWorkers : [],
+    maxBudgetUsd: errors.length === 0 ? parsedMaxBudgetUsd : null,
   };
 }
 
@@ -4120,6 +4423,9 @@ async function handleLaunchSwarm(formRoot) {
   if (d.model && d.model.trim()) payload.model = d.model.trim();
   if (d.workspaceRoot && d.workspaceRoot.trim()) {
     payload.workspaceRoot = d.workspaceRoot.trim();
+  }
+  if (validation.maxBudgetUsd !== null) {
+    payload.maxBudgetUsd = validation.maxBudgetUsd;
   }
 
   state.busyAction = "launch";
@@ -4757,6 +5063,51 @@ function renderAlertsAndTelemetry() {
     : [];
   const cleanupErrorsKey =
     sw && Array.isArray(sw.worktreeCleanupErrors) ? sw.worktreeCleanupErrors : [];
+  const swarmCostUsd =
+    sw && typeof sw.estimatedCostUsd === "number" && Number.isFinite(sw.estimatedCostUsd)
+      ? sw.estimatedCostUsd
+      : sw && sw.usage && typeof sw.usage.estimatedCostUsd === "number" && Number.isFinite(sw.usage.estimatedCostUsd)
+      ? sw.usage.estimatedCostUsd
+      : null;
+  const swarmBudgetCap =
+    sw && typeof sw.maxBudgetUsd === "number" && Number.isFinite(sw.maxBudgetUsd)
+      ? sw.maxBudgetUsd
+      : null;
+  const budgetExceeded = Boolean(sw && sw.budgetExceeded);
+  const budgetStopReason = (sw && sw.budgetStopReason) || "";
+  const unpricedWorkerNames = workers
+    .filter((w) => hasWorkerUnpricedSpend(w))
+    .map((w) => "@" + String(w.name || "worker"));
+  const swarmUnpricedCalls =
+    Number((sw && sw.usage && sw.usage.unpricedCalls) || 0) +
+    Number((sw && sw.usage && sw.usage.failedAttemptUsage && sw.usage.failedAttemptUsage.unpricedCalls) || 0);
+  const swarmMissingUsageCalls =
+    Number((sw && sw.usage && sw.usage.missingUsageCalls) || 0) +
+    Number((sw && sw.usage && sw.usage.failedAttemptUsage && sw.usage.failedAttemptUsage.missingUsageCalls) || 0);
+  const hasPartialPricing = swarmCostUsd !== null && (unpricedWorkerNames.length > 0 || swarmUnpricedCalls > 0);
+  const hasAnyBudgetCap =
+    swarmBudgetCap !== null ||
+    workers.some((w) => typeof w.maxBudgetUsd === "number" && Number.isFinite(w.maxBudgetUsd));
+  let budgetWarning = (sw && sw.budgetWarning) || "";
+  if (!budgetWarning && hasAnyBudgetCap) {
+    if (hasPartialPricing) {
+      const targetLabel =
+        unpricedWorkerNames.length > 0
+          ? unpricedWorkerNames.join("、")
+          : swarmUnpricedCalls + " 次模型调用";
+      budgetWarning =
+        "部分模型缺少计价信息（" +
+        targetLabel +
+        "），当前总计 " +
+        formatUsd(swarmCostUsd) +
+        " 仅为已计价部分，预算上限无法覆盖未计价调用。";
+    } else if (swarmCostUsd === null && (unpricedWorkerNames.length > 0 || swarmUnpricedCalls > 0 || swarmMissingUsageCalls > 0)) {
+      budgetWarning = "缺少模型计价或用量信息，无法精确执行 USD 预算上限。";
+    } else if (swarmMissingUsageCalls > 0) {
+      budgetWarning = "有 " + swarmMissingUsageCalls + " 次模型调用缺少用量信息，预算上限无法完全覆盖。";
+    }
+  }
+
   const alertsKey = JSON.stringify([
     Boolean(state.loading && !sw),
     state.loading && !sw ? state.loadingNote || "" : "",
@@ -4772,6 +5123,13 @@ function renderAlertsAndTelemetry() {
     totalSteps,
     totalPrompt,
     totalComp,
+    swarmCostUsd,
+    swarmBudgetCap,
+    hasPartialPricing,
+    unpricedWorkerNames.join(","),
+    budgetExceeded,
+    budgetStopReason,
+    budgetWarning,
     boardLen,
     sw ? hasIsolatedWorktrees(sw) : false,
     sw ? isWorktreeMergedCleanly(sw) : false,
@@ -4827,6 +5185,37 @@ function renderAlertsAndTelemetry() {
         " 输入 / " +
         escapeHtml(formatTokens(totalComp)) +
         " 输出）</span>" +
+        (swarmCostUsd !== null || swarmBudgetCap !== null
+          ? '<span class="telemetry-item" data-telemetry="cost" title="' +
+            escapeHtml(
+              (swarmBudgetCap !== null
+                ? "蜂群费用：" +
+                    (swarmCostUsd !== null ? formatUsd(swarmCostUsd) + (hasPartialPricing ? "+" : "") : "未计价") +
+                    " / 预算上限 " +
+                    formatUsd(swarmBudgetCap)
+                : "蜂群估算费用：" + formatUsd(swarmCostUsd) + (hasPartialPricing ? "+" : "")) +
+                (hasPartialPricing
+                  ? "（部分计价：缺少 " +
+                    (unpricedWorkerNames.length > 0 ? unpricedWorkerNames.join("、") : swarmUnpricedCalls + " 次调用") +
+                    " 的计价信息）"
+                  : "")
+            ) +
+            '">' +
+            (swarmBudgetCap !== null
+              ? "预算：<strong>" +
+                escapeHtml(
+                  swarmCostUsd !== null
+                    ? formatUsd(swarmCostUsd) + (hasPartialPricing ? "+（部分计价）" : "")
+                    : "未计价"
+                ) +
+                " / " +
+                escapeHtml(formatUsd(swarmBudgetCap)) +
+                "</strong>"
+              : "费用：<strong>" +
+                escapeHtml(formatUsd(swarmCostUsd) + (hasPartialPricing ? "+（部分计价）" : "")) +
+                "</strong>") +
+            "</span>"
+          : "") +
         '<span class="telemetry-item">留言板：<strong>' +
         boardLen +
         " 条</strong></span>" +
@@ -4847,6 +5236,21 @@ function renderAlertsAndTelemetry() {
           : "") +
         "</div>"
     );
+
+    if (budgetExceeded) {
+      assertiveParts.push(
+        renderBannerHtml(
+          "warning",
+          "<strong>已触发 USD 预算上限：</strong>" +
+            escapeHtml(budgetStopReason || "蜂群费用已达到预算上限并停止，已保留隔离工作树供检查或合并。")
+        )
+      );
+    }
+    if (budgetWarning) {
+      politeParts.push(
+        renderBannerHtml("warning", "<strong>预算提示：</strong>" + escapeHtml(budgetWarning))
+      );
+    }
 
     if (sw.status === "running" && state.pollFailCount > 0) {
       const retryingPoll = state.busyAction === "retry-poll";
@@ -5039,6 +5443,33 @@ function patchWorkerCard(card, w, statusByName, baseDir) {
   const tokIn = w.tokens ? Number(w.tokens.prompt) || 0 : 0;
   const tokOut = w.tokens ? Number(w.tokens.completion) || 0 : 0;
   const expanded = state.expandedWorkers.has(name);
+  const verifyExpanded = Boolean(verify && state.expandedVerifyLogs.has(name));
+  const verifyDrawerId = "verify-drawer-" + encodeURIComponent(name).replace(/%/g, "_");
+  const sw = state.activeSwarm;
+  const liveRecoverable = isSwarmRetryableLive(sw);
+  const blockingDeps = deps.filter((dep) => statusByName.get(dep) !== "done");
+  const canRetryWorker = Boolean(
+    sw &&
+      sw.status === "failed" &&
+      st === "failed" &&
+      liveRecoverable &&
+      blockingDeps.length === 0 &&
+      state.canCallTools &&
+      state.busyAction !== "retry"
+  );
+  let retryDisabledTitle = "重试 @" + name;
+  if (!sw || sw.status !== "failed") {
+    retryDisabledTitle = "仅在蜂群失败后支持重试该 Worker";
+  } else if (!liveRecoverable) {
+    retryDisabledTitle = "仅磁盘历史蜂群无活跃运行时，无法直接重试；请克隆为新蜂群";
+  } else if (blockingDeps.length > 0) {
+    retryDisabledTitle =
+      "上游依赖未完成（" + blockingDeps.map((d) => "@" + d).join("、") + "），请先重试上游 Worker";
+  } else if (!state.canCallTools) {
+    retryDisabledTitle = "当前宿主环境不支持调用工具";
+  } else if (state.busyAction === "retry") {
+    retryDisabledTitle = "正在重试中...";
+  }
 
   setClassIfChanged(card, "worker-card st-" + st);
   setAttrIfChanged(card, "data-worker", name);
@@ -5067,7 +5498,6 @@ function patchWorkerCard(card, w, statusByName, baseDir) {
         setClassIfChanged(roleBadge, "badge worker-role-badge " + roleCls);
         setTextIfChanged(roleBadge, formatRoleLabel(role));
       }
-      const sw = state.activeSwarm;
       const showCardRetry = Boolean(sw && sw.status === "failed" && st === "failed");
       let retryBtn = topRight.querySelector(".worker-retry-btn");
       if (showCardRetry) {
@@ -5078,31 +5508,10 @@ function patchWorkerCard(card, w, statusByName, baseDir) {
           retryBtn.setAttribute("data-action", "retry-worker");
           retryBtn.textContent = "\u21bb 重试";
         }
-        const liveRecoverable = isSwarmRetryableLive(sw);
-        const blockingDeps = deps.filter((dep) => statusByName.get(dep) !== "done");
-        const canRetryCard =
-          liveRecoverable &&
-          blockingDeps.length === 0 &&
-          state.canCallTools &&
-          state.busyAction !== "retry";
         setAttrIfChanged(retryBtn, "data-worker", name);
         setAttrIfChanged(retryBtn, "aria-label", "重试 @" + name);
-        retryBtn.disabled = !canRetryCard;
-        if (!liveRecoverable) {
-          setAttrIfChanged(
-            retryBtn,
-            "title",
-            "仅磁盘历史蜂群无活跃运行时，无法直接重试；请克隆为新蜂群"
-          );
-        } else if (blockingDeps.length > 0) {
-          setAttrIfChanged(
-            retryBtn,
-            "title",
-            "上游依赖未完成（" + blockingDeps.map((d) => "@" + d).join("、") + "），请先重试上游 Worker"
-          );
-        } else {
-          setAttrIfChanged(retryBtn, "title", "重试 @" + name);
-        }
+        retryBtn.disabled = !canRetryWorker;
+        setAttrIfChanged(retryBtn, "title", retryDisabledTitle);
         if (roleBadge) {
           syncChildOrder(topRight, [roleBadge, retryBtn]);
         }
@@ -5137,14 +5546,29 @@ function patchWorkerCard(card, w, statusByName, baseDir) {
     }
     desiredBadges.push(ensureBadge("status", "badge", stLabel, null));
     if (verify) {
-      desiredBadges.push(
-        ensureBadge(
-          "verify",
-          "badge " + (verify.ok ? "badge-pass" : "badge-fail"),
-          verify.label,
-          verify.detail || verify.label
-        )
+      let verifyBtn = existingBadges.get("verify");
+      if (!verifyBtn || verifyBtn.tagName !== "BUTTON") {
+        verifyBtn = document.createElement("button");
+        verifyBtn.type = "button";
+        verifyBtn.setAttribute("data-badge-slot", "verify");
+        verifyBtn.setAttribute("data-action", "toggle-verify-log");
+      }
+      setClassIfChanged(
+        verifyBtn,
+        "badge badge-verify-toggle " +
+          (verify.ok ? "badge-pass" : "badge-fail") +
+          (verifyExpanded ? " expanded" : "")
       );
+      setAttrIfChanged(verifyBtn, "data-worker", name);
+      setAttrIfChanged(verifyBtn, "aria-expanded", verifyExpanded ? "true" : "false");
+      setAttrIfChanged(verifyBtn, "aria-controls", verifyDrawerId);
+      setAttrIfChanged(
+        verifyBtn,
+        "title",
+        verify.detail ? "点击展开/收起校验日志：" + verify.detail : "点击展开/收起校验日志"
+      );
+      setTextIfChanged(verifyBtn, verify.label + " " + (verifyExpanded ? "\u25be" : "\u25b8"));
+      desiredBadges.push(verifyBtn);
     }
     if (w.isolatedWorktree) {
       desiredBadges.push(
@@ -5220,6 +5644,57 @@ function patchWorkerCard(card, w, statusByName, baseDir) {
     setTextIfChanged(tokensEl, "Token:" + formatTokens(tokIn + tokOut));
 
     const desiredMetrics = [stepsEl, wakeupsEl, tokensEl];
+    const wCostUsd =
+      w.tokens && typeof w.tokens.estimatedCostUsd === "number" && Number.isFinite(w.tokens.estimatedCostUsd)
+        ? w.tokens.estimatedCostUsd
+        : null;
+    const wBudgetCap =
+      typeof w.maxBudgetUsd === "number" && Number.isFinite(w.maxBudgetUsd)
+        ? w.maxBudgetUsd
+        : null;
+    const wUnpriced = hasWorkerUnpricedSpend(w);
+    const activeSwarm = state.activeSwarm;
+    const swarmHasCostOrCap =
+      activeSwarm &&
+      ((typeof activeSwarm.maxBudgetUsd === "number" && Number.isFinite(activeSwarm.maxBudgetUsd)) ||
+        (typeof activeSwarm.estimatedCostUsd === "number" && Number.isFinite(activeSwarm.estimatedCostUsd)) ||
+        (activeSwarm.usage &&
+          typeof activeSwarm.usage.estimatedCostUsd === "number" &&
+          Number.isFinite(activeSwarm.usage.estimatedCostUsd)));
+    if (wCostUsd !== null || wBudgetCap !== null || (wUnpriced && swarmHasCostOrCap)) {
+      const costEl = metricMap.get("cost") || document.createElement("span");
+      setAttrIfChanged(costEl, "data-metric", "cost");
+      const costSuffix = wCostUsd !== null && wUnpriced ? "+" : "";
+      const costText =
+        wCostUsd !== null && wBudgetCap !== null
+          ? "费用:" + formatUsd(wCostUsd) + costSuffix + "/" + formatUsd(wBudgetCap)
+          : wCostUsd !== null
+          ? "费用:" + formatUsd(wCostUsd) + costSuffix
+          : wUnpriced && wBudgetCap !== null
+          ? "费用:未计价/" + formatUsd(wBudgetCap)
+          : wUnpriced
+          ? "费用:未计价"
+          : "上限:" + formatUsd(wBudgetCap);
+      const costTitle =
+        wCostUsd !== null && wBudgetCap !== null
+          ? "估算费用：" +
+            formatUsd(wCostUsd) +
+            costSuffix +
+            (wUnpriced ? "（含未计价调用）" : "") +
+            " / 成员预算上限：" +
+            formatUsd(wBudgetCap) +
+            (w.exhaustedBudget ? "（已达上限）" : "")
+          : wCostUsd !== null
+          ? "估算费用：" + formatUsd(wCostUsd) + costSuffix + (wUnpriced ? "（含未计价调用）" : "")
+          : wUnpriced && wBudgetCap !== null
+          ? "缺少模型计价信息，未计入成员预算上限：" + formatUsd(wBudgetCap)
+          : wUnpriced
+          ? "缺少模型计价信息，未计入 USD 费用统计"
+          : "成员预算上限：" + formatUsd(wBudgetCap);
+      setAttrIfChanged(costEl, "title", costTitle);
+      setTextIfChanged(costEl, costText);
+      desiredMetrics.push(costEl);
+    }
     if (reads.length > 0) {
       const readsEl = metricMap.get("reads") || document.createElement("span");
       setAttrIfChanged(readsEl, "data-metric", "reads");
@@ -5241,6 +5716,161 @@ function patchWorkerCard(card, w, statusByName, baseDir) {
     setTextIfChanged(errorEl, w.error);
   } else {
     errorEl = null;
+  }
+
+  // 5b. Inline verification log drawer (optional, toggled by verify badge)
+  let verifyDrawerEl = getDirectChildByClass(card, "verify-drawer");
+  if (verify && verifyExpanded) {
+    if (!verifyDrawerEl) {
+      verifyDrawerEl = document.createElement("div");
+      verifyDrawerEl.className = "verify-drawer";
+
+      const header = document.createElement("div");
+      header.className = "verify-drawer-header";
+      const cmdEl = document.createElement("code");
+      cmdEl.className = "verify-drawer-cmd";
+      const metaEl = document.createElement("div");
+      metaEl.className = "verify-drawer-meta";
+      header.appendChild(cmdEl);
+      header.appendChild(metaEl);
+
+      const body = document.createElement("div");
+      body.className = "verify-drawer-body";
+
+      const stderrPane = document.createElement("div");
+      stderrPane.className = "verify-pane verify-pane-stderr";
+      const stderrLabel = document.createElement("div");
+      stderrLabel.className = "verify-pane-label";
+      stderrLabel.textContent = "STDERR";
+      const stderrPre = document.createElement("pre");
+      stderrPre.className = "verify-pane-pre";
+      stderrPane.appendChild(stderrLabel);
+      stderrPane.appendChild(stderrPre);
+
+      const stdoutPane = document.createElement("div");
+      stdoutPane.className = "verify-pane verify-pane-stdout";
+      const stdoutLabel = document.createElement("div");
+      stdoutLabel.className = "verify-pane-label";
+      stdoutLabel.textContent = "STDOUT";
+      const stdoutPre = document.createElement("pre");
+      stdoutPre.className = "verify-pane-pre";
+      stdoutPane.appendChild(stdoutLabel);
+      stdoutPane.appendChild(stdoutPre);
+
+      body.appendChild(stderrPane);
+      body.appendChild(stdoutPane);
+
+      const actions = document.createElement("div");
+      actions.className = "verify-drawer-actions";
+      const copyBtn = document.createElement("button");
+      copyBtn.type = "button";
+      copyBtn.className = "btn verify-copy-btn";
+      copyBtn.setAttribute("data-action", "copy-verify-log");
+      copyBtn.textContent = "复制错误";
+      actions.appendChild(copyBtn);
+
+      verifyDrawerEl.appendChild(header);
+      verifyDrawerEl.appendChild(body);
+      verifyDrawerEl.appendChild(actions);
+    }
+
+    setAttrIfChanged(verifyDrawerEl, "id", verifyDrawerId);
+    setAttrIfChanged(verifyDrawerEl, "data-worker", name);
+
+    const cmdEl = verifyDrawerEl.querySelector(".verify-drawer-cmd");
+    if (cmdEl) {
+      const cmdText = verify.command || "(未记录校验命令)";
+      setTextIfChanged(cmdEl, cmdText);
+      setAttrIfChanged(cmdEl, "title", verify.command || null);
+    }
+
+    const metaEl = verifyDrawerEl.querySelector(".verify-drawer-meta");
+    if (metaEl) {
+      const existingMeta = new Map();
+      for (const child of Array.from(metaEl.children)) {
+        const slot = child.getAttribute("data-meta-slot");
+        if (slot) existingMeta.set(slot, child);
+      }
+      const ensureMeta = (slot, cls, text) => {
+        let el = existingMeta.get(slot);
+        if (!el) {
+          el = document.createElement("span");
+          el.setAttribute("data-meta-slot", slot);
+        }
+        setClassIfChanged(el, cls);
+        setTextIfChanged(el, text);
+        return el;
+      };
+      const desiredMeta = [];
+      if (verify.timedOut) {
+        desiredMeta.push(ensureMeta("timeout", "badge badge-fail", "TIMEOUT"));
+      }
+      if (verify.exitCode != null) {
+        desiredMeta.push(
+          ensureMeta(
+            "exit",
+            "badge " + (verify.ok ? "badge-pass" : "badge-fail"),
+            "EXIT " + verify.exitCode
+          )
+        );
+      } else if (!verify.timedOut) {
+        desiredMeta.push(
+          ensureMeta(
+            "exit",
+            "badge " + (verify.ok ? "badge-pass" : "badge-fail"),
+            verify.ok ? "PASS" : "FAIL"
+          )
+        );
+      }
+      const durText = formatVerifyDuration(verify.durationMs);
+      if (durText) {
+        desiredMeta.push(ensureMeta("duration", "verify-drawer-duration", durText));
+      }
+      syncChildOrder(metaEl, desiredMeta);
+    }
+
+    const stderrPre = verifyDrawerEl.querySelector(".verify-pane-stderr .verify-pane-pre");
+    if (stderrPre) {
+      const hasStderr = Boolean(verify.stderr);
+      setClassIfChanged(stderrPre, "verify-pane-pre" + (hasStderr ? "" : " verify-pane-empty"));
+      setTextIfChanged(stderrPre, hasStderr ? verify.stderr : "(无 stderr 输出)");
+    }
+
+    const stdoutPre = verifyDrawerEl.querySelector(".verify-pane-stdout .verify-pane-pre");
+    if (stdoutPre) {
+      const hasStdout = Boolean(verify.stdout);
+      setClassIfChanged(stdoutPre, "verify-pane-pre" + (hasStdout ? "" : " verify-pane-empty"));
+      setTextIfChanged(stdoutPre, hasStdout ? verify.stdout : "(无 stdout 输出)");
+    }
+
+    const actions = verifyDrawerEl.querySelector(".verify-drawer-actions");
+    if (actions) {
+      const copyBtn = actions.querySelector(".verify-copy-btn");
+      if (copyBtn) {
+        setAttrIfChanged(copyBtn, "data-worker", name);
+        setTextIfChanged(copyBtn, verify.ok ? "复制日志" : "复制错误");
+      }
+      const desiredActionBtns = [];
+      if (copyBtn) desiredActionBtns.push(copyBtn);
+      if (st === "failed" || !verify.ok) {
+        let drawerRetryBtn = actions.querySelector(".verify-retry-btn");
+        if (!drawerRetryBtn) {
+          drawerRetryBtn = document.createElement("button");
+          drawerRetryBtn.type = "button";
+          drawerRetryBtn.className = "btn btn-primary verify-retry-btn";
+          drawerRetryBtn.setAttribute("data-action", "retry-worker");
+          drawerRetryBtn.textContent = "\u21bb 重试 Worker";
+        }
+        setAttrIfChanged(drawerRetryBtn, "data-worker", name);
+        setAttrIfChanged(drawerRetryBtn, "aria-label", "重试 @" + name);
+        drawerRetryBtn.disabled = !canRetryWorker;
+        setAttrIfChanged(drawerRetryBtn, "title", retryDisabledTitle);
+        desiredActionBtns.push(drawerRetryBtn);
+      }
+      syncChildOrder(actions, desiredActionBtns);
+    }
+  } else {
+    verifyDrawerEl = null;
   }
 
   // 6. Summary toggle button (optional, native <button type="button"> with aria-expanded)
@@ -5336,6 +5966,7 @@ function patchWorkerCard(card, w, statusByName, baseDir) {
   if (depRow) desiredCardChildren.push(depRow);
   desiredCardChildren.push(metrics);
   if (errorEl) desiredCardChildren.push(errorEl);
+  if (verifyDrawerEl) desiredCardChildren.push(verifyDrawerEl);
   if (summaryEl) desiredCardChildren.push(summaryEl);
   if (filesRow) desiredCardChildren.push(filesRow);
   syncChildOrder(card, desiredCardChildren);
@@ -5361,6 +5992,7 @@ function renderDagLanes() {
     sw ? sw.workspaceRoot || "" : "",
     mergedClean,
     Array.from(state.expandedWorkers).sort(),
+    Array.from(state.expandedVerifyLogs).sort(),
     workers.map((w) => [
       w.name,
       w.role,
@@ -6060,6 +6692,7 @@ function buildLaunchFormHtml(scope) {
   const titleId = getLaunchFieldId(scope, "title");
   const modelId = getLaunchFieldId(scope, "model");
   const wsId = getLaunchFieldId(scope, "workspaceRoot");
+  const budgetId = getLaunchFieldId(scope, "maxBudgetUsd");
   const allowWriteId = getLaunchFieldId(scope, "allowWrite");
   const allowShellId = getLaunchFieldId(scope, "allowShell");
   const isolatedId = getLaunchFieldId(scope, "isolatedWorktree");
@@ -6125,6 +6758,16 @@ function buildLaunchFormHtml(scope) {
         escapeHtml(d.workspaceRoot) +
         '" />',
     }) +
+    renderFormField({
+      id: budgetId,
+      label: "预算上限 (USD)",
+      controlHtml:
+        '<input id="' +
+        escapeHtml(budgetId) +
+        '" class="input mono" type="number" step="any" min="0" inputmode="decimal" data-top-field="maxBudgetUsd" placeholder="可选：例如 5.00（留空不限）" value="' +
+        escapeHtml(d.maxBudgetUsd == null ? "" : d.maxBudgetUsd) +
+        '" />',
+    }) +
     "</div>" +
     '<div class="checks-row">' +
     '<label class="check-label" for="' +
@@ -6171,6 +6814,7 @@ function syncDraftFromForm(formRoot) {
   const titleEl = formRoot.querySelector('[data-top-field="title"]');
   const modelEl = formRoot.querySelector('[data-top-field="model"]');
   const wsEl = formRoot.querySelector('[data-top-field="workspaceRoot"]');
+  const budgetEl = formRoot.querySelector('[data-top-field="maxBudgetUsd"]');
   const writeEl = formRoot.querySelector('[data-top-check="allowWrite"]');
   const shellEl = formRoot.querySelector('[data-top-check="allowShell"]');
   const wtEl = formRoot.querySelector('[data-top-check="isolatedWorktree"]');
@@ -6178,6 +6822,7 @@ function syncDraftFromForm(formRoot) {
   if (titleEl) state.draft.title = titleEl.value;
   if (modelEl) state.draft.model = modelEl.value;
   if (wsEl) state.draft.workspaceRoot = wsEl.value;
+  if (budgetEl) state.draft.maxBudgetUsd = budgetEl.value;
   if (writeEl) state.draft.allowWrite = writeEl.checked;
   if (shellEl) state.draft.allowShell = shellEl.checked;
   if (wtEl) state.draft.isolatedWorktree = wtEl.checked;
@@ -6292,6 +6937,7 @@ function patchLaunchForm(formRoot, scope, opts) {
       ["title", d.title],
       ["model", d.model],
       ["workspaceRoot", d.workspaceRoot],
+      ["maxBudgetUsd", d.maxBudgetUsd],
     ];
     for (const [key, val] of topFields) {
       const el = formRoot.querySelector('[data-top-field="' + key + '"]');
@@ -7877,6 +8523,32 @@ function wireEvents() {
       if (state.expandedWorkers.has(name)) state.expandedWorkers.delete(name);
       else state.expandedWorkers.add(name);
       renderDagLanes();
+      return;
+    }
+
+    if (action === "toggle-verify-log") {
+      const name = btn.getAttribute("data-worker");
+      if (!name) return;
+      if (state.expandedVerifyLogs.has(name)) state.expandedVerifyLogs.delete(name);
+      else state.expandedVerifyLogs.add(name);
+      renderDagLanes();
+      return;
+    }
+
+    if (action === "copy-verify-log") {
+      const name = btn.getAttribute("data-worker");
+      if (!name || !state.activeSwarm || !Array.isArray(state.activeSwarm.workers)) return;
+      const targetWorker = state.activeSwarm.workers.find((item) => item && item.name === name);
+      const verifyInfo = targetWorker ? getVerifyBadgeInfo(targetWorker.verifyResult) : null;
+      if (!verifyInfo) return;
+      const payloadText = formatVerifyClipboardText(name, verifyInfo);
+      copyTextToClipboard(payloadText).then((copied) => {
+        if (copied) {
+          showToast("已复制 @" + name + " 的校验日志。", "success");
+        } else {
+          showToast("复制失败，请手动选中日志内容复制。", "warning");
+        }
+      });
       return;
     }
 

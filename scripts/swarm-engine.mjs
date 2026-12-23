@@ -12,7 +12,12 @@ import {
 import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
 import { fetchMagpieModels, resolveModelSelection } from "./magpie-client.mjs";
 import { createMetadataIndex, writeJsonAtomic } from "./metadata-index.mjs";
-import { aggregateUsageSummaries, buildWorkerTokensFromUsage } from "./usage-accounting.mjs";
+import {
+  aggregateUsageSummaries,
+  assertOptionalMaxBudgetUsd,
+  buildWorkerTokensFromUsage,
+  formatUsd,
+} from "./usage-accounting.mjs";
 import { loadWorkspaceRules } from "./workspace-rules.mjs";
 import {
   cleanupSwarmWorktrees,
@@ -859,6 +864,22 @@ function normalizeRecipients(rawTo, text = "", knownNames = null) {
   return deduped.length > 0 ? deduped : ["@all"];
 }
 
+const MAX_SNAPSHOT_VERIFY_OUTPUT_CHARS = 4000;
+const VERIFY_OUTPUT_TAIL_MARKER = "... [truncated; showing tail]\n";
+
+function truncateTailText(text, maxChars) {
+  if (typeof text !== "string") return "";
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  if (maxChars <= VERIFY_OUTPUT_TAIL_MARKER.length) {
+    const shortMarker = "... ";
+    return maxChars > shortMarker.length
+      ? `${shortMarker}${text.slice(-(maxChars - shortMarker.length))}`
+      : text.slice(-maxChars);
+  }
+  return `${VERIFY_OUTPUT_TAIL_MARKER}${text.slice(-(maxChars - VERIFY_OUTPUT_TAIL_MARKER.length))}`;
+}
+
 function trimVerifyResult(vr) {
   if (!vr || typeof vr !== "object") return null;
   return {
@@ -866,9 +887,26 @@ function trimVerifyResult(vr) {
     exitCode: Number(vr.exitCode ?? -1),
     timedOut: Boolean(vr.timedOut),
     durationMs: Number(vr.durationMs || 0),
-    stdout: String(vr.stdout || "").slice(0, 4000),
-    stderr: String(vr.stderr || "").slice(0, 4000),
+    stdout: truncateTailText(String(vr.stdout || ""), MAX_SNAPSHOT_VERIFY_OUTPUT_CHARS),
+    stderr: truncateTailText(String(vr.stderr || ""), MAX_SNAPSHOT_VERIFY_OUTPUT_CHARS),
   };
+}
+
+function extractVerifyOutputExcerpt(vr, maxLines = 3, maxChars = 300) {
+  if (!vr || typeof vr !== "object") return null;
+  const stderrTrimmed = typeof vr.stderr === "string" ? vr.stderr.trim() : "";
+  const stdoutTrimmed = typeof vr.stdout === "string" ? vr.stdout.trim() : "";
+  const stream = stderrTrimmed ? "stderr" : stdoutTrimmed ? "stdout" : null;
+  if (!stream) return null;
+  const raw = stream === "stderr" ? stderrTrimmed : stdoutTrimmed;
+  const nonEmptyLines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (nonEmptyLines.length === 0) return null;
+  const joined = nonEmptyLines.slice(-maxLines).join(" | ");
+  const bounded = joined.length <= maxChars ? joined : `...${joined.slice(-Math.max(1, maxChars - 3))}`;
+  return { stream, text: bounded };
 }
 
 function computeOverlappingFiles(workerStates) {
@@ -1062,6 +1100,8 @@ function buildWorkerSnapshots(runtime) {
     snapshotCommit: w.snapshotCommit || null,
     stepsExecuted: w.stepsExecuted,
     wakeups: w.wakeups,
+    maxBudgetUsd: w.maxBudgetUsd ?? null,
+    exhaustedBudget: Boolean(w.exhaustedBudget),
     filesRead: [...w.filesRead],
     filesModified: [...w.filesModified],
     diffStat: typeof w.diffStat === "string" ? w.diffStat : "",
@@ -1125,6 +1165,10 @@ function buildSnapshot(runtime) {
     wallTimeMs,
     usage: swarmUsage,
     estimatedCostUsd: swarmUsage.estimatedCostUsd,
+    maxBudgetUsd: runtime.maxBudgetUsd ?? null,
+    budgetExceeded: Boolean(runtime.budgetExceeded),
+    budgetStopReason: runtime.budgetStopReason || null,
+    budgetWarning: computeSwarmBudgetWarning(runtime, swarmUsage, workers),
     board: cloneBoardEntries(runtime.board),
     workers,
     overlappingFiles: computeOverlappingFiles(workers),
@@ -1374,6 +1418,145 @@ function isSwarmStopped(runtime) {
   return runtime.status === "stopped" || runtime.abortController.signal.aborted;
 }
 
+function isWorkerBudgetExhausted(worker) {
+  return (
+    typeof worker?.maxBudgetUsd === "number" &&
+    Number.isFinite(worker.maxBudgetUsd) &&
+    typeof worker?.tokens?.estimatedCostUsd === "number" &&
+    Number.isFinite(worker.tokens.estimatedCostUsd) &&
+    worker.tokens.estimatedCostUsd >= worker.maxBudgetUsd
+  );
+}
+
+function getWorkerPricingGaps(worker) {
+  const tok = worker?.tokens || {};
+  const missingCalls = Number(tok.missingUsageCalls || 0) + Number(tok.failedAttemptUsage?.missingUsageCalls || 0);
+  const unpricedCalls = Number(tok.unpricedCalls || 0) + Number(tok.failedAttemptUsage?.unpricedCalls || 0);
+  const reportedCalls = Number(tok.reportedUsageCalls || 0);
+  const failedAttempts = Number(tok.failedAttemptUsage?.attempts || 0);
+  const totalTokens =
+    Number(tok.total || tok.totalTokens || 0) || Number(tok.prompt || 0) + Number(tok.completion || 0);
+  const hasNumericCost = typeof tok.estimatedCostUsd === "number" && Number.isFinite(tok.estimatedCostUsd);
+  const hasUnpriced =
+    unpricedCalls > 0 || (!hasNumericCost && (reportedCalls > 0 || failedAttempts > 0 || totalTokens > 0));
+  return { missingCalls, unpricedCalls, hasUnpriced, hasNumericCost };
+}
+
+function computeSwarmBudgetWarning(runtimeOrSnapshot, swarmUsage, workers = []) {
+  const hasSwarmCap =
+    typeof runtimeOrSnapshot?.maxBudgetUsd === "number" && Number.isFinite(runtimeOrSnapshot.maxBudgetUsd);
+  const cappedWorkers = (workers || []).filter(
+    (w) => typeof w?.maxBudgetUsd === "number" && Number.isFinite(w.maxBudgetUsd),
+  );
+  if (!hasSwarmCap && cappedWorkers.length === 0) return null;
+
+  const missingCalls =
+    Number(swarmUsage?.missingUsageCalls || 0) + Number(swarmUsage?.failedAttemptUsage?.missingUsageCalls || 0);
+  const unpricedCalls =
+    Number(swarmUsage?.unpricedCalls || 0) + Number(swarmUsage?.failedAttemptUsage?.unpricedCalls || 0);
+  const reportedCalls = Number(swarmUsage?.reportedUsageCalls || 0);
+  const failedAttempts = Number(swarmUsage?.failedAttemptUsage?.attempts || 0);
+  const unpricedWorkerNames = [];
+  for (const w of workers || []) {
+    if (getWorkerPricingGaps(w).hasUnpriced) {
+      unpricedWorkerNames.push(`@${w.name}`);
+    }
+  }
+
+  if (hasSwarmCap) {
+    const capLabel = formatUsd(runtimeOrSnapshot.maxBudgetUsd) || `$${runtimeOrSnapshot.maxBudgetUsd}`;
+    const hasNumericSwarmCost =
+      typeof swarmUsage?.estimatedCostUsd === "number" && Number.isFinite(swarmUsage.estimatedCostUsd);
+    if (
+      !hasNumericSwarmCost &&
+      (reportedCalls > 0 || missingCalls > 0 || failedAttempts > 0 || unpricedWorkerNames.length > 0)
+    ) {
+      return `Swarm USD budget cap (${capLabel}) could not be enforced exactly because pricing metadata or usage cost was unavailable for model calls.`;
+    }
+    if (hasNumericSwarmCost && (unpricedCalls > 0 || unpricedWorkerNames.length > 0)) {
+      const partialLabel = formatUsd(swarmUsage.estimatedCostUsd) || `$${swarmUsage.estimatedCostUsd}`;
+      const unpricedTarget =
+        unpricedWorkerNames.length > 0 ? unpricedWorkerNames.join(", ") : `${unpricedCalls} model call(s)`;
+      if (missingCalls > 0) {
+        return `Swarm USD budget cap (${capLabel}) only accounts for priced calls (partial total ${partialLabel}): pricing metadata was unavailable for ${unpricedTarget}, and ${missingCalls} model call(s) lacked usage metadata.`;
+      }
+      return `Swarm USD budget cap (${capLabel}) only accounts for priced calls (partial total ${partialLabel}): pricing metadata was unavailable for ${unpricedTarget}.`;
+    }
+    if (missingCalls > 0) {
+      return `Swarm USD budget cap (${capLabel}) could not be enforced exactly for ${missingCalls} model call(s) with missing usage metadata.`;
+    }
+  }
+
+  const unpricedCappedWorkers = [];
+  for (const w of cappedWorkers) {
+    const gaps = getWorkerPricingGaps(w);
+    if (gaps.hasUnpriced || gaps.missingCalls > 0) {
+      unpricedCappedWorkers.push(`@${w.name}`);
+    }
+  }
+  if (unpricedCappedWorkers.length > 0) {
+    return `Per-worker USD budget cap could not be enforced exactly for ${unpricedCappedWorkers.join(", ")} due to missing pricing or usage metadata.`;
+  }
+  return null;
+}
+
+function triggerSwarmBudgetStop(runtime, spentUsd, capUsd) {
+  if (!runtime || isSwarmStopped(runtime)) return true;
+  const spentLabel = formatUsd(spentUsd) || `$${spentUsd}`;
+  const capLabel = formatUsd(capUsd) || `$${capUsd}`;
+  const hasIsolatedWorktree = (runtime.workers || []).some((w) => Boolean(w && (w.isolatedWorktree || w.worktreePath)));
+  runtime.budgetExceeded = true;
+  runtime.budgetStopReason = `Swarm USD budget cap (${capLabel}) reached at ${spentLabel}.`;
+  runtime.status = "stopped";
+  runtime.ownerPid = null;
+  runtime.ownerStartedAt = null;
+  runtime.cleanupWorktreesOnStop = false;
+  if (runtime.finalWallTimeMs == null) {
+    runtime.finalWallTimeMs = Date.now() - runtime.startedAtMs;
+  }
+  runtime.queue = [];
+  if (!runtime.abortController.signal.aborted) {
+    runtime.abortController.abort();
+  }
+  for (const w of runtime.workers) {
+    w.queuedInScheduler = false;
+    w.inbox = [];
+    if (w.status === "pending" || w.status === "waiting") {
+      w.status = "stopped";
+    }
+  }
+  appendBoardMessage(runtime, {
+    from: "system",
+    to: ["@all"],
+    kind: "system",
+    text: `Swarm stopped: USD budget cap (${capLabel}) reached (spent ${spentLabel}).${hasIsolatedWorktree ? " Isolated git worktrees were preserved for inspection or merge." : ""}`,
+  });
+  bumpRevision(runtime);
+  schedulePersist(runtime);
+  if (runtime.runningCount === 0 && (runtime.activeWorkerPromises?.size || 0) === 0) {
+    void settleAndEvictTerminalRuntimeIfReady(runtime).finally(() => {
+      runtime.resolveCompletion?.();
+    });
+  }
+  return true;
+}
+
+function evaluateSwarmBudget(runtime) {
+  if (!runtime) return { swarmExceeded: false, swarmUsage: null };
+  const swarmUsage = aggregateUsageSummaries((runtime.workers || []).map((w) => w.tokens));
+  if (
+    typeof runtime.maxBudgetUsd === "number" &&
+    Number.isFinite(runtime.maxBudgetUsd) &&
+    typeof swarmUsage.estimatedCostUsd === "number" &&
+    Number.isFinite(swarmUsage.estimatedCostUsd) &&
+    swarmUsage.estimatedCostUsd >= runtime.maxBudgetUsd
+  ) {
+    triggerSwarmBudgetStop(runtime, swarmUsage.estimatedCostUsd, runtime.maxBudgetUsd);
+    return { swarmExceeded: true, swarmUsage };
+  }
+  return { swarmExceeded: false, swarmUsage };
+}
+
 function ensureCompletionDeferred(runtime) {
   if (!runtime.completionPromise || runtime.completionSettled) {
     runtime.completionSettled = false;
@@ -1388,15 +1571,20 @@ function ensureCompletionDeferred(runtime) {
 }
 
 function enqueueWorkerExecution(runtime, worker, reason) {
-  if (isSwarmStopped(runtime)) return;
-  if (worker.isRunningTurn || worker.queuedInScheduler) return;
+  if (isSwarmStopped(runtime) || evaluateSwarmBudget(runtime).swarmExceeded) return false;
+  if (worker.status === "stopped" || worker.exhaustedBudget || isWorkerBudgetExhausted(worker)) {
+    worker.inbox = [];
+    return false;
+  }
+  if (worker.isRunningTurn || worker.queuedInScheduler) return false;
   worker.queuedInScheduler = true;
   runtime.queue.push({ worker, reason });
   pumpScheduler(runtime);
+  return true;
 }
 
 function routeBoardMessageToTargets(runtime, message, options = {}) {
-  if (isSwarmStopped(runtime)) {
+  if (isSwarmStopped(runtime) || evaluateSwarmBudget(runtime).swarmExceeded) {
     return {
       awakened: [],
       skippedMaxWakeups: [],
@@ -1433,6 +1621,7 @@ function routeBoardMessageToTargets(runtime, message, options = {}) {
     const target = runtime.workerMap.get(targetName);
     if (!target) continue;
     if (target.status === "stopped" || target.status === "failed") continue;
+    if (target.exhaustedBudget || isWorkerBudgetExhausted(target)) continue;
 
     // Guard broadcast @all on a failed swarm: do not wake done workers unless explicitly mentioned
     if (runtime.status === "failed" && target.status === "done" && !explicitTargetNames.has(targetName)) {
@@ -1500,11 +1689,12 @@ function cascadeFailedDependencies(runtime) {
 }
 
 function scheduleReadyDagWorkers(runtime) {
-  if (isSwarmStopped(runtime)) return;
+  if (isSwarmStopped(runtime) || evaluateSwarmBudget(runtime).swarmExceeded) return;
   cascadeFailedDependencies(runtime);
 
   for (const w of runtime.workers) {
     if (w.status !== "pending" || w.isRunningTurn || w.queuedInScheduler) continue;
+    if (w.exhaustedBudget || isWorkerBudgetExhausted(w)) continue;
     const allDepsDone = w.dependsOn.every((depName) => {
       const dep = runtime.workerMap.get(depName);
       return dep && dep.status === "done";
@@ -1571,9 +1761,19 @@ async function finalizeSwarmIfIdle(runtime) {
 
   for (const w of runtime.workers) {
     if (w.status === "working") return;
+    if (w.status === "stopped" || w.exhaustedBudget || isWorkerBudgetExhausted(w)) {
+      w.inbox = [];
+      continue;
+    }
     if (w.inbox.length > 0 && w.status !== "pending" && w.status !== "failed" && w.wakeups < w.maxWakeups) {
-      enqueueWorkerExecution(runtime, w, "wakeup");
-      return;
+      const enqueued = enqueueWorkerExecution(runtime, w, "wakeup");
+      if (isSwarmStopped(runtime)) {
+        runtime.resolveCompletion?.();
+        return;
+      }
+      if (enqueued || runtime.runningCount > 0 || runtime.queue.length > 0) {
+        return;
+      }
     }
   }
 
@@ -1582,15 +1782,24 @@ async function finalizeSwarmIfIdle(runtime) {
   if (strandedWaiting.length > 0) {
     let reawakenedAny = false;
     for (const w of strandedWaiting) {
+      if (w.exhaustedBudget || isWorkerBudgetExhausted(w)) {
+        w.inbox = [];
+        continue;
+      }
       const peer = w.waitingOnPeer ? runtime.workerMap.get(w.waitingOnPeer) : null;
       const hasUnseenDone =
         peer && peer.status === "done" && runtime.board.some((m) => m.seq > w.lastSeenSeq && m.from === peer.name);
       if (hasUnseenDone && w.wakeups < w.maxWakeups) {
         const peerMsgs = runtime.board.filter((m) => m.seq > w.lastSeenSeq && m.from === peer.name);
         w.inbox.push(...peerMsgs);
-        enqueueWorkerExecution(runtime, w, "wakeup");
-        reawakenedAny = true;
+        if (enqueueWorkerExecution(runtime, w, "wakeup")) {
+          reawakenedAny = true;
+        }
       }
+    }
+    if (isSwarmStopped(runtime)) {
+      runtime.resolveCompletion?.();
+      return;
     }
     if (reawakenedAny) return;
 
@@ -1644,13 +1853,15 @@ async function finalizeSwarmIfIdle(runtime) {
     return;
   }
   const hasFailures = runtime.workers.some((w) => w.status === "failed");
+  const budgetStoppedWorkers = runtime.workers.filter((w) => w.exhaustedBudget);
+  const hasStopped = runtime.workers.some((w) => w.status === "stopped");
   const hasIsolatedWorktrees = runtime.workers.some((w) => w.isolatedWorktree && w.worktreePath);
   const canAutoMerge =
     !runtime.worktreeMergeSummary ||
     (!runtime.worktreeMergeSummary.ok &&
       (runtime.worktreeMergeSummary.mergedWorkers || []).length === 0 &&
       (runtime.worktreeMergeSummary.conflicts || []).length === 0);
-  if (runtime.autoMergeWorktrees && hasIsolatedWorktrees && !hasFailures && canAutoMerge) {
+  if (runtime.autoMergeWorktrees && hasIsolatedWorktrees && !hasFailures && !hasStopped && canAutoMerge) {
     try {
       await performWorktreeMerge(runtime);
     } catch (err) {
@@ -1665,7 +1876,20 @@ async function finalizeSwarmIfIdle(runtime) {
   }
 
   if (!isSwarmStopped(runtime)) {
-    runtime.status = hasFailures ? "failed" : "completed";
+    if (budgetStoppedWorkers.length > 0 && !hasFailures) {
+      for (const w of runtime.workers) {
+        if (w.status === "pending") {
+          w.status = "stopped";
+        }
+      }
+      runtime.budgetExceeded = true;
+      if (!runtime.budgetStopReason) {
+        runtime.budgetStopReason = `Per-worker USD budget cap reached for ${budgetStoppedWorkers.map((w) => `@${w.name}`).join(", ")}.`;
+      }
+      runtime.status = "stopped";
+    } else {
+      runtime.status = hasFailures ? "failed" : hasStopped ? "stopped" : "completed";
+    }
     runtime.finalWallTimeMs = Date.now() - runtime.startedAtMs;
     runtime.ownerPid = null;
     runtime.ownerStartedAt = null;
@@ -1703,10 +1927,16 @@ function pumpScheduler(runtime) {
           reconcileDeferredWorkerCleanupState(runtime, worker);
           schedulePersist(runtime);
         }
-        void settleAndEvictTerminalRuntimeIfReady(runtime);
+        void settleAndEvictTerminalRuntimeIfReady(runtime).finally(() => {
+          if (runtime.runningCount === 0 && (runtime.activeWorkerPromises?.size || 0) === 0) {
+            runtime.resolveCompletion?.();
+          }
+        });
         return;
       }
-      if (worker.inbox.length > 0 && worker.status !== "failed" && worker.wakeups < worker.maxWakeups) {
+      if (worker.status === "stopped" || worker.exhaustedBudget || isWorkerBudgetExhausted(worker)) {
+        worker.inbox = [];
+      } else if (worker.inbox.length > 0 && worker.status !== "failed" && worker.wakeups < worker.maxWakeups) {
         enqueueWorkerExecution(runtime, worker, "wakeup");
       }
       scheduleReadyDagWorkers(runtime);
@@ -1888,6 +2118,7 @@ async function stopWorkerOnSwarmStop(runtime, worker, { requireDrainTimeout = tr
   if (shouldCleanup) {
     await cleanupWorkerWorktreeOnStop(runtime, worker);
   }
+  worker.inbox = [];
   worker.status = "stopped";
   if (persist) {
     schedulePersist(runtime);
@@ -1902,6 +2133,8 @@ function wakeReworkRequesterIfWaiting(runtime, worker, wokePeers) {
   if (
     requester &&
     requester.status === "waiting" &&
+    !requester.exhaustedBudget &&
+    !isWorkerBudgetExhausted(requester) &&
     !wokePeers.has(reqName) &&
     requester.wakeups < requester.maxWakeups
   ) {
@@ -1959,10 +2192,17 @@ function invalidateWorkerWorktreeRuntime(w, { discarded = false, clearHistory = 
 }
 
 async function executeWorkerJob(runtime, worker, reason) {
-  if (isSwarmStopped(runtime)) {
+  if (isSwarmStopped(runtime) || evaluateSwarmBudget(runtime).swarmExceeded) {
     if (worker.status === "pending" || worker.status === "working" || worker.status === "waiting") {
       worker.status = "stopped";
     }
+    schedulePersist(runtime);
+    return;
+  }
+  if (worker.exhaustedBudget || isWorkerBudgetExhausted(worker)) {
+    worker.exhaustedBudget = true;
+    worker.inbox = [];
+    worker.status = "stopped";
     schedulePersist(runtime);
     return;
   }
@@ -2231,6 +2471,7 @@ async function executeWorkerJob(runtime, worker, reason) {
 
     const turnRes = await worker.actor.runTurn(prompt, {
       maxSteps: worker.maxSteps,
+      maxBudgetUsd: worker.maxBudgetUsd ?? undefined,
       signal: runtime.abortController.signal,
       shouldStop: () => isSwarmStopped(runtime),
       toolExecutor,
@@ -2238,14 +2479,41 @@ async function executeWorkerJob(runtime, worker, reason) {
       skipAutoVerify: () => turnFlags.postedPeerRequest,
       onProgress: (stats) => {
         syncActorStatsToWorker(worker, stats);
+        if (isWorkerBudgetExhausted(worker)) {
+          worker.exhaustedBudget = true;
+        }
+        evaluateSwarmBudget(runtime);
         schedulePersist(runtime, { throttled: true });
       },
     });
 
     syncActorStatsToWorker(worker, turnRes);
+    evaluateSwarmBudget(runtime);
 
     if (turnRes.stopped || isSwarmStopped(runtime)) {
       await stopWorkerOnSwarmStop(runtime, worker);
+      return;
+    }
+
+    if (turnRes.exhaustedBudget || isWorkerBudgetExhausted(worker)) {
+      worker.exhaustedBudget = true;
+      worker.inbox = [];
+      worker.status = "stopped";
+      const spentLabel = formatUsd(worker.tokens?.estimatedCostUsd) || `$${worker.tokens?.estimatedCostUsd}`;
+      const capLabel = formatUsd(worker.maxBudgetUsd) || `$${worker.maxBudgetUsd}`;
+      worker.error = `Worker USD budget cap (${capLabel}) reached at ${spentLabel}.`;
+      if (turnRes.finalAnswer) {
+        worker.lastSummary = turnRes.finalAnswer;
+      }
+      const hasWt = Boolean(worker.isolatedWorktree && worker.worktreePath);
+      appendBoardMessage(runtime, {
+        from: "system",
+        to: ["@all"],
+        kind: "system",
+        text: `Worker @${worker.name} stopped: per-worker USD budget cap (${capLabel}) reached (spent ${spentLabel}).${hasWt ? " Isolated git worktree preserved." : ""}`,
+      });
+      bumpRevision(runtime);
+      schedulePersist(runtime);
       return;
     }
 
@@ -2280,11 +2548,14 @@ async function executeWorkerJob(runtime, worker, reason) {
 
       if (worker.verifyResult?.exitCode !== 0) {
         const exitCode = worker.verifyResult?.exitCode;
+        const timedOut = Boolean(worker.verifyResult?.timedOut);
+        const excerpt = extractVerifyOutputExcerpt(worker.verifyResult);
         worker.status = "failed";
-        worker.error =
+        const baseError =
           exitCode !== undefined && exitCode !== null
-            ? `Verification failed (exit code ${exitCode}) for \`${worker.verifyCommand}\`.`
+            ? `Verification failed (exit code ${exitCode}${timedOut ? ", timed out" : ""}) for \`${worker.verifyCommand}\`.`
             : `Verification failed (no result) for \`${worker.verifyCommand}\`.`;
+        worker.error = excerpt ? `${baseError} ${excerpt.stream}: ${excerpt.text}` : baseError;
         if (turnRes.finalAnswer) {
           worker.lastSummary = turnRes.finalAnswer;
         }
@@ -2865,6 +3136,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
 
   const topAllowWrite = assertOptionalBoolean(params.allowWrite, "allowWrite") ?? false;
   const topAllowShell = assertOptionalBoolean(params.allowShell, "allowShell") ?? false;
+  const topMaxBudgetUsd = assertOptionalMaxBudgetUsd(params.maxBudgetUsd, "maxBudgetUsd") ?? null;
   const topVerifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
   if (topVerifyCommand && !topAllowShell) {
     throw new Error("'verifyCommand' requires 'allowShell: true'.");
@@ -2909,6 +3181,8 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
 
     const specAllowWrite = assertOptionalBoolean(spec?.allowWrite, "allowWrite", `Worker "${rawName}"`);
     const specAllowShell = assertOptionalBoolean(spec?.allowShell, "allowShell", `Worker "${rawName}"`);
+    const workerMaxBudgetUsd =
+      assertOptionalMaxBudgetUsd(spec?.maxBudgetUsd, "maxBudgetUsd", `Worker "${rawName}"`) ?? null;
     const workerAllowWrite = specAllowWrite !== undefined ? specAllowWrite : topAllowWrite;
     const workerAllowShell = specAllowShell !== undefined ? specAllowShell : topAllowShell;
     const rawVerifyCommand =
@@ -2951,6 +3225,8 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       verifyCommand,
       maxSteps: Math.max(1, Math.min(50, Number(spec?.maxSteps ?? params.maxSteps) || 16)),
       maxWakeups: Math.max(1, Math.min(20, Number(spec?.maxWakeups) || DEFAULT_MAX_WAKEUPS)),
+      maxBudgetUsd: workerMaxBudgetUsd,
+      exhaustedBudget: false,
       endpoint: spec?.endpoint ?? params.endpoint,
       inheritWorkspaceRules: spec?.inheritWorkspaceRules ?? params.inheritWorkspaceRules,
       // Strictly preserve native defaults: NEVER inject reasoningEffort or serviceTier unless explicitly passed!
@@ -3045,6 +3321,9 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     preloadedRules,
     concurrency,
     maxBoardMessages,
+    maxBudgetUsd: topMaxBudgetUsd,
+    budgetExceeded: false,
+    budgetStopReason: null,
     autoMergeWorktrees,
     createdAt: nowIso,
     updatedAt: nowIso,
@@ -3212,6 +3491,7 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
 
     const newEntries = live.board.filter((m) => m.seq > sinceSeq);
     const workers = buildWorkerSnapshots(live);
+    const swarmUsage = aggregateUsageSummaries(workers.map((w) => w.tokens));
 
     return {
       revision: Number.isInteger(live.revision) ? live.revision : 1,
@@ -3228,6 +3508,12 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
         createdAt: live.createdAt,
         updatedAt: live.updatedAt,
         wallTimeMs,
+        usage: swarmUsage,
+        estimatedCostUsd: swarmUsage.estimatedCostUsd,
+        maxBudgetUsd: live.maxBudgetUsd ?? null,
+        budgetExceeded: Boolean(live.budgetExceeded),
+        budgetStopReason: live.budgetStopReason || null,
+        budgetWarning: computeSwarmBudgetWarning(live, swarmUsage, workers),
         boardDelta: cloneBoardEntries(newEntries),
         boardTotalCount: boardLen,
         workers,
@@ -3261,6 +3547,7 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
       }))
     : [];
 
+  const recentUsage = recent.usage ?? aggregateUsageSummaries(workers.map((w) => w.tokens));
   return {
     revision: Number.isInteger(recent.revision) ? recent.revision : 1,
     firstBoardSeq,
@@ -3276,6 +3563,12 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
       createdAt: recent.createdAt,
       updatedAt: recent.updatedAt,
       wallTimeMs: recent.wallTimeMs ?? 0,
+      usage: recentUsage,
+      estimatedCostUsd: recent.estimatedCostUsd ?? null,
+      maxBudgetUsd: recent.maxBudgetUsd ?? null,
+      budgetExceeded: Boolean(recent.budgetExceeded),
+      budgetStopReason: recent.budgetStopReason || null,
+      budgetWarning: recent.budgetWarning || computeSwarmBudgetWarning(recent, recentUsage, workers),
       boardDelta: cloneBoardEntries(newEntries),
       boardTotalCount: boardLen,
       workers,

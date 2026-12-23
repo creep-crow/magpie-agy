@@ -6,6 +6,8 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { runBoundedShellCommand } from "./agent-loop.mjs";
+import { formatSwarmSnapshotMarkdown } from "./mcp-server.mjs";
 import { startMagpieSwarm, stopMagpieSwarm } from "./swarm-engine.mjs";
 
 function runGit(args, cwd) {
@@ -733,6 +735,280 @@ test("rework worker failing verification skips reworkRequester wakeup and marks 
   } finally {
     if (swarmId) {
       await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: true }).catch(() => {});
+    }
+    await gateway.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("verification failure appends bounded stderr excerpt (or stdout fallback) to worker.error and board system message", async () => {
+  const { tmpRoot, repoDir, dataDir } = await createTempGitRepo("magpie-verify-excerpt-");
+
+  const gateway = await createMockGateway(() => ({
+    role: "assistant",
+    content: "Done editing, running verification.",
+  }));
+
+  const env = {
+    ...process.env,
+    PLUGIN_DATA: dataDir,
+    MAGPIE_BASE_URL: gateway.baseUrl,
+    MAGPIE_API_KEY: "test-key",
+  };
+
+  const swarmIds = [];
+  try {
+    // 1. stderr present -> worker.error and system board message include stderr tail
+    const stderrRes = await startMagpieSwarm(
+      {
+        title: "Verify Stderr Excerpt Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        endpoint: "chat",
+        background: false,
+        allowWrite: false,
+        allowShell: true,
+        isolatedWorktree: false,
+        workers: [
+          {
+            name: "stderr-worker",
+            role: "coder",
+            task: "Trigger stderr verification failure",
+            allowWrite: false,
+            allowShell: true,
+            isolatedWorktree: false,
+            verifyCommand: buildNodeVerifyCommand(
+              "console.log('stdout ok line'); console.error('line 1\\nline 2\\nAssertionError: expected 401 to equal 200'); process.exit(1);",
+            ),
+            maxSteps: 4,
+          },
+        ],
+      },
+      env,
+    );
+    swarmIds.push(stderrRes.swarmId);
+    const stderrWorker = stderrRes.snapshot.workers.find((w) => w.name === "stderr-worker");
+    assert.equal(stderrWorker.status, "failed");
+    assert.match(String(stderrWorker.error || ""), /stderr:/i);
+    assert.ok(String(stderrWorker.error || "").includes("AssertionError: expected 401 to equal 200"));
+    assert.ok(
+      stderrRes.snapshot.board.some(
+        (m) =>
+          m.from === "system" &&
+          m.kind === "system" &&
+          m.text.includes("Worker @stderr-worker failed:") &&
+          m.text.includes("AssertionError: expected 401 to equal 200"),
+      ),
+    );
+
+    // 2. stderr empty -> falls back to stdout tail
+    const stdoutRes = await startMagpieSwarm(
+      {
+        title: "Verify Stdout Fallback Excerpt Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        endpoint: "chat",
+        background: false,
+        allowWrite: false,
+        allowShell: true,
+        isolatedWorktree: false,
+        workers: [
+          {
+            name: "stdout-worker",
+            role: "coder",
+            task: "Trigger stdout-only verification failure",
+            allowWrite: false,
+            allowShell: true,
+            isolatedWorktree: false,
+            verifyCommand: buildNodeVerifyCommand(
+              "console.log('step 1\\nTests: 1 failed, 3 passed'); process.exit(2);",
+            ),
+            maxSteps: 4,
+          },
+        ],
+      },
+      env,
+    );
+    swarmIds.push(stdoutRes.swarmId);
+    const stdoutWorker = stdoutRes.snapshot.workers.find((w) => w.name === "stdout-worker");
+    assert.equal(stdoutWorker.status, "failed");
+    assert.match(String(stdoutWorker.error || ""), /stdout:/i);
+    assert.ok(String(stdoutWorker.error || "").includes("Tests: 1 failed, 3 passed"));
+    assert.ok(
+      stdoutRes.snapshot.board.some(
+        (m) =>
+          m.from === "system" &&
+          m.kind === "system" &&
+          m.text.includes("Worker @stdout-worker failed:") &&
+          m.text.includes("Tests: 1 failed, 3 passed"),
+      ),
+    );
+  } finally {
+    for (const id of swarmIds) {
+      await stopMagpieSwarm(id, env, { cleanupWorktrees: true }).catch(() => {});
+    }
+    await gateway.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("verification output preserves bounded marked tail after capture (16k) and snapshot (4k) limits including stdout fallback", async () => {
+  const { tmpRoot, repoDir, dataDir } = await createTempGitRepo("magpie-verify-tail-limits-");
+
+  const gateway = await createMockGateway(() => ({
+    role: "assistant",
+    content: "Done editing, running verbose verification.",
+  }));
+
+  const env = {
+    ...process.env,
+    PLUGIN_DATA: dataDir,
+    MAGPIE_BASE_URL: gateway.baseUrl,
+    MAGPIE_API_KEY: "test-key",
+  };
+
+  const swarmIds = [];
+  try {
+    // 1. Direct capture-layer check (> 16,000 chars on both stdout and stderr)
+    const captureStderrToken = "UNIQUE_CAPTURE_STDERR_ERR_9911";
+    const captureStdoutToken = "UNIQUE_CAPTURE_STDOUT_ERR_9912";
+    const captureCmd = buildNodeVerifyCommand(
+      [
+        "const chunk = 'progress-capture-line-' + 'P'.repeat(180) + '\\n';",
+        "for (let i = 0; i < 110; i++) { process.stdout.write(chunk); process.stderr.write(chunk); }",
+        `process.stdout.write('${captureStdoutToken}\\n');`,
+        `process.stderr.write('${captureStderrToken}\\n');`,
+        "process.exitCode = 1;",
+      ].join(" "),
+    );
+    const captureRes = await runBoundedShellCommand(captureCmd, repoDir, 30);
+    assert.equal(captureRes.exitCode, 1);
+    assert.ok(captureRes.stderr.length <= 16_000, `capture stderr exceeded 16k limit: ${captureRes.stderr.length}`);
+    assert.ok(captureRes.stdout.length <= 16_000, `capture stdout exceeded 16k limit: ${captureRes.stdout.length}`);
+    assert.ok(captureRes.stderr.startsWith("... [truncated; showing tail]\n"));
+    assert.ok(captureRes.stdout.startsWith("... [truncated; showing tail]\n"));
+    assert.ok(captureRes.stderr.includes(captureStderrToken));
+    assert.ok(captureRes.stdout.includes(captureStdoutToken));
+
+    // 2. End-to-end swarm stderr after > 16,000 chars (exceeds both 16k capture and 4k snapshot limits)
+    const stderrFinalToken = "AssertionError: UNIQUE_STDERR_TAIL_AFTER_BOTH_LIMITS_7741";
+    const stderrSwarm = await startMagpieSwarm(
+      {
+        title: "Verify Stderr Tail After Both Limits",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        endpoint: "chat",
+        background: false,
+        allowWrite: false,
+        allowShell: true,
+        isolatedWorktree: false,
+        workers: [
+          {
+            name: "verbose-stderr-worker",
+            role: "coder",
+            task: "Run verbose failing verification on stderr",
+            allowWrite: false,
+            allowShell: true,
+            isolatedWorktree: false,
+            verifyCommand: buildNodeVerifyCommand(
+              [
+                "const pad = 'progress-stderr-' + 'x'.repeat(180) + '\\n';",
+                "for (let i = 0; i < 115; i++) process.stderr.write(pad);",
+                `process.stderr.write('${stderrFinalToken}\\n');`,
+                "process.exitCode = 1;",
+              ].join(" "),
+            ),
+            maxSteps: 4,
+          },
+        ],
+      },
+      env,
+    );
+    swarmIds.push(stderrSwarm.swarmId);
+    const stderrWorker = stderrSwarm.snapshot.workers.find((w) => w.name === "verbose-stderr-worker");
+    assert.equal(stderrWorker.status, "failed");
+    assert.ok(
+      stderrWorker.verifyResult.stderr.length <= 4000,
+      `snapshot stderr exceeded 4k limit: ${stderrWorker.verifyResult.stderr.length}`,
+    );
+    assert.ok(stderrWorker.verifyResult.stderr.startsWith("... [truncated; showing tail]\n"));
+    assert.ok(stderrWorker.verifyResult.stderr.includes(stderrFinalToken));
+    assert.match(String(stderrWorker.error || ""), /stderr:/i);
+    assert.ok(String(stderrWorker.error || "").includes(stderrFinalToken));
+    assert.ok(
+      stderrSwarm.snapshot.board.some(
+        (m) =>
+          m.from === "system" &&
+          m.kind === "system" &&
+          m.text.includes("Worker @verbose-stderr-worker failed:") &&
+          m.text.includes(stderrFinalToken),
+      ),
+    );
+    const stderrMd = formatSwarmSnapshotMarkdown(stderrSwarm.snapshot);
+    assert.ok(stderrMd.includes("- **Verify stderr**:"));
+    assert.ok(stderrMd.includes(stderrFinalToken));
+
+    // 3. End-to-end swarm stdout fallback after > 16,000 chars (empty stderr)
+    const stdoutFinalToken = "AssertionError: UNIQUE_STDOUT_FALLBACK_AFTER_BOTH_LIMITS_8852";
+    const stdoutSwarm = await startMagpieSwarm(
+      {
+        title: "Verify Stdout Fallback Tail After Both Limits",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        endpoint: "chat",
+        background: false,
+        allowWrite: false,
+        allowShell: true,
+        isolatedWorktree: false,
+        workers: [
+          {
+            name: "verbose-stdout-worker",
+            role: "coder",
+            task: "Run verbose failing verification on stdout only",
+            allowWrite: false,
+            allowShell: true,
+            isolatedWorktree: false,
+            verifyCommand: buildNodeVerifyCommand(
+              [
+                "const pad = 'progress-stdout-' + 'y'.repeat(180) + '\\n';",
+                "for (let i = 0; i < 115; i++) process.stdout.write(pad);",
+                `process.stdout.write('${stdoutFinalToken}\\n');`,
+                "process.exitCode = 2;",
+              ].join(" "),
+            ),
+            maxSteps: 4,
+          },
+        ],
+      },
+      env,
+    );
+    swarmIds.push(stdoutSwarm.swarmId);
+    const stdoutWorker = stdoutSwarm.snapshot.workers.find((w) => w.name === "verbose-stdout-worker");
+    assert.equal(stdoutWorker.status, "failed");
+    assert.equal(stdoutWorker.verifyResult.stderr, "");
+    assert.ok(
+      stdoutWorker.verifyResult.stdout.length <= 4000,
+      `snapshot stdout exceeded 4k limit: ${stdoutWorker.verifyResult.stdout.length}`,
+    );
+    assert.ok(stdoutWorker.verifyResult.stdout.startsWith("... [truncated; showing tail]\n"));
+    assert.ok(stdoutWorker.verifyResult.stdout.includes(stdoutFinalToken));
+    assert.match(String(stdoutWorker.error || ""), /stdout:/i);
+    assert.ok(String(stdoutWorker.error || "").includes(stdoutFinalToken));
+    assert.ok(
+      stdoutSwarm.snapshot.board.some(
+        (m) =>
+          m.from === "system" &&
+          m.kind === "system" &&
+          m.text.includes("Worker @verbose-stdout-worker failed:") &&
+          m.text.includes(stdoutFinalToken),
+      ),
+    );
+    const stdoutMd = formatSwarmSnapshotMarkdown(stdoutSwarm.snapshot);
+    assert.ok(stdoutMd.includes("- **Verify stdout**:"));
+    assert.ok(stdoutMd.includes(stdoutFinalToken));
+  } finally {
+    for (const id of swarmIds) {
+      await stopMagpieSwarm(id, env, { cleanupWorktrees: true }).catch(() => {});
     }
     await gateway.close();
     await fsp.rm(tmpRoot, { recursive: true, force: true });

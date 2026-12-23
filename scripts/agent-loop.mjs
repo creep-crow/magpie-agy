@@ -25,7 +25,7 @@ import {
   resolveModelSelection,
 } from "./magpie-client.mjs";
 import { createMetadataIndex } from "./metadata-index.mjs";
-import { createUsageAccumulator } from "./usage-accounting.mjs";
+import { assertOptionalMaxBudgetUsd, createUsageAccumulator, formatUsd } from "./usage-accounting.mjs";
 import {
   canonicalizeExistingPath,
   IGNORED_DIRS,
@@ -38,6 +38,7 @@ export { canonicalizeExistingPath };
 
 const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const MAX_SHELL_OUTPUT_CHARS = 16_000;
+const SHELL_OUTPUT_TAIL_MARKER = "... [truncated; showing tail]\n";
 const SHELL_KILL_ESCALATION_MS = 250;
 const SHELL_FORCE_SETTLE_MS = 1_000;
 const DEFAULT_MAX_STEPS = 16;
@@ -116,6 +117,45 @@ export async function walkWorkspaceFiles(rootDir, currentDir, out, maxEntries = 
   }
 }
 
+function createBoundedOutputBuffer(maxChars = MAX_SHELL_OUTPUT_CHARS) {
+  const tailBudget = Math.max(0, maxChars - SHELL_OUTPUT_TAIL_MARKER.length);
+  let text = "";
+  let truncated = false;
+  let hasNonWhitespace = false;
+
+  return {
+    append(chunk) {
+      const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      if (!str) return;
+      if (!hasNonWhitespace && /\S/.test(str)) {
+        hasNonWhitespace = true;
+      }
+      if (!truncated) {
+        const next = text + str;
+        if (next.length <= maxChars) {
+          text = next;
+          return;
+        }
+        truncated = true;
+        text = tailBudget > 0 ? next.slice(-tailBudget) : "";
+        return;
+      }
+      if (tailBudget <= 0) return;
+      if (str.length >= tailBudget) {
+        text = str.slice(-tailBudget);
+      } else {
+        const combined = text + str;
+        text = combined.length > tailBudget ? combined.slice(-tailBudget) : combined;
+      }
+    },
+    toString() {
+      if (!truncated) return text;
+      if (!hasNonWhitespace) return "";
+      return `${SHELL_OUTPUT_TAIL_MARKER}${text}`;
+    },
+  };
+}
+
 export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = null) {
   const effectiveTimeoutMs = Math.max(2, Math.min(180, Number(timeoutSec) || 60)) * 1000;
   return new Promise((resolve) => {
@@ -145,8 +185,8 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
           detached: true,
         });
 
-    let stdout = "";
-    let stderr = "";
+    const stdoutBuf = createBoundedOutputBuffer(MAX_SHELL_OUTPUT_CHARS);
+    const stderrBuf = createBoundedOutputBuffer(MAX_SHELL_OUTPUT_CHARS);
     let timedOut = false;
     let aborted = false;
     let settled = false;
@@ -154,19 +194,11 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
     let escalationTimer = null;
     let fallbackTimer = null;
 
-    const appendBounded = (prev, chunk) => {
-      if (prev.length >= MAX_SHELL_OUTPUT_CHARS) return prev;
-      const next = prev + chunk.toString("utf8");
-      return next.length > MAX_SHELL_OUTPUT_CHARS
-        ? `${next.slice(0, MAX_SHELL_OUTPUT_CHARS)}\n... [output truncated]`
-        : next;
-    };
-
     child.stdout.on("data", (c) => {
-      stdout = appendBounded(stdout, c);
+      stdoutBuf.append(c);
     });
     child.stderr.on("data", (c) => {
-      stderr = appendBounded(stderr, c);
+      stderrBuf.append(c);
     });
 
     const destroyStreams = () => {
@@ -290,8 +322,8 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
           timedOut,
           aborted,
           durationMs: Date.now() - startedAt,
-          stdout: stdout.trim(),
-          stderr: stderr.trim(),
+          stdout: stdoutBuf.toString().trim(),
+          stderr: stderrBuf.toString().trim(),
         });
       }, SHELL_FORCE_SETTLE_MS);
       fallbackTimer.unref?.();
@@ -339,8 +371,8 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
         timedOut: false,
         aborted,
         durationMs: Date.now() - startedAt,
-        stdout,
-        stderr: `${stderr}\nSpawn error: ${err.message}`.trim(),
+        stdout: stdoutBuf.toString(),
+        stderr: `${stderrBuf.toString()}\nSpawn error: ${err.message}`.trim(),
       });
     });
 
@@ -353,8 +385,8 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
         timedOut,
         aborted,
         durationMs: Date.now() - startedAt,
-        stdout: stdout.trim(),
-        stderr: stderr.trim(),
+        stdout: stdoutBuf.toString().trim(),
+        stderr: stderrBuf.toString().trim(),
       });
     });
   });
@@ -1326,6 +1358,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
   const priorSession = params.priorSession && typeof params.priorSession === "object" ? params.priorSession : null;
   const requestedAllowWrite = assertOptionalBoolean(params.allowWrite, "allowWrite");
   const requestedAllowShell = assertOptionalBoolean(params.allowShell, "allowShell");
+  const defaultMaxBudgetUsd = assertOptionalMaxBudgetUsd(params.maxBudgetUsd, "maxBudgetUsd") ?? null;
   const allowWrite = requestedAllowWrite !== undefined ? requestedAllowWrite : priorSession?.allowWrite === true;
   const allowShell = requestedAllowShell !== undefined ? requestedAllowShell : priorSession?.allowShell === true;
   const verifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
@@ -1497,6 +1530,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     injectedSeedFiles,
     allowWrite,
     allowShell,
+    maxBudgetUsd: defaultMaxBudgetUsd,
     verifyCommand,
     tools,
     messages,
@@ -1544,6 +1578,10 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
       const signal = turnOptions.signal || params.signal || null;
       const shouldStop = () => Boolean(signal?.aborted || turnOptions.shouldStop?.());
       const turnMaxSteps = Math.max(1, Math.min(MAX_ALLOWED_STEPS, Number(turnOptions.maxSteps) || defaultMaxSteps));
+      const turnMaxBudgetUsd =
+        turnOptions.maxBudgetUsd !== undefined
+          ? assertOptionalMaxBudgetUsd(turnOptions.maxBudgetUsd, "maxBudgetUsd")
+          : defaultMaxBudgetUsd;
       const turnEndpoint = turnOptions.endpoint || defaultEndpoint || "auto";
       const turnToolExecutor = typeof turnOptions.toolExecutor === "function" ? turnOptions.toolExecutor : toolExecutor;
       const skipAutoVerify =
@@ -1552,14 +1590,65 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
           : () => Boolean(turnOptions.skipAutoVerify);
       const onProgress = typeof turnOptions.onProgress === "function" ? turnOptions.onProgress : null;
 
+      const isBudgetExhausted = (stats = actor.getStats()) =>
+        turnMaxBudgetUsd !== null &&
+        typeof stats.estimatedCostUsd === "number" &&
+        Number.isFinite(stats.estimatedCostUsd) &&
+        stats.estimatedCostUsd >= turnMaxBudgetUsd;
+
+      const computeBudgetWarning = (stats) => {
+        if (turnMaxBudgetUsd === null) return null;
+        const usage = stats?.usage;
+        const missingCalls =
+          Number(usage?.missingUsageCalls || 0) + Number(usage?.failedAttemptUsage?.missingUsageCalls || 0);
+        const unpricedCalls = Number(usage?.unpricedCalls || 0) + Number(usage?.failedAttemptUsage?.unpricedCalls || 0);
+        const reportedCalls = Number(usage?.reportedUsageCalls || 0);
+        const failedAttempts = Number(usage?.failedAttemptUsage?.attempts || 0);
+        const capLabel = formatUsd(turnMaxBudgetUsd) || `$${turnMaxBudgetUsd}`;
+        if ((reportedCalls > 0 || missingCalls > 0 || failedAttempts > 0) && stats.estimatedCostUsd === null) {
+          return `USD budget cap (${capLabel}) could not be enforced exactly because pricing metadata or usage cost was unavailable for model calls.`;
+        }
+        if (unpricedCalls > 0 && missingCalls > 0) {
+          return `USD budget cap (${capLabel}) only accounts for priced calls: ${unpricedCalls} model call(s) lacked pricing metadata and ${missingCalls} lacked usage metadata.`;
+        }
+        if (unpricedCalls > 0) {
+          return `USD budget cap (${capLabel}) only accounts for priced calls: ${unpricedCalls} model call(s) lacked pricing metadata.`;
+        }
+        if (missingCalls > 0) {
+          return `USD budget cap (${capLabel}) could not be enforced exactly for ${missingCalls} model call(s) with missing usage metadata.`;
+        }
+        return null;
+      };
+
       if (shouldStop()) {
+        const stoppedStats = actor.getStats();
         return {
-          ...actor.getStats(),
+          ...stoppedStats,
           exhaustedSteps: false,
+          exhaustedBudget: false,
+          maxBudgetUsd: turnMaxBudgetUsd,
+          budgetWarning: computeBudgetWarning(stoppedStats),
           stopped: true,
           finishedViaTool: false,
           latencyMs: 0,
           finalAnswer: "",
+        };
+      }
+
+      const preTurnStats = actor.getStats();
+      if (isBudgetExhausted(preTurnStats)) {
+        const spentLabel = formatUsd(preTurnStats.estimatedCostUsd) || `$${preTurnStats.estimatedCostUsd}`;
+        const capLabel = formatUsd(turnMaxBudgetUsd) || `$${turnMaxBudgetUsd}`;
+        return {
+          ...preTurnStats,
+          exhaustedSteps: false,
+          exhaustedBudget: true,
+          maxBudgetUsd: turnMaxBudgetUsd,
+          budgetWarning: computeBudgetWarning(preTurnStats),
+          stopped: false,
+          finishedViaTool: false,
+          latencyMs: 0,
+          finalAnswer: `USD budget cap reached (${spentLabel} / ${capLabel}) before starting this turn.`,
         };
       }
 
@@ -1618,6 +1707,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
 
       let finalAnswer = "";
       let exhaustedSteps = true;
+      let exhaustedBudget = false;
       let stopped = false;
       let finishedViaTool = false;
       let verifyAttempts = 0;
@@ -1625,6 +1715,11 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
       for (let step = 1; step <= turnMaxSteps; step++) {
         if (shouldStop()) {
           stopped = true;
+          exhaustedSteps = false;
+          break;
+        }
+        if (isBudgetExhausted()) {
+          exhaustedBudget = true;
           exhaustedSteps = false;
           break;
         }
@@ -1656,6 +1751,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
           );
         } catch (err) {
           recordFailedTurnError(err);
+          onProgress?.(actor.getStats());
           if (err?.name === "AbortError" || shouldStop()) {
             stopped = true;
             exhaustedSteps = false;
@@ -1670,9 +1766,34 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         tracker.usageAccumulator.recordCall(turn);
         syncUsageTotals();
 
+        const postCallStats = actor.getStats();
+        onProgress?.(postCallStats);
+
         if (shouldStop()) {
           stopped = true;
           exhaustedSteps = false;
+          break;
+        }
+
+        if (isBudgetExhausted(postCallStats)) {
+          exhaustedBudget = true;
+          exhaustedSteps = false;
+          if (!turn.toolCalls || turn.toolCalls.length === 0) {
+            finalAnswer = turn.content || "";
+            if (finalAnswer) {
+              if (turn.assistantMessage && typeof turn.assistantMessage === "object") {
+                messages.push({
+                  ...turn.assistantMessage,
+                  role: "assistant",
+                  content: finalAnswer,
+                });
+              } else {
+                messages.push({ role: "assistant", content: finalAnswer });
+              }
+            }
+          } else if (typeof turn.content === "string" && turn.content.trim()) {
+            finalAnswer = turn.content.trim();
+          }
           break;
         }
 
@@ -1887,61 +2008,91 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         }
       }
 
-      if (!stopped && exhaustedSteps && !finalAnswer) {
-        messages.push({
-          role: "user",
-          content: "Step budget reached. Summarize your findings and actions completed so far concisely.",
-        });
-        const wrapCompaction = compactMessagesIfNeeded(messages, {
-          byteThreshold: maxContextBytes,
-        });
-        if (wrapCompaction.compactedCount > 0) {
-          tracker.compactedToolOutputs += wrapCompaction.compactedCount;
-        }
-        try {
-          const wrapTurn = await raceWithSignal(
-            invokeMagpieRaw({
-              config: cfg,
-              allowedModels,
-              modelId: resolved.modelId,
-              modelMeta: resolved.meta,
-              messages,
-              reasoningEffort: params.reasoningEffort,
-              serviceTier: params.serviceTier,
-              endpoint: turnEndpoint,
+      if (!stopped && !exhaustedBudget && exhaustedSteps && !finalAnswer) {
+        if (shouldStop()) {
+          stopped = true;
+        } else if (isBudgetExhausted()) {
+          exhaustedBudget = true;
+        } else {
+          messages.push({
+            role: "user",
+            content: "Step budget reached. Summarize your findings and actions completed so far concisely.",
+          });
+          const wrapCompaction = compactMessagesIfNeeded(messages, {
+            byteThreshold: maxContextBytes,
+          });
+          if (wrapCompaction.compactedCount > 0) {
+            tracker.compactedToolOutputs += wrapCompaction.compactedCount;
+          }
+          try {
+            const wrapTurn = await raceWithSignal(
+              invokeMagpieRaw({
+                config: cfg,
+                allowedModels,
+                modelId: resolved.modelId,
+                modelMeta: resolved.meta,
+                messages,
+                reasoningEffort: params.reasoningEffort,
+                serviceTier: params.serviceTier,
+                endpoint: turnEndpoint,
+                signal,
+              }),
               signal,
-            }),
-            signal,
-          );
-          if (wrapTurn.protocolUsed) {
-            tracker.protocolsUsed.add(wrapTurn.protocolUsed);
-          }
-          tracker.usageAccumulator.recordCall(wrapTurn);
-          syncUsageTotals();
-          finalAnswer = wrapTurn.content || "(Step limit reached.)";
-          if (wrapTurn.assistantMessage && typeof wrapTurn.assistantMessage === "object") {
-            messages.push({
-              ...wrapTurn.assistantMessage,
-              role: "assistant",
-              content: finalAnswer,
-            });
-          } else {
-            messages.push({ role: "assistant", content: finalAnswer });
-          }
-        } catch (err) {
-          recordFailedTurnError(err);
-          if (err?.name === "AbortError" || shouldStop()) {
-            stopped = true;
-          } else {
-            finalAnswer = "(Step limit reached.)";
+            );
+            if (wrapTurn.protocolUsed) {
+              tracker.protocolsUsed.add(wrapTurn.protocolUsed);
+            }
+            tracker.usageAccumulator.recordCall(wrapTurn);
+            syncUsageTotals();
+            const postWrapStats = actor.getStats();
+            onProgress?.(postWrapStats);
+            if (shouldStop()) {
+              stopped = true;
+            }
+            if (isBudgetExhausted(postWrapStats)) {
+              exhaustedBudget = true;
+            }
+            if (!stopped) {
+              finalAnswer = wrapTurn.content || "(Step limit reached.)";
+              if (wrapTurn.assistantMessage && typeof wrapTurn.assistantMessage === "object") {
+                messages.push({
+                  ...wrapTurn.assistantMessage,
+                  role: "assistant",
+                  content: finalAnswer,
+                });
+              } else {
+                messages.push({ role: "assistant", content: finalAnswer });
+              }
+            }
+          } catch (err) {
+            recordFailedTurnError(err);
+            const postWrapErrStats = actor.getStats();
+            onProgress?.(postWrapErrStats);
+            if (err?.name === "AbortError" || shouldStop()) {
+              stopped = true;
+            } else {
+              if (isBudgetExhausted(postWrapErrStats)) {
+                exhaustedBudget = true;
+              }
+              finalAnswer = "(Step limit reached.)";
+            }
           }
         }
-        onProgress?.(actor.getStats());
+      }
+
+      const finalStats = actor.getStats();
+      if (exhaustedBudget && !finalAnswer) {
+        const spentLabel = formatUsd(finalStats.estimatedCostUsd) || `$${finalStats.estimatedCostUsd}`;
+        const capLabel = formatUsd(turnMaxBudgetUsd) || `$${turnMaxBudgetUsd}`;
+        finalAnswer = `USD budget cap reached (${spentLabel} / ${capLabel}). Stopped before starting another model call.`;
       }
 
       return {
-        ...actor.getStats(),
+        ...finalStats,
         exhaustedSteps,
+        exhaustedBudget,
+        maxBudgetUsd: turnMaxBudgetUsd,
+        budgetWarning: computeBudgetWarning(finalStats),
         stopped,
         finishedViaTool,
         latencyMs: Date.now() - startedAt,
@@ -1956,6 +2107,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
 export async function runMagpieAgentTask(params = {}, env = process.env) {
   assertOptionalBoolean(params.allowWrite, "allowWrite");
   assertOptionalBoolean(params.allowShell, "allowShell");
+  const validatedMaxBudgetUsd = assertOptionalMaxBudgetUsd(params.maxBudgetUsd, "maxBudgetUsd");
   const resumeRaw = typeof params.resumeAgentId === "string" ? params.resumeAgentId.trim() : "";
   const customAgentRaw = typeof params.agentId === "string" ? params.agentId.trim() : "";
 
@@ -1985,6 +2137,7 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
 
   const res = await actor.runTurn(params.task, {
     maxSteps: params.maxSteps,
+    maxBudgetUsd: validatedMaxBudgetUsd,
     endpoint: params.endpoint,
     signal: params.signal,
   });
@@ -2037,6 +2190,9 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
     stepsExecuted: res.stepsExecuted,
     compactedToolOutputs: res.compactedToolOutputs,
     exhaustedSteps: res.exhaustedSteps,
+    exhaustedBudget: Boolean(res.exhaustedBudget),
+    maxBudgetUsd: res.maxBudgetUsd ?? null,
+    budgetWarning: res.budgetWarning ?? null,
     filesRead: res.filesRead,
     filesModified: res.filesModified,
     staticRuleFiles: res.staticRuleFiles,

@@ -781,3 +781,122 @@ test("message queued during an exhausted worker's final call does not leave an i
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("mixed pricing (priced + unpriced worker with tokens) emits budgetWarning even with numeric partial sum and missingUsageCalls=0", async () => {
+  const { tmpRoot, repoDir, dataDir } = await createTempGitRepo("magpie-budget-mixed-");
+  const gw = await createMockGateway({
+    models: [
+      {
+        id: "codex/gpt-6.2-priced",
+        owned_by: "codex",
+        display_name: "GPT-6.2 Priced",
+        tool_call: true,
+        pricing: { prompt: 0.00001, completion: 0.00002 },
+      },
+      {
+        id: "codex/gpt-6.2-unpriced",
+        owned_by: "codex",
+        display_name: "GPT-6.2 Unpriced",
+        tool_call: true,
+      },
+    ],
+    onChatCompletion: async (body) => {
+      if (body.model === "codex/gpt-6.2-priced") {
+        // $0.50
+        return {
+          role: "assistant",
+          content: "Priced response completed.",
+          usage: { prompt_tokens: 50_000, completion_tokens: 0 },
+        };
+      }
+      // Unpriced model still returns token counts -> missingUsageCalls=0, estimatedCostUsd=null
+      return {
+        role: "assistant",
+        content: "Unpriced response completed.",
+        usage: { prompt_tokens: 20_000, completion_tokens: 5_000 },
+      };
+    },
+  });
+
+  const env = { ...process.env, MAGPIE_BRIDGE_DATA_DIR: dataDir };
+  try {
+    const started = await startMagpieSwarm(
+      {
+        title: "Mixed Pricing Swarm",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-priced",
+        endpoint: "chat",
+        maxBudgetUsd: 1.0,
+        configOverrides: { baseUrl: gw.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "priced", role: "researcher", model: "codex/gpt-6.2-priced", task: "Priced task" },
+          { name: "unpriced", role: "researcher", model: "codex/gpt-6.2-unpriced", task: "Unpriced task" },
+        ],
+      },
+      env,
+    );
+
+    const snap = started.snapshot;
+    const priced = snap.workers.find((w) => w.name === "priced");
+    const unpriced = snap.workers.find((w) => w.name === "unpriced");
+
+    assert.equal(snap.status, "completed");
+    assert.equal(snap.estimatedCostUsd, 0.5, "Partial sum should remain numeric ($0.50)");
+    assert.equal(snap.usage.missingUsageCalls, 0, "Both workers reported token usage");
+    assert.equal(snap.usage.reportedUsageCalls, 2);
+    assert.equal(snap.usage.unpricedCalls, 1);
+    assert.equal(priced.tokens.estimatedCostUsd, 0.5);
+    assert.equal(priced.tokens.unpricedCalls, 0);
+    assert.equal(unpriced.tokens.estimatedCostUsd, null);
+    assert.equal(unpriced.tokens.missingUsageCalls, 0);
+    assert.equal(unpriced.tokens.unpricedCalls, 1);
+
+    assert.ok(snap.budgetWarning, "Expected explicit budgetWarning for mixed pricing with numeric partial sum");
+    assert.match(snap.budgetWarning, /@unpriced/);
+    assert.match(snap.budgetWarning, /\$0\.50/);
+    assert.match(snap.budgetWarning, /pricing metadata/i);
+
+    const delta = getMagpieSwarmDeltaSnapshot(started.swarmId, 0, env);
+    assert.ok(delta?.delta?.budgetWarning, "Delta snapshot must carry mixed-pricing budgetWarning");
+    assert.match(delta.delta.budgetWarning, /@unpriced/);
+
+    const md = formatSwarmSnapshotMarkdown(snap);
+    assert.match(md, /@unpriced/);
+    assert.match(md, /pricing metadata/i);
+
+    // Single-agent mixed pricing across turns (priced turn 1 -> unpriced turn 2 on resume)
+    const turn1 = await runMagpieAgentTask(
+      {
+        task: "Priced turn 1",
+        model: "codex/gpt-6.2-priced",
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        maxBudgetUsd: 1.0,
+        configOverrides: { baseUrl: gw.baseUrl, apiKey: "test-key" },
+      },
+      env,
+    );
+    assert.equal(turn1.estimatedCostUsd, 0.5);
+    assert.equal(turn1.budgetWarning, null);
+
+    const turn2 = await runMagpieAgentTask(
+      {
+        resumeAgentId: turn1.agentId,
+        task: "Unpriced turn 2",
+        model: "codex/gpt-6.2-unpriced",
+        endpoint: "chat",
+        maxBudgetUsd: 1.0,
+        configOverrides: { baseUrl: gw.baseUrl, apiKey: "test-key" },
+      },
+      env,
+    );
+    assert.equal(turn2.estimatedCostUsd, 0.5);
+    assert.equal(turn2.usage.missingUsageCalls, 0);
+    assert.equal(turn2.usage.unpricedCalls, 1);
+    assert.ok(turn2.budgetWarning, "Expected single-agent budgetWarning on mixed-pricing resume");
+    assert.match(turn2.budgetWarning, /only accounts for priced calls|pricing metadata/i);
+  } finally {
+    await gw.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

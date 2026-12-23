@@ -2072,6 +2072,22 @@ function formatUsd(val) {
   return sign + "$" + abs.toFixed(2);
 }
 
+function hasWorkerUnpricedSpend(w) {
+  if (!w || !w.tokens) return false;
+  const tok = w.tokens;
+  const hasCost = typeof tok.estimatedCostUsd === "number" && Number.isFinite(tok.estimatedCostUsd);
+  const unpricedCalls =
+    Number(tok.unpricedCalls || 0) +
+    Number((tok.failedAttemptUsage && tok.failedAttemptUsage.unpricedCalls) || 0);
+  if (unpricedCalls > 0) return true;
+  const reported = Number(tok.reportedUsageCalls || 0);
+  const failed = Number((tok.failedAttemptUsage && tok.failedAttemptUsage.attempts) || 0);
+  const totalTok =
+    Number(tok.total || tok.totalTokens || 0) ||
+    Number(tok.prompt || 0) + Number(tok.completion || 0);
+  return !hasCost && (reported > 0 || failed > 0 || totalTok > 0);
+}
+
 function formatClockTime(ts) {
   if (!ts) return "";
   const d = new Date(ts);
@@ -4400,7 +4416,38 @@ function renderAlertsAndTelemetry() {
       : null;
   const budgetExceeded = Boolean(sw && sw.budgetExceeded);
   const budgetStopReason = (sw && sw.budgetStopReason) || "";
-  const budgetWarning = (sw && sw.budgetWarning) || "";
+  const unpricedWorkerNames = workers
+    .filter((w) => hasWorkerUnpricedSpend(w))
+    .map((w) => "@" + String(w.name || "worker"));
+  const swarmUnpricedCalls =
+    Number((sw && sw.usage && sw.usage.unpricedCalls) || 0) +
+    Number((sw && sw.usage && sw.usage.failedAttemptUsage && sw.usage.failedAttemptUsage.unpricedCalls) || 0);
+  const swarmMissingUsageCalls =
+    Number((sw && sw.usage && sw.usage.missingUsageCalls) || 0) +
+    Number((sw && sw.usage && sw.usage.failedAttemptUsage && sw.usage.failedAttemptUsage.missingUsageCalls) || 0);
+  const hasPartialPricing = swarmCostUsd !== null && (unpricedWorkerNames.length > 0 || swarmUnpricedCalls > 0);
+  const hasAnyBudgetCap =
+    swarmBudgetCap !== null ||
+    workers.some((w) => typeof w.maxBudgetUsd === "number" && Number.isFinite(w.maxBudgetUsd));
+  let budgetWarning = (sw && sw.budgetWarning) || "";
+  if (!budgetWarning && hasAnyBudgetCap) {
+    if (hasPartialPricing) {
+      const targetLabel =
+        unpricedWorkerNames.length > 0
+          ? unpricedWorkerNames.join("、")
+          : swarmUnpricedCalls + " 次模型调用";
+      budgetWarning =
+        "部分模型缺少计价信息（" +
+        targetLabel +
+        "），当前总计 " +
+        formatUsd(swarmCostUsd) +
+        " 仅为已计价部分，预算上限无法覆盖未计价调用。";
+    } else if (swarmCostUsd === null && (unpricedWorkerNames.length > 0 || swarmUnpricedCalls > 0 || swarmMissingUsageCalls > 0)) {
+      budgetWarning = "缺少模型计价或用量信息，无法精确执行 USD 预算上限。";
+    } else if (swarmMissingUsageCalls > 0) {
+      budgetWarning = "有 " + swarmMissingUsageCalls + " 次模型调用缺少用量信息，预算上限无法完全覆盖。";
+    }
+  }
 
   const alertsKey = JSON.stringify([
     Boolean(state.loading && !sw),
@@ -4419,6 +4466,8 @@ function renderAlertsAndTelemetry() {
     totalComp,
     swarmCostUsd,
     swarmBudgetCap,
+    hasPartialPricing,
+    unpricedWorkerNames.join(","),
     budgetExceeded,
     budgetStopReason,
     budgetWarning,
@@ -4480,21 +4529,32 @@ function renderAlertsAndTelemetry() {
         (swarmCostUsd !== null || swarmBudgetCap !== null
           ? '<span class="telemetry-item" data-telemetry="cost" title="' +
             escapeHtml(
-              swarmBudgetCap !== null
+              (swarmBudgetCap !== null
                 ? "蜂群费用：" +
-                    (swarmCostUsd !== null ? formatUsd(swarmCostUsd) : "未计价") +
+                    (swarmCostUsd !== null ? formatUsd(swarmCostUsd) + (hasPartialPricing ? "+" : "") : "未计价") +
                     " / 预算上限 " +
                     formatUsd(swarmBudgetCap)
-                : "蜂群估算费用：" + formatUsd(swarmCostUsd)
+                : "蜂群估算费用：" + formatUsd(swarmCostUsd) + (hasPartialPricing ? "+" : "")) +
+                (hasPartialPricing
+                  ? "（部分计价：缺少 " +
+                    (unpricedWorkerNames.length > 0 ? unpricedWorkerNames.join("、") : swarmUnpricedCalls + " 次调用") +
+                    " 的计价信息）"
+                  : "")
             ) +
             '">' +
             (swarmBudgetCap !== null
               ? "预算：<strong>" +
-                escapeHtml(swarmCostUsd !== null ? formatUsd(swarmCostUsd) : "未计价") +
+                escapeHtml(
+                  swarmCostUsd !== null
+                    ? formatUsd(swarmCostUsd) + (hasPartialPricing ? "+（部分计价）" : "")
+                    : "未计价"
+                ) +
                 " / " +
                 escapeHtml(formatUsd(swarmBudgetCap)) +
                 "</strong>"
-              : "费用：<strong>" + escapeHtml(formatUsd(swarmCostUsd)) + "</strong>") +
+              : "费用：<strong>" +
+                escapeHtml(formatUsd(swarmCostUsd) + (hasPartialPricing ? "+（部分计价）" : "")) +
+                "</strong>") +
             "</span>"
           : "") +
         '<span class="telemetry-item">留言板：<strong>' +
@@ -4913,20 +4973,44 @@ function patchWorkerCard(card, w, statusByName, baseDir) {
       typeof w.maxBudgetUsd === "number" && Number.isFinite(w.maxBudgetUsd)
         ? w.maxBudgetUsd
         : null;
-    if (wCostUsd !== null || wBudgetCap !== null) {
+    const wUnpriced = hasWorkerUnpricedSpend(w);
+    const activeSwarm = state.activeSwarm;
+    const swarmHasCostOrCap =
+      activeSwarm &&
+      ((typeof activeSwarm.maxBudgetUsd === "number" && Number.isFinite(activeSwarm.maxBudgetUsd)) ||
+        (typeof activeSwarm.estimatedCostUsd === "number" && Number.isFinite(activeSwarm.estimatedCostUsd)) ||
+        (activeSwarm.usage &&
+          typeof activeSwarm.usage.estimatedCostUsd === "number" &&
+          Number.isFinite(activeSwarm.usage.estimatedCostUsd)));
+    if (wCostUsd !== null || wBudgetCap !== null || (wUnpriced && swarmHasCostOrCap)) {
       const costEl = metricMap.get("cost") || document.createElement("span");
       setAttrIfChanged(costEl, "data-metric", "cost");
+      const costSuffix = wCostUsd !== null && wUnpriced ? "+" : "";
       const costText =
         wCostUsd !== null && wBudgetCap !== null
-          ? "费用:" + formatUsd(wCostUsd) + "/" + formatUsd(wBudgetCap)
+          ? "费用:" + formatUsd(wCostUsd) + costSuffix + "/" + formatUsd(wBudgetCap)
           : wCostUsd !== null
-          ? "费用:" + formatUsd(wCostUsd)
+          ? "费用:" + formatUsd(wCostUsd) + costSuffix
+          : wUnpriced && wBudgetCap !== null
+          ? "费用:未计价/" + formatUsd(wBudgetCap)
+          : wUnpriced
+          ? "费用:未计价"
           : "上限:" + formatUsd(wBudgetCap);
       const costTitle =
         wCostUsd !== null && wBudgetCap !== null
-          ? "估算费用：" + formatUsd(wCostUsd) + " / 成员预算上限：" + formatUsd(wBudgetCap) + (w.exhaustedBudget ? "（已达上限）" : "")
+          ? "估算费用：" +
+            formatUsd(wCostUsd) +
+            costSuffix +
+            (wUnpriced ? "（含未计价调用）" : "") +
+            " / 成员预算上限：" +
+            formatUsd(wBudgetCap) +
+            (w.exhaustedBudget ? "（已达上限）" : "")
           : wCostUsd !== null
-          ? "估算费用：" + formatUsd(wCostUsd)
+          ? "估算费用：" + formatUsd(wCostUsd) + costSuffix + (wUnpriced ? "（含未计价调用）" : "")
+          : wUnpriced && wBudgetCap !== null
+          ? "缺少模型计价信息，未计入成员预算上限：" + formatUsd(wBudgetCap)
+          : wUnpriced
+          ? "缺少模型计价信息，未计入 USD 费用统计"
           : "成员预算上限：" + formatUsd(wBudgetCap);
       setAttrIfChanged(costEl, "title", costTitle);
       setTextIfChanged(costEl, costText);

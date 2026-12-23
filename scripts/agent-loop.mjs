@@ -1567,12 +1567,20 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
       const computeBudgetWarning = (stats) => {
         if (turnMaxBudgetUsd === null) return null;
         const usage = stats?.usage;
-        const missingCalls = Number(usage?.missingUsageCalls || 0);
+        const missingCalls =
+          Number(usage?.missingUsageCalls || 0) + Number(usage?.failedAttemptUsage?.missingUsageCalls || 0);
+        const unpricedCalls = Number(usage?.unpricedCalls || 0) + Number(usage?.failedAttemptUsage?.unpricedCalls || 0);
         const reportedCalls = Number(usage?.reportedUsageCalls || 0);
         const failedAttempts = Number(usage?.failedAttemptUsage?.attempts || 0);
         const capLabel = formatUsd(turnMaxBudgetUsd) || `$${turnMaxBudgetUsd}`;
         if ((reportedCalls > 0 || missingCalls > 0 || failedAttempts > 0) && stats.estimatedCostUsd === null) {
           return `USD budget cap (${capLabel}) could not be enforced exactly because pricing metadata or usage cost was unavailable for model calls.`;
+        }
+        if (unpricedCalls > 0 && missingCalls > 0) {
+          return `USD budget cap (${capLabel}) only accounts for priced calls: ${unpricedCalls} model call(s) lacked pricing metadata and ${missingCalls} lacked usage metadata.`;
+        }
+        if (unpricedCalls > 0) {
+          return `USD budget cap (${capLabel}) only accounts for priced calls: ${unpricedCalls} model call(s) lacked pricing metadata.`;
         }
         if (missingCalls > 0) {
           return `USD budget cap (${capLabel}) could not be enforced exactly for ${missingCalls} model call(s) with missing usage metadata.`;

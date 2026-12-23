@@ -1390,6 +1390,20 @@ function isWorkerBudgetExhausted(worker) {
   );
 }
 
+function getWorkerPricingGaps(worker) {
+  const tok = worker?.tokens || {};
+  const missingCalls = Number(tok.missingUsageCalls || 0) + Number(tok.failedAttemptUsage?.missingUsageCalls || 0);
+  const unpricedCalls = Number(tok.unpricedCalls || 0) + Number(tok.failedAttemptUsage?.unpricedCalls || 0);
+  const reportedCalls = Number(tok.reportedUsageCalls || 0);
+  const failedAttempts = Number(tok.failedAttemptUsage?.attempts || 0);
+  const totalTokens =
+    Number(tok.total || tok.totalTokens || 0) || Number(tok.prompt || 0) + Number(tok.completion || 0);
+  const hasNumericCost = typeof tok.estimatedCostUsd === "number" && Number.isFinite(tok.estimatedCostUsd);
+  const hasUnpriced =
+    unpricedCalls > 0 || (!hasNumericCost && (reportedCalls > 0 || failedAttempts > 0 || totalTokens > 0));
+  return { missingCalls, unpricedCalls, hasUnpriced, hasNumericCost };
+}
+
 function computeSwarmBudgetWarning(runtimeOrSnapshot, swarmUsage, workers = []) {
   const hasSwarmCap =
     typeof runtimeOrSnapshot?.maxBudgetUsd === "number" && Number.isFinite(runtimeOrSnapshot.maxBudgetUsd);
@@ -1398,31 +1412,52 @@ function computeSwarmBudgetWarning(runtimeOrSnapshot, swarmUsage, workers = []) 
   );
   if (!hasSwarmCap && cappedWorkers.length === 0) return null;
 
-  const missingCalls = Number(swarmUsage?.missingUsageCalls || 0);
+  const missingCalls =
+    Number(swarmUsage?.missingUsageCalls || 0) + Number(swarmUsage?.failedAttemptUsage?.missingUsageCalls || 0);
+  const unpricedCalls =
+    Number(swarmUsage?.unpricedCalls || 0) + Number(swarmUsage?.failedAttemptUsage?.unpricedCalls || 0);
   const reportedCalls = Number(swarmUsage?.reportedUsageCalls || 0);
   const failedAttempts = Number(swarmUsage?.failedAttemptUsage?.attempts || 0);
+  const unpricedWorkerNames = [];
+  for (const w of workers || []) {
+    if (getWorkerPricingGaps(w).hasUnpriced) {
+      unpricedWorkerNames.push(`@${w.name}`);
+    }
+  }
+
   if (hasSwarmCap) {
     const capLabel = formatUsd(runtimeOrSnapshot.maxBudgetUsd) || `$${runtimeOrSnapshot.maxBudgetUsd}`;
-    if ((reportedCalls > 0 || missingCalls > 0 || failedAttempts > 0) && swarmUsage?.estimatedCostUsd === null) {
+    const hasNumericSwarmCost =
+      typeof swarmUsage?.estimatedCostUsd === "number" && Number.isFinite(swarmUsage.estimatedCostUsd);
+    if (
+      !hasNumericSwarmCost &&
+      (reportedCalls > 0 || missingCalls > 0 || failedAttempts > 0 || unpricedWorkerNames.length > 0)
+    ) {
       return `Swarm USD budget cap (${capLabel}) could not be enforced exactly because pricing metadata or usage cost was unavailable for model calls.`;
+    }
+    if (hasNumericSwarmCost && (unpricedCalls > 0 || unpricedWorkerNames.length > 0)) {
+      const partialLabel = formatUsd(swarmUsage.estimatedCostUsd) || `$${swarmUsage.estimatedCostUsd}`;
+      const unpricedTarget =
+        unpricedWorkerNames.length > 0 ? unpricedWorkerNames.join(", ") : `${unpricedCalls} model call(s)`;
+      if (missingCalls > 0) {
+        return `Swarm USD budget cap (${capLabel}) only accounts for priced calls (partial total ${partialLabel}): pricing metadata was unavailable for ${unpricedTarget}, and ${missingCalls} model call(s) lacked usage metadata.`;
+      }
+      return `Swarm USD budget cap (${capLabel}) only accounts for priced calls (partial total ${partialLabel}): pricing metadata was unavailable for ${unpricedTarget}.`;
     }
     if (missingCalls > 0) {
       return `Swarm USD budget cap (${capLabel}) could not be enforced exactly for ${missingCalls} model call(s) with missing usage metadata.`;
     }
   }
 
-  const unpricedWorkers = [];
+  const unpricedCappedWorkers = [];
   for (const w of cappedWorkers) {
-    const tok = w.tokens || {};
-    const wMissing = Number(tok.missingUsageCalls || 0);
-    const wReported = Number(tok.reportedUsageCalls || 0);
-    const wFailed = Number(tok.failedAttemptUsage?.attempts || 0);
-    if (((wReported > 0 || wMissing > 0 || wFailed > 0) && tok.estimatedCostUsd === null) || wMissing > 0) {
-      unpricedWorkers.push(`@${w.name}`);
+    const gaps = getWorkerPricingGaps(w);
+    if (gaps.hasUnpriced || gaps.missingCalls > 0) {
+      unpricedCappedWorkers.push(`@${w.name}`);
     }
   }
-  if (unpricedWorkers.length > 0) {
-    return `Per-worker USD budget cap could not be enforced exactly for ${unpricedWorkers.join(", ")} due to missing pricing or usage metadata.`;
+  if (unpricedCappedWorkers.length > 0) {
+    return `Per-worker USD budget cap could not be enforced exactly for ${unpricedCappedWorkers.join(", ")} due to missing pricing or usage metadata.`;
   }
   return null;
 }
@@ -3209,6 +3244,7 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
       }))
     : [];
 
+  const recentUsage = recent.usage ?? aggregateUsageSummaries(workers.map((w) => w.tokens));
   return {
     revision: Number.isInteger(recent.revision) ? recent.revision : 1,
     firstBoardSeq,
@@ -3224,12 +3260,12 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
       createdAt: recent.createdAt,
       updatedAt: recent.updatedAt,
       wallTimeMs: recent.wallTimeMs ?? 0,
-      usage: recent.usage ?? aggregateUsageSummaries(workers.map((w) => w.tokens)),
+      usage: recentUsage,
       estimatedCostUsd: recent.estimatedCostUsd ?? null,
       maxBudgetUsd: recent.maxBudgetUsd ?? null,
       budgetExceeded: Boolean(recent.budgetExceeded),
       budgetStopReason: recent.budgetStopReason || null,
-      budgetWarning: recent.budgetWarning || null,
+      budgetWarning: recent.budgetWarning || computeSwarmBudgetWarning(recent, recentUsage, workers),
       boardDelta: cloneBoardEntries(newEntries),
       boardTotalCount: boardLen,
       workers,

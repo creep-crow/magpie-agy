@@ -2887,12 +2887,384 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
   }
 }
 
+export async function runSwarmUiVerifyDrawerRegressionTest(htmlPath = DEFAULT_HTML_PATH) {
+  const html = fs.readFileSync(htmlPath, "utf8");
+  const { bodyHtml, scriptCode } = extractBodyAndScript(html);
+
+  const document = new MiniDocument();
+  parseHtmlInto(document, document.body, bodyHtml);
+  const windowListeners = new Map();
+  const timers = new Set();
+  const intervals = new Set();
+  const nextToolResponses = new Map();
+  const calledTools = [];
+  const copiedTexts = [];
+
+  function dispatchWindowMessage(data) {
+    const evt = new MiniEvent("message", { bubbles: false, cancelable: false, data, origin: "null" });
+    evt.source = parentObj;
+    for (const fn of [...(windowListeners.get("message") || [])]) {
+      fn(evt);
+    }
+  }
+
+  const parentObj = {
+    postMessage(msg) {
+      if (!msg || typeof msg !== "object" || msg.jsonrpc !== "2.0") return;
+      if (msg.method === "ui/initialize") {
+        queueMicrotask(() => {
+          dispatchWindowMessage({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: msg.params?.protocolVersion || "2026-01-26",
+              hostInfo: { name: "test-host", version: "1.0.0" },
+              hostCapabilities: { serverTools: {} },
+              hostContext: { theme: "light", displayMode: "inline" },
+            },
+          });
+        });
+        return;
+      }
+      if (msg.method === "tools/call" && msg.id != null) {
+        const toolName = msg.params?.name || "";
+        const toolArgs = msg.params?.arguments || {};
+        calledTools.push({ name: toolName, args: toolArgs });
+        queueMicrotask(() => {
+          const responder = nextToolResponses.get(toolName);
+          if (responder) nextToolResponses.delete(toolName);
+          const result =
+            typeof responder === "function" ? responder(toolArgs) : responder || { content: [], structuredContent: {} };
+          dispatchWindowMessage({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result,
+          });
+        });
+      }
+    },
+  };
+
+  const windowObj = {
+    parent: parentObj,
+    document,
+    innerWidth: 1280,
+    innerHeight: 800,
+    _listeners: windowListeners,
+    addEventListener(type, fn) {
+      if (typeof fn !== "function") return;
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      windowListeners.get(type)?.delete(fn);
+    },
+    dispatchEvent(ev) {
+      const set = windowListeners.get(ev.type);
+      if (set) {
+        for (const fn of Array.from(set)) {
+          fn.call(windowObj, ev);
+        }
+      }
+      return !ev.defaultPrevented;
+    },
+    matchMedia() {
+      return { matches: false, addEventListener() {}, removeEventListener() {} };
+    },
+    navigator: {
+      clipboard: {
+        async writeText(text) {
+          copiedTexts.push(String(text));
+        },
+      },
+    },
+  };
+  windowObj.window = windowObj;
+  windowObj.self = windowObj;
+  document.defaultView = windowObj;
+
+  function emitSwarmResult(swarm) {
+    dispatchWindowMessage({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: {
+        content: [],
+        structuredContent: {
+          swarm,
+          swarms: [
+            {
+              swarmId: swarm.swarmId,
+              title: swarm.title,
+              status: swarm.status,
+              workspaceRoot: swarm.workspaceRoot,
+              workerCount: swarm.workers.length,
+              boardCount: (swarm.board || []).length,
+            },
+          ],
+          gateway: {
+            online: true,
+            baseUrl: "http://127.0.0.1:3425",
+            defaultModel: "codex/gpt-6.2-astra",
+            models: [{ id: "codex/gpt-6.2-astra", displayName: "GPT-6.2 Astra" }],
+          },
+        },
+      },
+    });
+  }
+
+  class MockResizeObserver {
+    observe() {}
+    unobserve() {}
+    disconnect() {}
+  }
+
+  const quietConsole = {
+    debug() {},
+    log() {},
+    info() {},
+    warn() {},
+    error: (...args) => console.error(...args),
+  };
+
+  const sandbox = {
+    window: windowObj,
+    self: windowObj,
+    globalThis: null,
+    document,
+    navigator: windowObj.navigator,
+    console: quietConsole,
+    Event: MiniEvent,
+    KeyboardEvent: MiniEvent,
+    MessageEvent: MiniEvent,
+    CustomEvent: MiniEvent,
+    Node: MiniNode,
+    Element: MiniElement,
+    HTMLElement: MiniElement,
+    ResizeObserver: MockResizeObserver,
+    URL,
+    URLSearchParams,
+    TextEncoder,
+    TextDecoder,
+    AbortController,
+    AbortSignal,
+    queueMicrotask,
+    structuredClone,
+    requestAnimationFrame(fn) {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn(Date.now());
+      }, 0);
+      timers.add(id);
+      return id;
+    },
+    cancelAnimationFrame(id) {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    setTimeout(fn, ms) {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn();
+      }, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    setInterval(fn, ms) {
+      const id = setInterval(fn, Math.max(Number(ms) || 1000, 60000));
+      intervals.add(id);
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+      clearInterval(id);
+    },
+  };
+  sandbox.globalThis = sandbox;
+
+  try {
+    vm.runInNewContext(scriptCode, sandbox, { filename: "assets/swarm-ui.html" });
+    await flushMicrotasks();
+
+    const failedSwarm = {
+      swarmId: "sw_verify_drawer",
+      title: "Verify Drawer Regression",
+      status: "failed",
+      canRetryLive: true,
+      workspaceRoot: "/tmp/magpie-verify-ui",
+      createdAt: "2026-01-01T00:00:00.000Z",
+      updatedAt: "2026-01-01T00:00:12.000Z",
+      board: [],
+      workers: [
+        {
+          name: "api-refactor",
+          role: "coder",
+          model: "codex/gpt-6.2-astra",
+          phase: 0,
+          status: "failed",
+          dependsOn: [],
+          stepsExecuted: 14,
+          wakeups: 3,
+          tokens: { prompt: 12000, completion: 6400 },
+          filesRead: ["src/auth.ts"],
+          filesModified: ["src/auth.ts"],
+          error:
+            "Verification failed (exit code 1) for `npm test -- src/auth.test.ts`. stderr: AssertionError: expected 401 to equal 200",
+          verifyResult: {
+            command: "npm test -- src/auth.test.ts <img src=x onerror=alert(1)>",
+            exitCode: 1,
+            timedOut: true,
+            durationMs: 4200,
+            stderr: "FAIL src/auth.test.ts\nAssertionError: <script>alert(1)</script> expected 401 to equal 200",
+            stdout: "Test Suites: 1 failed, 1 total\n<b>raw html</b>",
+          },
+        },
+        {
+          name: "downstream-blocked",
+          role: "verifier",
+          model: "codex/gpt-6.2-astra",
+          phase: 1,
+          status: "failed",
+          dependsOn: ["api-refactor"],
+          stepsExecuted: 0,
+          wakeups: 0,
+          tokens: { prompt: 0, completion: 0 },
+          filesRead: [],
+          filesModified: [],
+          error: "Upstream failed",
+          verifyResult: {
+            command: "npm run lint",
+            exitCode: 2,
+            timedOut: false,
+            durationMs: 850,
+            stderr: "lint error",
+            stdout: "",
+          },
+        },
+      ],
+    };
+
+    emitSwarmResult(failedSwarm);
+    await flushMicrotasks();
+
+    const apiCard = document.querySelector('.worker-card[data-worker="api-refactor"]');
+    assert.ok(apiCard, "Expected worker card for @api-refactor");
+
+    const verifyBtn = apiCard.querySelector('[data-badge-slot="verify"]');
+    assert.ok(verifyBtn, "Expected verify badge toggle on @api-refactor");
+    assert.equal(verifyBtn.tagName, "BUTTON", "Verify badge must be a native <button>");
+    assert.equal(verifyBtn.getAttribute("type"), "button");
+    assert.equal(verifyBtn.getAttribute("aria-expanded"), "false");
+    assert.ok(verifyBtn.getAttribute("aria-controls"), "Verify toggle must set aria-controls");
+    assert.equal(apiCard.querySelector(".verify-drawer"), null, "Drawer should start collapsed");
+
+    // Click to expand drawer
+    verifyBtn.focus();
+    verifyBtn.click();
+    assert.equal(verifyBtn.getAttribute("aria-expanded"), "true");
+    const drawer = apiCard.querySelector(".verify-drawer");
+    assert.ok(drawer, "Expected inline .verify-drawer after clicking verify badge");
+    assert.equal(drawer.id, verifyBtn.getAttribute("aria-controls"));
+
+    // Verify drawer is positioned directly after .worker-error
+    const errorEl = apiCard.querySelector(".worker-error");
+    assert.ok(errorEl, "Expected .worker-error on failed worker card");
+    assert.equal(
+      apiCard.children.indexOf(drawer),
+      apiCard.children.indexOf(errorEl) + 1,
+      "Inline drawer must render directly below .worker-error",
+    );
+
+    // Verify command, timeout, exit code, duration, stderr, stdout, and XSS safety
+    const cmdText = drawer.querySelector(".verify-drawer-cmd")?.textContent || "";
+    assert.ok(cmdText.includes("npm test -- src/auth.test.ts <img src=x onerror=alert(1)>"));
+    assert.equal(drawer.querySelector("img"), null, "Untrusted HTML in command must not be parsed as DOM");
+    assert.equal(drawer.querySelector("script"), null, "Untrusted HTML in stderr must not be parsed as DOM");
+    assert.equal(drawer.querySelector("b"), null, "Untrusted HTML in stdout must not be parsed as DOM");
+
+    const metaText = drawer.querySelector(".verify-drawer-meta")?.textContent || "";
+    assert.ok(metaText.includes("TIMEOUT"), "Drawer must show TIMEOUT badge when timedOut is true");
+    assert.ok(metaText.includes("EXIT 1"), "Drawer must show EXIT 1 badge");
+    assert.ok(metaText.includes("4.2s"), "Drawer must show formatted duration");
+
+    const stderrText = drawer.querySelector(".verify-pane-stderr .verify-pane-pre")?.textContent || "";
+    assert.ok(stderrText.includes("AssertionError: <script>alert(1)</script> expected 401 to equal 200"));
+    const stdoutText = drawer.querySelector(".verify-pane-stdout .verify-pane-pre")?.textContent || "";
+    assert.ok(stdoutText.includes("Test Suites: 1 failed, 1 total"));
+
+    // Copy Error button copies formatted text and shows confirmation toast
+    const copyBtn = drawer.querySelector('[data-action="copy-verify-log"]');
+    assert.ok(copyBtn, "Expected Copy Error button inside drawer");
+    copyBtn.click();
+    await flushMicrotasks();
+    assert.equal(copiedTexts.length, 1, "Copy Error must invoke navigator.clipboard.writeText");
+    assert.ok(copiedTexts[0].includes("npm test -- src/auth.test.ts"));
+    assert.ok(copiedTexts[0].includes("EXIT 1"));
+    assert.ok(copiedTexts[0].includes("TIMEOUT"));
+    assert.ok(copiedTexts[0].includes("AssertionError:"));
+    assert.ok(copiedTexts[0].includes("Test Suites: 1 failed, 1 total"));
+    const toastEl = document.getElementById("toast");
+    assert.ok(
+      toastEl?.textContent.includes("已复制 @api-refactor 的校验日志"),
+      "Copy Error must show confirmation toast",
+    );
+
+    // Downstream worker with incomplete dependency must have disabled Retry Worker button
+    const blockedCard = document.querySelector('.worker-card[data-worker="downstream-blocked"]');
+    const blockedVerifyBtn = blockedCard.querySelector('[data-badge-slot="verify"]');
+    blockedVerifyBtn.click();
+    const blockedRetryBtn = blockedCard.querySelector(".verify-drawer .verify-retry-btn");
+    assert.ok(blockedRetryBtn, "Expected Retry Worker button in downstream drawer");
+    assert.equal(blockedRetryBtn.disabled, true, "Retry Worker must be disabled when upstream deps are incomplete");
+
+    // Clicking Retry Worker on api-refactor calls magpie_ui_retry_swarm
+    nextToolResponses.set("magpie_ui_retry_swarm", (args) => {
+      assert.equal(args.swarmId, "sw_verify_drawer");
+      assert.deepEqual(Array.from(args.workers), ["api-refactor"]);
+      return {
+        content: [],
+        structuredContent: {
+          swarm: {
+            ...failedSwarm,
+            status: "running",
+            workers: failedSwarm.workers.map((w) => (w.name === "api-refactor" ? { ...w, status: "running" } : w)),
+          },
+        },
+      };
+    });
+    const retryBtn = drawer.querySelector(".verify-retry-btn");
+    assert.ok(retryBtn, "Expected Retry Worker button inside api-refactor drawer");
+    assert.equal(retryBtn.disabled, false, "Retry Worker must be enabled for recoverable root failed worker");
+    retryBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.ok(
+      calledTools.some((c) => c.name === "magpie_ui_retry_swarm" && c.args.workers?.[0] === "api-refactor"),
+      "Retry Worker button must invoke magpie_ui_retry_swarm for that worker",
+    );
+
+    // Click verify badge again to collapse drawer
+    verifyBtn.click();
+    assert.equal(verifyBtn.getAttribute("aria-expanded"), "false");
+    assert.equal(apiCard.querySelector(".verify-drawer"), null, "Drawer should collapse on second toggle");
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+    timers.clear();
+    intervals.clear();
+  }
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   runSwarmUiKeyboardRegressionTest()
     .then(() => runSwarmUiMergeStateRegressionTest())
+    .then(() => runSwarmUiVerifyDrawerRegressionTest())
     .then(() => {
       console.log(
-        "[ui-a11y-test] OK: polling reorder focus/expansion, member removal focus fallback, Escape drawer focus return, preset undo, clone permission preservation, and merge state/banner alignment verified.",
+        "[ui-a11y-test] OK: polling reorder focus/expansion, member removal focus fallback, Escape drawer focus return, preset undo, clone permission preservation, merge state/banner alignment, and inline verification log drawer verified.",
       );
     })
     .catch((err) => {

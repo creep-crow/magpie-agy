@@ -8,6 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  formatSwarmSnapshotMarkdown,
   MAX_STRUCTURED_SNAPSHOT_BYTES,
   MagpieMcpServer,
   trimDeltaForPayload,
@@ -643,4 +644,93 @@ test("model and UI lifecycle tools maintain parity across start, send, retry, st
   } finally {
     await gateway.close();
   }
+});
+
+test("formatSwarmSnapshotMarkdown includes timeout indicator and bounded stderr/stdout tail for failed verifications", () => {
+  const md = formatSwarmSnapshotMarkdown({
+    swarmId: "sw_verify_md",
+    title: "Verify Markdown Tail Test",
+    status: "failed",
+    workspaceRoot: "/tmp/repo",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:10.000Z",
+    workers: [
+      {
+        name: "passing-worker",
+        role: "author",
+        phase: 0,
+        status: "done",
+        model: "codex/gpt-6.2-astra",
+        stepsExecuted: 3,
+        wakeups: 1,
+        tokens: { prompt: 100, completion: 50 },
+        verifyResult: {
+          command: "npm test",
+          exitCode: 0,
+          timedOut: false,
+          durationMs: 1200,
+          stdout: "all 10 tests passed",
+          stderr: "",
+        },
+      },
+      {
+        name: "stderr-worker",
+        role: "author",
+        phase: 1,
+        status: "failed",
+        model: "codex/gpt-6.2-astra",
+        stepsExecuted: 5,
+        wakeups: 2,
+        tokens: { prompt: 200, completion: 80 },
+        error: "Verification failed (exit code 1) for `npm test`.",
+        verifyResult: {
+          command: "npm test -- src/auth.test.ts",
+          exitCode: 1,
+          timedOut: false,
+          durationMs: 4200,
+          stdout: "Test Suites: 1 failed, 1 total",
+          stderr: [
+            "line 1",
+            "line 2",
+            "line 3",
+            "line 4",
+            "line 5",
+            "line 6",
+            "FAIL src/auth.test.ts",
+            "AssertionError: expected 401 to equal 200",
+          ].join("\n"),
+        },
+      },
+      {
+        name: "timeout-stdout-worker",
+        role: "verifier",
+        phase: 1,
+        status: "failed",
+        model: "codex/gpt-6.2-astra",
+        stepsExecuted: 2,
+        wakeups: 1,
+        tokens: { prompt: 120, completion: 30 },
+        error: "Verification failed (exit code -1, timed out) for `npm run e2e`.",
+        verifyResult: {
+          command: "npm run e2e",
+          exitCode: -1,
+          timedOut: true,
+          durationMs: 30000,
+          stdout: "Running e2e...\nTimed out waiting for /health",
+          stderr: "   \n  ",
+        },
+      },
+    ],
+    board: [],
+  });
+
+  assert.ok(md.includes("| verify: ✅ PASS"));
+  assert.ok(!md.includes("all 10 tests passed"), "Passing worker should not emit verify failure tail");
+  assert.ok(md.includes("| verify: ❌ EXIT 1"));
+  assert.ok(md.includes("- **Verify stderr**:"));
+  assert.ok(md.includes("AssertionError: expected 401 to equal 200"));
+  assert.ok(!md.includes("line 1\nline 2"), "Verify stderr tail should be bounded to the last lines");
+  assert.ok(md.includes("| verify: ❌ EXIT -1 (TIMEOUT)"));
+  assert.ok(md.includes("- **Verify stdout**:"));
+  assert.ok(md.includes("Timed out waiting for /health"));
 });

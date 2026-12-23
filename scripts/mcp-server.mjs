@@ -551,6 +551,23 @@ function formatRecipientsList(to) {
   return "@all";
 }
 
+function formatVerifyOutputTail(verifyResult, maxLines = 6, maxChars = 600) {
+  if (!verifyResult || typeof verifyResult !== "object") return null;
+  const stderrTrimmed = typeof verifyResult.stderr === "string" ? verifyResult.stderr.trim() : "";
+  const stdoutTrimmed = typeof verifyResult.stdout === "string" ? verifyResult.stdout.trim() : "";
+  const stream = stderrTrimmed ? "stderr" : stdoutTrimmed ? "stdout" : null;
+  if (!stream) return null;
+  const raw = stream === "stderr" ? stderrTrimmed : stdoutTrimmed;
+  const nonEmptyLines = raw
+    .split(/\r?\n/)
+    .map((line) => line.replace(/\s+$/, ""))
+    .filter((line) => line.trim().length > 0);
+  if (nonEmptyLines.length === 0) return null;
+  const joined = nonEmptyLines.slice(-maxLines).join("\n");
+  const tail = joined.length <= maxChars ? joined : `...\n${joined.slice(-Math.max(1, maxChars - 4))}`;
+  return { stream, tail };
+}
+
 function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
   if (!snapshot) {
     return "# Magpie Swarm\n\n_No active swarm snapshot._";
@@ -614,7 +631,11 @@ function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
     const roleLabel = w.role || "author";
     const tokens = w.tokens || { prompt: 0, completion: 0 };
     const verifyBadge = w.verifyResult
-      ? ` | verify: ${w.verifyResult.exitCode === 0 ? "✅ PASS" : `❌ EXIT ${w.verifyResult.exitCode}`}`
+      ? ` | verify: ${
+          w.verifyResult.exitCode === 0
+            ? "✅ PASS"
+            : `❌ EXIT ${w.verifyResult.exitCode}${w.verifyResult.timedOut ? " (TIMEOUT)" : ""}`
+        }`
       : "";
     const wtBadge = w.isolatedWorktree ? " | worktree" : "";
     const depsStr =
@@ -631,6 +652,16 @@ function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
     }
     if (w.error) {
       lines.push(`- **Error**: ${truncateText(String(w.error), 1000)}`);
+    }
+    if (w.verifyResult && w.verifyResult.exitCode !== 0) {
+      const verifyTail = formatVerifyOutputTail(w.verifyResult);
+      if (verifyTail) {
+        const fence = verifyTail.tail.includes("```") ? "````" : "```";
+        lines.push(`- **Verify ${verifyTail.stream}**:`);
+        lines.push(`${fence}text`);
+        lines.push(verifyTail.tail);
+        lines.push(fence);
+      }
     }
     if (w.lastSummary) {
       lines.push("");
@@ -2390,6 +2421,7 @@ class MagpieMcpServer {
 }
 
 export {
+  formatSwarmSnapshotMarkdown,
   MAX_STRUCTURED_SNAPSHOT_BYTES,
   MagpieMcpServer,
   trimDeltaForPayload,

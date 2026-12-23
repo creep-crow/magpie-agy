@@ -870,6 +870,23 @@ function trimVerifyResult(vr) {
   };
 }
 
+function extractVerifyOutputExcerpt(vr, maxLines = 3, maxChars = 300) {
+  if (!vr || typeof vr !== "object") return null;
+  const stderrTrimmed = typeof vr.stderr === "string" ? vr.stderr.trim() : "";
+  const stdoutTrimmed = typeof vr.stdout === "string" ? vr.stdout.trim() : "";
+  const stream = stderrTrimmed ? "stderr" : stdoutTrimmed ? "stdout" : null;
+  if (!stream) return null;
+  const raw = stream === "stderr" ? stderrTrimmed : stdoutTrimmed;
+  const nonEmptyLines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (nonEmptyLines.length === 0) return null;
+  const joined = nonEmptyLines.slice(-maxLines).join(" | ");
+  const bounded = joined.length <= maxChars ? joined : `...${joined.slice(-Math.max(1, maxChars - 3))}`;
+  return { stream, text: bounded };
+}
+
 function computeOverlappingFiles(workerStates) {
   const fileMap = new Map();
   for (const w of workerStates) {
@@ -2231,11 +2248,14 @@ async function executeWorkerJob(runtime, worker, reason) {
 
       if (worker.verifyResult?.exitCode !== 0) {
         const exitCode = worker.verifyResult?.exitCode;
+        const timedOut = Boolean(worker.verifyResult?.timedOut);
+        const excerpt = extractVerifyOutputExcerpt(worker.verifyResult);
         worker.status = "failed";
-        worker.error =
+        const baseError =
           exitCode !== undefined && exitCode !== null
-            ? `Verification failed (exit code ${exitCode}) for \`${worker.verifyCommand}\`.`
+            ? `Verification failed (exit code ${exitCode}${timedOut ? ", timed out" : ""}) for \`${worker.verifyCommand}\`.`
             : `Verification failed (no result) for \`${worker.verifyCommand}\`.`;
+        worker.error = excerpt ? `${baseError} ${excerpt.stream}: ${excerpt.text}` : baseError;
         if (turnRes.finalAnswer) {
           worker.lastSummary = turnRes.finalAnswer;
         }

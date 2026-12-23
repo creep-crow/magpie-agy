@@ -738,3 +738,114 @@ test("rework worker failing verification skips reworkRequester wakeup and marks 
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("verification failure appends bounded stderr excerpt (or stdout fallback) to worker.error and board system message", async () => {
+  const { tmpRoot, repoDir, dataDir } = await createTempGitRepo("magpie-verify-excerpt-");
+
+  const gateway = await createMockGateway(() => ({
+    role: "assistant",
+    content: "Done editing, running verification.",
+  }));
+
+  const env = {
+    ...process.env,
+    PLUGIN_DATA: dataDir,
+    MAGPIE_BASE_URL: gateway.baseUrl,
+    MAGPIE_API_KEY: "test-key",
+  };
+
+  const swarmIds = [];
+  try {
+    // 1. stderr present -> worker.error and system board message include stderr tail
+    const stderrRes = await startMagpieSwarm(
+      {
+        title: "Verify Stderr Excerpt Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        endpoint: "chat",
+        background: false,
+        allowWrite: false,
+        allowShell: true,
+        isolatedWorktree: false,
+        workers: [
+          {
+            name: "stderr-worker",
+            role: "coder",
+            task: "Trigger stderr verification failure",
+            allowWrite: false,
+            allowShell: true,
+            isolatedWorktree: false,
+            verifyCommand: buildNodeVerifyCommand(
+              "console.log('stdout ok line'); console.error('line 1\\nline 2\\nAssertionError: expected 401 to equal 200'); process.exit(1);",
+            ),
+            maxSteps: 4,
+          },
+        ],
+      },
+      env,
+    );
+    swarmIds.push(stderrRes.swarmId);
+    const stderrWorker = stderrRes.snapshot.workers.find((w) => w.name === "stderr-worker");
+    assert.equal(stderrWorker.status, "failed");
+    assert.match(String(stderrWorker.error || ""), /stderr:/i);
+    assert.ok(String(stderrWorker.error || "").includes("AssertionError: expected 401 to equal 200"));
+    assert.ok(
+      stderrRes.snapshot.board.some(
+        (m) =>
+          m.from === "system" &&
+          m.kind === "system" &&
+          m.text.includes("Worker @stderr-worker failed:") &&
+          m.text.includes("AssertionError: expected 401 to equal 200"),
+      ),
+    );
+
+    // 2. stderr empty -> falls back to stdout tail
+    const stdoutRes = await startMagpieSwarm(
+      {
+        title: "Verify Stdout Fallback Excerpt Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        endpoint: "chat",
+        background: false,
+        allowWrite: false,
+        allowShell: true,
+        isolatedWorktree: false,
+        workers: [
+          {
+            name: "stdout-worker",
+            role: "coder",
+            task: "Trigger stdout-only verification failure",
+            allowWrite: false,
+            allowShell: true,
+            isolatedWorktree: false,
+            verifyCommand: buildNodeVerifyCommand(
+              "console.log('step 1\\nTests: 1 failed, 3 passed'); process.exit(2);",
+            ),
+            maxSteps: 4,
+          },
+        ],
+      },
+      env,
+    );
+    swarmIds.push(stdoutRes.swarmId);
+    const stdoutWorker = stdoutRes.snapshot.workers.find((w) => w.name === "stdout-worker");
+    assert.equal(stdoutWorker.status, "failed");
+    assert.match(String(stdoutWorker.error || ""), /stdout:/i);
+    assert.ok(String(stdoutWorker.error || "").includes("Tests: 1 failed, 3 passed"));
+    assert.ok(
+      stdoutRes.snapshot.board.some(
+        (m) =>
+          m.from === "system" &&
+          m.kind === "system" &&
+          m.text.includes("Worker @stdout-worker failed:") &&
+          m.text.includes("Tests: 1 failed, 3 passed"),
+      ),
+    );
+  } finally {
+    for (const id of swarmIds) {
+      await stopMagpieSwarm(id, env, { cleanupWorktrees: true }).catch(() => {});
+    }
+    await gateway.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

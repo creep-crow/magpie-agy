@@ -8,6 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
+  formatSwarmSnapshotMarkdown,
   MAX_STRUCTURED_SNAPSHOT_BYTES,
   MagpieMcpServer,
   trimDeltaForPayload,
@@ -206,10 +207,12 @@ test("payload trimming truncates fields across stages with snapshot and delta pa
   assert.ok(worker.task.length <= 700);
   assert.equal(worker.filesRead.length, 25);
   assert.equal(worker.verifyResult.exitCode, 1);
-  assert.ok(worker.verifyResult.stdout.endsWith("... [truncated]"));
+  assert.ok(worker.verifyResult.stdout.startsWith("... [truncated; showing tail]\n"));
   assert.ok(worker.verifyResult.stdout.length <= 250);
-  assert.ok(worker.verifyResult.stderr.endsWith("... [truncated]"));
-  assert.ok(worker.verifyResult.output.endsWith("... [truncated]"));
+  assert.ok(worker.verifyResult.stderr.startsWith("... [truncated; showing tail]\n"));
+  assert.ok(worker.verifyResult.stderr.length <= 250);
+  assert.ok(worker.verifyResult.output.startsWith("... [truncated; showing tail]\n"));
+  assert.ok(worker.verifyResult.output.length <= 250);
   assert.ok(worker.lastSummary.endsWith("... [truncated]"));
   assert.ok(worker.error.endsWith("... [truncated]"));
   assert.ok(snapRes.trimmed.worktreeCleanupErrors[0].endsWith("... [truncated]"));
@@ -643,4 +646,189 @@ test("model and UI lifecycle tools maintain parity across start, send, retry, st
   } finally {
     await gateway.close();
   }
+});
+
+test("formatSwarmSnapshotMarkdown includes timeout indicator and bounded stderr/stdout tail for failed verifications", () => {
+  const md = formatSwarmSnapshotMarkdown({
+    swarmId: "sw_verify_md",
+    title: "Verify Markdown Tail Test",
+    status: "failed",
+    workspaceRoot: "/tmp/repo",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    updatedAt: "2026-01-01T00:00:10.000Z",
+    workers: [
+      {
+        name: "passing-worker",
+        role: "author",
+        phase: 0,
+        status: "done",
+        model: "codex/gpt-6.2-astra",
+        stepsExecuted: 3,
+        wakeups: 1,
+        tokens: { prompt: 100, completion: 50 },
+        verifyResult: {
+          command: "npm test",
+          exitCode: 0,
+          timedOut: false,
+          durationMs: 1200,
+          stdout: "all 10 tests passed",
+          stderr: "",
+        },
+      },
+      {
+        name: "stderr-worker",
+        role: "author",
+        phase: 1,
+        status: "failed",
+        model: "codex/gpt-6.2-astra",
+        stepsExecuted: 5,
+        wakeups: 2,
+        tokens: { prompt: 200, completion: 80 },
+        error: "Verification failed (exit code 1) for `npm test`.",
+        verifyResult: {
+          command: "npm test -- src/auth.test.ts",
+          exitCode: 1,
+          timedOut: false,
+          durationMs: 4200,
+          stdout: "Test Suites: 1 failed, 1 total",
+          stderr: [
+            "line 1",
+            "line 2",
+            "line 3",
+            "line 4",
+            "line 5",
+            "line 6",
+            "FAIL src/auth.test.ts",
+            "AssertionError: expected 401 to equal 200",
+          ].join("\n"),
+        },
+      },
+      {
+        name: "timeout-stdout-worker",
+        role: "verifier",
+        phase: 1,
+        status: "failed",
+        model: "codex/gpt-6.2-astra",
+        stepsExecuted: 2,
+        wakeups: 1,
+        tokens: { prompt: 120, completion: 30 },
+        error: "Verification failed (exit code -1, timed out) for `npm run e2e`.",
+        verifyResult: {
+          command: "npm run e2e",
+          exitCode: -1,
+          timedOut: true,
+          durationMs: 30000,
+          stdout: "Running e2e...\nTimed out waiting for /health",
+          stderr: "   \n  ",
+        },
+      },
+    ],
+    board: [],
+  });
+
+  assert.ok(md.includes("| verify: ✅ PASS"));
+  assert.ok(!md.includes("all 10 tests passed"), "Passing worker should not emit verify failure tail");
+  assert.ok(md.includes("| verify: ❌ EXIT 1"));
+  assert.ok(md.includes("- **Verify stderr**:"));
+  assert.ok(md.includes("AssertionError: expected 401 to equal 200"));
+  assert.ok(!md.includes("line 1\nline 2"), "Verify stderr tail should be bounded to the last lines");
+  assert.ok(md.includes("| verify: ❌ EXIT -1 (TIMEOUT)"));
+  assert.ok(md.includes("- **Verify stdout**:"));
+  assert.ok(md.includes("Timed out waiting for /health"));
+});
+
+test("transport trimVerifyResult preserves marked final error tail across stages including stdout fallback", () => {
+  const uniqueStderrError = "AssertionError: UNIQUE_TRANSPORT_STDERR_4401";
+  const uniqueStdoutError = "AssertionError: UNIQUE_TRANSPORT_STDOUT_4402";
+  const hugeProgress = `${"progress-line-".padEnd(100, "p")}\n`.repeat(220); // > 22,000 chars
+
+  const buildPayload = (boardKey) => ({
+    swarmId: "sw_transport_tail",
+    title: "Transport Tail Preservation Test",
+    status: "failed",
+    revision: 5,
+    [boardKey]: Array.from({ length: 30 }, (_, idx) => ({
+      seq: idx + 1,
+      from: "system",
+      text: `msg-${idx + 1}-${"M".repeat(2000)}`,
+    })),
+    workers: [
+      {
+        name: "stderr-tail-worker",
+        role: "author",
+        phase: 0,
+        status: "failed",
+        model: "codex/gpt-6.2-astra",
+        task: `task-${"T".repeat(1500)}`,
+        filesRead: [],
+        verifyResult: {
+          command: "npm test",
+          exitCode: 1,
+          timedOut: false,
+          durationMs: 3200,
+          stdout: "running suite...\n",
+          stderr: `${hugeProgress}${uniqueStderrError}\n`,
+        },
+        error: `Verification failed: ${uniqueStderrError}`,
+      },
+      {
+        name: "stdout-tail-worker",
+        role: "verifier",
+        phase: 0,
+        status: "failed",
+        model: "codex/gpt-6.2-astra",
+        task: `task-${"T".repeat(1500)}`,
+        filesRead: [],
+        verifyResult: {
+          command: "npm run check",
+          exitCode: 2,
+          timedOut: false,
+          durationMs: 4100,
+          stdout: `${hugeProgress}${uniqueStdoutError}\n`,
+          stderr: "",
+        },
+        error: `Verification failed: ${uniqueStdoutError}`,
+      },
+    ],
+  });
+
+  // Force stage 3 trimming (verifyChars = 250) on both snapshot and delta
+  const stage3Budget = 24 * 1024;
+  const snapRes = trimSnapshotForPayloadWithMeta(buildPayload("board"), stage3Budget);
+  const deltaRes = trimDeltaForPayload(buildPayload("boardDelta"), stage3Budget);
+
+  assert.equal(snapRes.fitsBudget, true);
+  assert.equal(deltaRes.fitsBudget, true);
+
+  for (const trimmed of [snapRes.trimmed, deltaRes.trimmed]) {
+    const stderrWorker = trimmed.workers.find((w) => w.name === "stderr-tail-worker");
+    const stdoutWorker = trimmed.workers.find((w) => w.name === "stdout-tail-worker");
+
+    assert.ok(stderrWorker.verifyResult.stderr.length <= 250);
+    assert.ok(stderrWorker.verifyResult.stderr.startsWith("... [truncated; showing tail]\n"));
+    assert.ok(stderrWorker.verifyResult.stderr.includes(uniqueStderrError));
+
+    assert.equal(stdoutWorker.verifyResult.stderr, "");
+    assert.ok(stdoutWorker.verifyResult.stdout.length <= 250);
+    assert.ok(stdoutWorker.verifyResult.stdout.startsWith("... [truncated; showing tail]\n"));
+    assert.ok(stdoutWorker.verifyResult.stdout.includes(uniqueStdoutError));
+  }
+
+  // Markdown formatting of the trimmed snapshot still surfaces both unique final errors
+  const md = formatSwarmSnapshotMarkdown(snapRes.trimmed);
+  assert.ok(md.includes("- **Verify stderr**:"));
+  assert.ok(md.includes(uniqueStderrError));
+  assert.ok(md.includes("- **Verify stdout**:"));
+  assert.ok(md.includes(uniqueStdoutError));
+
+  // Even at stage 4 (verifyChars = 120), final error tokens remain intact within budget
+  const stage4Res = trimSnapshotForPayloadWithMeta(buildPayload("board"), 512);
+  const stage4Stderr = stage4Res.trimmed.workers.find((w) => w.name === "stderr-tail-worker").verifyResult.stderr;
+  const stage4Stdout = stage4Res.trimmed.workers.find((w) => w.name === "stdout-tail-worker").verifyResult.stdout;
+  assert.ok(stage4Stderr.length <= 120);
+  assert.ok(stage4Stderr.startsWith("... [truncated; showing tail]\n"));
+  assert.ok(stage4Stderr.includes(uniqueStderrError));
+  assert.ok(stage4Stdout.length <= 120);
+  assert.ok(stage4Stdout.startsWith("... [truncated; showing tail]\n"));
+  assert.ok(stage4Stdout.includes(uniqueStdoutError));
 });

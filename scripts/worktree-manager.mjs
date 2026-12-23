@@ -1520,6 +1520,7 @@ export async function previewSwarmWorktrees({
   file = null,
   maxBytes = DEFAULT_PREVIEW_MAX_BYTES,
   maxLines = DEFAULT_PREVIEW_MAX_LINES,
+  preflightOnly = false,
 }) {
   const effectiveMaxBytes = clampPreviewLimit(
     maxBytes,
@@ -1539,6 +1540,39 @@ export async function previewSwarmWorktrees({
     workspaceRoot,
     workers,
   });
+
+  if (preflightOnly) {
+    let totalFiles = 0;
+    const previewWorkers = workerEntries.map((entry) => {
+      const workerConflicts = conflicts.filter((c) => Array.isArray(c.workers) && c.workers.includes(entry.name));
+      totalFiles += entry.changes.size;
+      return {
+        name: entry.name,
+        branch: entry.branch,
+        worktreePath: entry.worktreePath,
+        baseCommit: entry.baseCommit,
+        mainBaseCommit: entry.mainBaseCommit,
+        dependsOn: [...(entry.dependsOn || [])],
+        diffStat: "",
+        conflicts: workerConflicts,
+        files: [],
+        truncated: false,
+      };
+    });
+
+    return {
+      ok: conflicts.length === 0,
+      preflightOnly: true,
+      repoRoot,
+      mainHead,
+      conflicts,
+      workers: previewWorkers,
+      totalFiles,
+      truncated: false,
+      maxBytes: effectiveMaxBytes,
+      maxLines: effectiveMaxLines,
+    };
+  }
 
   // Compute diffStat per worker in parallel (read-only)
   const summaries = await mapWithConcurrency(workerEntries, DEFAULT_WORKTREE_CONCURRENCY, async (entry) => {

@@ -3879,13 +3879,642 @@ export async function runSwarmUiVerifyDrawerRegressionTest(htmlPath = DEFAULT_HT
   }
 }
 
+export async function runSwarmUiReviewDrawerPreflightRegressionTest(htmlPath = DEFAULT_HTML_PATH) {
+  const html = fs.readFileSync(htmlPath, "utf8");
+  const { bodyHtml, scriptCode } = extractBodyAndScript(html);
+
+  const document = new MiniDocument();
+  parseHtmlInto(document, document.body, bodyHtml);
+
+  const timers = new Set();
+  const intervals = new Set();
+  const intervalCallbacks = [];
+  const windowListeners = new Map();
+  const calledTools = [];
+  let previewHandler = null;
+
+  const baseSwarm = {
+    swarmId: "sw_review_pf",
+    title: "Review Drawer Preflight Regression",
+    status: "completed",
+    mode: "worktree",
+    workspaceRoot: "/workspace/magpie-agy",
+    worktreesCleanedUp: false,
+    worktreeMergeSummary: null,
+    createdAt: "2026-12-23T00:00:00.000Z",
+    updatedAt: "2026-12-23T00:01:00.000Z",
+    workers: [
+      {
+        name: "core",
+        role: "author",
+        status: "done",
+        phase: 0,
+        dependsOn: [],
+        isolatedWorktree: true,
+        worktreePath: "/tmp/wt/core",
+        filesModified: ["src/core/config.ts"],
+        diffStat: "src/core/config.ts | 4 ++--",
+      },
+      {
+        name: "auth",
+        role: "author",
+        status: "done",
+        phase: 1,
+        dependsOn: ["core"],
+        isolatedWorktree: true,
+        worktreePath: "/tmp/wt/auth",
+        filesModified: ["src/auth/session.ts", "src/api/routes.ts"],
+        diffStat: "src/auth/session.ts | 10 +++++---\nsrc/api/routes.ts | 5 ++---",
+      },
+      {
+        name: "api",
+        role: "author",
+        status: "done",
+        phase: 1,
+        dependsOn: [],
+        isolatedWorktree: true,
+        worktreePath: "/tmp/wt/api",
+        filesModified: ["src/api/routes.ts", "src/api/large.ts"],
+        diffStat: "src/api/routes.ts | 6 +++---\nsrc/api/large.ts | 90 +++",
+      },
+    ],
+    board: [],
+  };
+
+  let nextPollSwarm = baseSwarm;
+  const deferredResponses = [];
+
+  const mockParent = {
+    postMessage(msg) {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.method === "ui/initialize" && msg.id !== undefined) {
+        queueMicrotask(() => {
+          dispatchWindowMessage({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "2026-01-26",
+              hostInfo: { name: "magpie-a11y-harness", version: "1.0.0" },
+              hostCapabilities: { serverTools: {}, message: {} },
+              hostContext: { theme: "dark" },
+            },
+          });
+        });
+      } else if (msg.method === "tools/call" && msg.id !== undefined) {
+        const toolName = msg.params?.name;
+        const toolArgs = msg.params?.arguments || {};
+        calledTools.push({ name: toolName, args: toolArgs });
+        if (toolName === "magpie_ui_preview_worktree_diff" && previewHandler) {
+          const out = previewHandler(toolArgs, (result) => {
+            dispatchWindowMessage({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result,
+            });
+          });
+          if (out !== "__DEFERRED__") {
+            queueMicrotask(() => {
+              dispatchWindowMessage({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: out,
+              });
+            });
+          }
+          return;
+        }
+        queueMicrotask(() => {
+          dispatchWindowMessage({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [],
+              structuredContent: {
+                swarm: nextPollSwarm,
+                swarms: [
+                  {
+                    swarmId: nextPollSwarm.swarmId,
+                    title: nextPollSwarm.title,
+                    status: nextPollSwarm.status,
+                    workerCount: nextPollSwarm.workers.length,
+                    doneCount: nextPollSwarm.workers.filter((w) => w.status === "done").length,
+                    boardCount: 0,
+                  },
+                ],
+                gateway: {
+                  online: true,
+                  baseUrl: "http://127.0.0.1:3425",
+                  defaultModel: "codex/gpt-6.1-terra",
+                  models: [{ id: "codex/gpt-6.1-terra", displayName: "GPT-6.1 Terra" }],
+                },
+              },
+            },
+          });
+        });
+      }
+    },
+  };
+
+  const windowObj = {
+    document,
+    parent: mockParent,
+    innerWidth: 1280,
+    innerHeight: 800,
+    _listeners: windowListeners,
+    addEventListener(type, fn) {
+      if (typeof fn !== "function") return;
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      const set = windowListeners.get(type);
+      if (set) set.delete(fn);
+    },
+    dispatchEvent(ev) {
+      const set = windowListeners.get(ev.type);
+      if (set) {
+        for (const fn of Array.from(set)) fn.call(windowObj, ev);
+      }
+      return !ev.defaultPrevented;
+    },
+    matchMedia() {
+      return { matches: true };
+    },
+  };
+  windowObj.window = windowObj;
+  windowObj.self = windowObj;
+  document.defaultView = windowObj;
+
+  function dispatchWindowMessage(data) {
+    windowObj.dispatchEvent(new MiniEvent("message", { data, source: mockParent, origin: "" }));
+  }
+
+  function pushToolResult(structuredContent) {
+    dispatchWindowMessage({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { content: [], structuredContent },
+    });
+  }
+
+  const sandbox = {
+    window: windowObj,
+    self: windowObj,
+    globalThis: null,
+    document,
+    console: { debug() {}, log() {}, info() {}, warn() {}, error: (...a) => console.error(...a) },
+    Event: MiniEvent,
+    MessageEvent: MiniEvent,
+    KeyboardEvent: MiniEvent,
+    ResizeObserver: class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+    URL,
+    URLSearchParams,
+    setTimeout(fn, ms) {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn();
+      }, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    setInterval(fn, ms) {
+      const entry = { fn, ms, cleared: false };
+      intervalCallbacks.push(entry);
+      const id = setInterval(() => {}, 60_000);
+      entry.id = id;
+      intervals.add(id);
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+      for (const entry of intervalCallbacks) {
+        if (entry.id === id) entry.cleared = true;
+      }
+      clearInterval(id);
+    },
+    requestAnimationFrame(fn) {
+      fn();
+      return 1;
+    },
+    cancelAnimationFrame() {},
+    navigator: { clipboard: { writeText: async () => {} } },
+    HTMLElement: MiniElement,
+    Node: MiniNode,
+  };
+  sandbox.globalThis = sandbox;
+
+  const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function makeFullPreview(overrides = {}) {
+    return {
+      ok: false,
+      conflicts: [
+        {
+          file: "src/api/routes.ts",
+          reason: "worker-overlap",
+          workers: ["auth", "api"],
+        },
+      ],
+      totalFiles: 5,
+      truncated: true,
+      workers: [
+        {
+          name: "core",
+          status: "done",
+          diffStat: "src/core/config.ts | 4 ++--",
+          conflicts: [],
+          files: [
+            {
+              path: "src/core/config.ts",
+              status: "modified",
+              binary: false,
+              patch: "--- a/src/core/config.ts\n+++ b/src/core/config.ts\n@@ -1,1 +1,1 @@\n+export const core = true;",
+              truncated: false,
+              omitted: false,
+              conflicts: [],
+            },
+          ],
+        },
+        {
+          name: "auth",
+          status: "done",
+          diffStat: "src/auth/session.ts | 10 +++++---",
+          conflicts: [{ file: "src/api/routes.ts", reason: "worker-overlap", workers: ["auth", "api"] }],
+          files: [
+            {
+              path: "src/auth/session.ts",
+              status: "modified",
+              binary: false,
+              patch: "--- a/src/auth/session.ts\n+++ b/src/auth/session.ts\n@@ -1,1 +1,1 @@\n+validateSession();",
+              truncated: false,
+              omitted: false,
+              conflicts: [],
+            },
+            {
+              path: "src/api/routes.ts",
+              status: "modified",
+              binary: false,
+              patch: "--- a/src/api/routes.ts\n+++ b/src/api/routes.ts\n@@ -1,1 +1,1 @@\n+authRoute();",
+              truncated: false,
+              omitted: false,
+              conflicts: [{ file: "src/api/routes.ts", reason: "worker-overlap", workers: ["auth", "api"] }],
+            },
+          ],
+        },
+        {
+          name: "api",
+          status: "done",
+          diffStat: "src/api/routes.ts | 6 +++---",
+          conflicts: [{ file: "src/api/routes.ts", reason: "worker-overlap", workers: ["auth", "api"] }],
+          files: [
+            {
+              path: "src/api/routes.ts",
+              status: "modified",
+              binary: false,
+              patch: "--- a/src/api/routes.ts\n+++ b/src/api/routes.ts\n@@ -1,1 +1,1 @@\n+apiRoute();",
+              truncated: false,
+              omitted: false,
+              conflicts: [{ file: "src/api/routes.ts", reason: "worker-overlap", workers: ["auth", "api"] }],
+            },
+            {
+              path: "src/api/large.ts",
+              status: "added",
+              binary: false,
+              patch: null,
+              truncated: true,
+              omitted: true,
+              truncationReason: "budget-exhausted",
+              conflicts: [],
+            },
+          ],
+        },
+      ],
+      ...overrides,
+    };
+  }
+
+  function computeMockPreflight(workersList) {
+    const set = new Set(workersList || []);
+    const conflicts = [];
+    if (set.has("auth") && set.has("api")) {
+      conflicts.push({
+        file: "src/api/routes.ts",
+        reason: "worker-overlap",
+        workers: ["auth", "api"],
+      });
+    }
+    if (set.has("auth") && !set.has("core")) {
+      conflicts.push({
+        file: "*",
+        reason: "unmerged-dependency",
+        workers: ["auth"],
+        missingDependencies: ["core"],
+      });
+    }
+    return {
+      ok: conflicts.length === 0,
+      preflightOnly: true,
+      conflicts,
+      totalFiles: 5,
+      truncated: false,
+      workers: Array.from(set).map((name) => ({
+        name,
+        status: "done",
+        diffStat: "",
+        conflicts: conflicts.filter((c) => c.workers.includes(name)),
+        files: [],
+        truncated: false,
+      })),
+    };
+  }
+
+  try {
+    vm.runInNewContext(scriptCode, sandbox, { filename: "swarm-ui-review-preflight.js" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    pushToolResult({
+      swarm: baseSwarm,
+      swarms: [
+        {
+          swarmId: baseSwarm.swarmId,
+          title: baseSwarm.title,
+          status: baseSwarm.status,
+          workerCount: 3,
+          doneCount: 3,
+          boardCount: 0,
+        },
+      ],
+      gateway: { online: true, baseUrl: "http://127.0.0.1:3425", defaultModel: "codex/gpt-6.1-terra", models: [] },
+    });
+    await flushMicrotasks();
+
+    const drawer = document.getElementById("worktree-review-drawer");
+    const mergeBtn = document.getElementById("btn-merge");
+    assert.ok(drawer && mergeBtn, "Expected #worktree-review-drawer and #btn-merge");
+
+    // 1. Preview load failure: red 预检失败 badge + retry button, NEVER green 预检通过
+    previewHandler = () => ({
+      isError: true,
+      content: [{ type: "text", text: "模拟后端预览超时" }],
+    });
+    mergeBtn.click();
+    await flushMicrotasks();
+    await waitMs(150);
+    await flushMicrotasks();
+
+    const headerSlot = drawer.querySelector('[data-review-slot="header-status"]');
+    assert.ok(headerSlot, "Expected keyed header-status slot");
+    assert.ok(headerSlot.textContent.includes("预检失败"), "Failed preview must render red 预检失败 badge");
+    assert.equal(headerSlot.textContent.includes("预检通过"), false, "Failed preview must never render 预检通过");
+    assert.equal(headerSlot.querySelector(".badge-pass"), null, "Failed preview must not render green .badge-pass");
+    const retryPreviewBtn = drawer.querySelector('[data-action="review-retry-preview"]');
+    assert.ok(retryPreviewBtn, "Failed preview must render an explicit retry button");
+
+    // 2. Retry succeeds -> initial selection [core, auth, api] reports worker-overlap
+    previewHandler = (args) => {
+      if (args.preflightOnly) {
+        return {
+          content: [],
+          structuredContent: { swarm: baseSwarm, diffPreview: computeMockPreflight(args.workers) },
+        };
+      }
+      return { content: [], structuredContent: { swarm: baseSwarm, diffPreview: makeFullPreview() } };
+    };
+    retryPreviewBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.ok(
+      headerSlot.textContent.includes("1 项预检冲突"),
+      "Initial all-worker selection must show 1 overlap conflict",
+    );
+    assert.ok(drawer.querySelector('[data-review-slot="alerts"]')?.textContent.includes("多 Worker 修改重叠"));
+
+    // 3. Uncheck @api -> clears stale worker-overlap and updates badge to 预检通过, keeping @api visible in sidebar
+    const apiCheckbox = drawer.querySelector('input[data-action="review-toggle-worker"][data-worker="api"]');
+    assert.ok(apiCheckbox?.checked, "Expected checked @api checkbox");
+    apiCheckbox.checked = false;
+    apiCheckbox.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    await waitMs(150);
+    await flushMicrotasks();
+
+    assert.ok(
+      calledTools.some(
+        (c) =>
+          c.name === "magpie_ui_preview_worktree_diff" &&
+          c.args.preflightOnly === true &&
+          Array.isArray(c.args.workers) &&
+          c.args.workers.length === 2 &&
+          c.args.workers.includes("core") &&
+          c.args.workers.includes("auth"),
+      ),
+      "Unchecking @api must call preflightOnly for ['core', 'auth']",
+    );
+    assert.ok(headerSlot.textContent.includes("预检通过"), "Unchecking overlapping @api must update badge to 预检通过");
+    assert.ok(headerSlot.querySelector(".badge-pass"), "Badge must be green .badge-pass when selection is clean");
+    assert.equal(
+      drawer.querySelector('[data-review-slot="alerts"]')?.textContent.trim(),
+      "",
+      "Overlap alert must clear",
+    );
+    assert.ok(
+      drawer.querySelector('input[data-action="review-toggle-worker"][data-worker="api"]'),
+      "Unchecked @api worker must remain visible in sidebar",
+    );
+
+    // 4. Uncheck @core -> reports unmerged-dependency for remaining checked @auth
+    const coreCheckbox = drawer.querySelector('input[data-action="review-toggle-worker"][data-worker="core"]');
+    assert.ok(coreCheckbox?.checked, "Expected checked @core checkbox");
+    coreCheckbox.checked = false;
+    coreCheckbox.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    await waitMs(150);
+    await flushMicrotasks();
+
+    assert.ok(headerSlot.textContent.includes("1 项预检冲突"), "Unchecking upstream @core must show 1 conflict");
+    const alertsText = drawer.querySelector('[data-review-slot="alerts"]')?.textContent || "";
+    assert.ok(alertsText.includes("存在未合并的上游依赖"), "Conflict banner must report unmerged-dependency");
+    assert.ok(alertsText.includes("@core"), "Conflict banner must mention missing @core dependency");
+    const checkCoreAction = drawer.querySelector('[data-action="review-check-worker"][data-worker="core"]');
+    assert.ok(checkCoreAction, "Conflict banner must offer quick-action to check @core");
+
+    // 5. Out-of-order stale preflight responses are ignored
+    previewHandler = (args, resolve) => {
+      if (args.preflightOnly) {
+        deferredResponses.push({ args, resolve });
+        return "__DEFERRED__";
+      }
+      return { content: [], structuredContent: { swarm: baseSwarm, diffPreview: makeFullPreview() } };
+    };
+    // Toggle 1: check @core (would be clean)
+    checkCoreAction.click();
+    await waitMs(150);
+    // Toggle 2: check @api (has overlap)
+    const apiCheckbox2 = drawer.querySelector('input[data-action="review-toggle-worker"][data-worker="api"]');
+    apiCheckbox2.checked = true;
+    apiCheckbox2.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    await waitMs(150);
+    assert.equal(deferredResponses.length, 2, "Expected 2 in-flight preflight requests");
+    // Resolve second (newer) request first, then resolve first (stale) request
+    deferredResponses[1].resolve({
+      content: [],
+      structuredContent: { swarm: baseSwarm, diffPreview: computeMockPreflight(deferredResponses[1].args.workers) },
+    });
+    await flushMicrotasks();
+    assert.ok(headerSlot.textContent.includes("1 项预检冲突"), "Newer response must apply overlap conflict");
+    deferredResponses[0].resolve({
+      content: [],
+      structuredContent: { swarm: baseSwarm, diffPreview: computeMockPreflight(deferredResponses[0].args.workers) },
+    });
+    await flushMicrotasks();
+    assert.ok(
+      headerSlot.textContent.includes("1 项预检冲突"),
+      "Stale earlier preflight response must be ignored and not overwrite newer conflicts",
+    );
+
+    // 6. Incremental slot updates preserve scrollTop and focus across background renderAll() polls
+    const sidebarEl = drawer.querySelector('[data-review-slot="sidebar"]');
+    const diffCodeEl = drawer.querySelector(".review-diff-code");
+    assert.ok(sidebarEl && diffCodeEl, "Expected .review-sidebar and .review-diff-code");
+    sidebarEl.scrollTop = 140;
+    diffCodeEl.scrollTop = 280;
+    diffCodeEl.focus();
+    assert.strictEqual(document.activeElement, diffCodeEl);
+
+    nextPollSwarm = { ...baseSwarm, updatedAt: "2026-12-23T00:02:00.000Z" };
+    pushToolResult({
+      swarm: nextPollSwarm,
+      swarms: [
+        {
+          swarmId: nextPollSwarm.swarmId,
+          title: nextPollSwarm.title,
+          status: nextPollSwarm.status,
+          workerCount: 3,
+          doneCount: 3,
+          boardCount: 0,
+        },
+      ],
+      gateway: { online: true, baseUrl: "http://127.0.0.1:3425", defaultModel: "codex/gpt-6.1-terra", models: [] },
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.strictEqual(
+      drawer.querySelector('[data-review-slot="sidebar"]'),
+      sidebarEl,
+      "Background poll must keep the same .review-sidebar DOM node",
+    );
+    assert.strictEqual(
+      drawer.querySelector(".review-diff-code"),
+      diffCodeEl,
+      "Background poll must keep the same .review-diff-code DOM node",
+    );
+    assert.equal(sidebarEl.scrollTop, 140, "Background poll must preserve .review-sidebar scrollTop");
+    assert.equal(diffCodeEl.scrollTop, 280, "Background poll must preserve .review-diff-code scrollTop");
+    assert.strictEqual(document.activeElement, diffCodeEl, "Background poll must preserve active keyboard focus");
+
+    // Close drawer before testing deep-link omitted file auto-fetch
+    document.dispatchEvent(new MiniEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }));
+    assert.equal(drawer.classList.contains("hidden"), true);
+
+    // 7. Deep-link to budget-omitted file via review-worktree-file auto-fetches single-file diff, with retry on failure
+    let singleFileAttempts = 0;
+    previewHandler = (args) => {
+      if (args.preflightOnly) {
+        return {
+          content: [],
+          structuredContent: { swarm: baseSwarm, diffPreview: computeMockPreflight(args.workers) },
+        };
+      }
+      if (args.file === "src/api/large.ts") {
+        singleFileAttempts += 1;
+        if (singleFileAttempts === 1) {
+          return { isError: true, content: [{ type: "text", text: "单文件差异读取失败" }] };
+        }
+        return {
+          content: [],
+          structuredContent: {
+            swarm: baseSwarm,
+            diffPreview: {
+              ok: true,
+              conflicts: [],
+              totalFiles: 1,
+              truncated: false,
+              file: "src/api/large.ts",
+              workers: [
+                {
+                  name: "api",
+                  status: "done",
+                  conflicts: [],
+                  files: [
+                    {
+                      path: "src/api/large.ts",
+                      status: "added",
+                      binary: false,
+                      patch:
+                        "--- /dev/null\n+++ b/src/api/large.ts\n@@ -0,0 +1,2 @@\n+export const big = 42;\n+export const ok = true;",
+                      truncated: false,
+                      omitted: false,
+                      conflicts: [],
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        };
+      }
+      return { content: [], structuredContent: { swarm: baseSwarm, diffPreview: makeFullPreview() } };
+    };
+
+    const largeChip = document.querySelector(
+      '.file-chip[data-action="review-worktree-file"][data-worker-name="api"][data-file-path="src/api/large.ts"]',
+    );
+    assert.ok(largeChip, "Expected review-worktree-file chip for src/api/large.ts");
+    largeChip.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(
+      singleFileAttempts,
+      1,
+      "Deep-linking an omitted file must automatically trigger a single-file diff fetch",
+    );
+    const retryFileBtn = drawer.querySelector('[data-action="review-retry-file"]');
+    assert.ok(retryFileBtn, "Failed single-file diff fetch must render an explicit retry button");
+    retryFileBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(singleFileAttempts, 2, "Clicking retry-file button must re-fetch the omitted file diff");
+    assert.ok(
+      drawer.querySelector('[data-review-slot="diff"]')?.textContent.includes("+export const big = 42;"),
+      "Retried single-file diff must render the returned patch",
+    );
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+    timers.clear();
+    intervals.clear();
+  }
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   runSwarmUiKeyboardRegressionTest()
     .then(() => runSwarmUiMergeStateRegressionTest())
     .then(() => runSwarmUiVerifyDrawerRegressionTest())
+    .then(() => runSwarmUiReviewDrawerPreflightRegressionTest())
     .then(() => {
       console.log(
-        "[ui-a11y-test] OK: polling reorder focus/expansion, member removal focus fallback, Escape drawer focus return, preset undo, clone permission preservation, merge state/banner alignment, and inline verification log drawer verified.",
+        "[ui-a11y-test] OK: polling reorder focus/expansion, member removal focus fallback, Escape drawer focus return, preset undo, clone permission preservation, merge state/banner alignment, inline verification log drawer, and review drawer selection preflight/slot updates verified.",
       );
     })
     .catch((err) => {

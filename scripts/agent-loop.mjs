@@ -27,6 +27,7 @@ import {
 import { createMetadataIndex } from "./metadata-index.mjs";
 import {
   assertOptionalCommandList,
+  assertVerifyCommandAllowed,
   evaluateShellPolicy,
   formatShellPolicyRefusal,
   resolveShellPolicy,
@@ -1386,6 +1387,9 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     priorSession,
     config: cfg,
   });
+  if (verifyCommand) {
+    assertVerifyCommandAllowed(verifyCommand, shellPolicy);
+  }
   const requestedModel = params.model || priorSession?.model;
   assertNotTosBlocked(requestedModel, cfg);
   const workspaceRoot = canonicalizeExistingPath(params.workspaceRoot || priorSession?.workspaceRoot || process.cwd());
@@ -1459,9 +1463,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
       ? `Scoped shell execution enabled via run_command (confined to workspaceRoot; allowedCommands: ${shellPolicy.allowedCommands.join(", ")}${shellPolicy.deniedCommands.length > 0 ? `; deniedCommands: ${shellPolicy.deniedCommands.join(", ")}` : ""}).`
       : shellPolicy.canRunCommand
         ? `Shell verification enabled via run_command (confined to workspaceRoot${shellPolicy.deniedCommands.length > 0 ? `; deniedCommands: ${shellPolicy.deniedCommands.join(", ")}` : ""}).`
-        : verifyCommand
-          ? "Direct run_command is disabled; automated verification will run the caller-supplied verifyCommand."
-          : "";
+        : "";
 
   const systemPrompt = [
     `You are an autonomous coding & engineering agent running directly on ${resolved.modelId} via Magpie Gateway.`,
@@ -1599,6 +1601,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     async runVerification(customCommand = null, signal = null) {
       const cmd = typeof customCommand === "string" && customCommand.trim() ? customCommand.trim() : verifyCommand;
       if (!cmd) return null;
+      assertVerifyCommandAllowed(cmd, shellPolicy);
       const vRes = await runBoundedShellCommand(cmd, workspaceRoot, 90, signal, {
         shellPolicy,
         purpose: "verify",
@@ -1749,6 +1752,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         if (!turn.toolCalls || turn.toolCalls.length === 0) {
           if (
             !skipAutoVerify() &&
+            shellPolicy.canRunCommand &&
             verifyCommand &&
             (tracker.dirtySinceVerify || verifyAttempts === 0) &&
             verifyAttempts < 2 &&

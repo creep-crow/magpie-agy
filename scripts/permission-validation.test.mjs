@@ -140,21 +140,33 @@ test("createMagpieAgentActor preserves default and priorSession inheritance when
     assert.strictEqual(inheritedTrueActor.allowWrite, true);
     assert.strictEqual(inheritedTrueActor.allowShell, true);
 
-    // Resumed actor with priorSession allowShell=false permits verifyCommand (decoupled) without exposing run_command
-    const verifyOnlyResumedActor = await createMagpieAgentActor(
-      {
-        ...baseParams,
-        priorSession: { allowWrite: false, allowShell: false, workspaceRoot: tmpDir, messages: [] },
-        verifyCommand: "echo ok-decoupled",
-      },
-      env,
+    // Resumed actor with priorSession allowShell=false and empty allowedCommands rejects verifyCommand when allowShell is omitted
+    await assert.rejects(
+      () =>
+        createMagpieAgentActor(
+          {
+            ...baseParams,
+            priorSession: { allowWrite: false, allowShell: false, workspaceRoot: tmpDir, messages: [] },
+            verifyCommand: "echo nope",
+          },
+          env,
+        ),
+      /'verifyCommand' requires 'allowShell: true'/i,
     );
-    assert.strictEqual(verifyOnlyResumedActor.allowShell, false);
-    assert.strictEqual(verifyOnlyResumedActor.verifyCommand, "echo ok-decoupled");
-    assert.strictEqual(
-      verifyOnlyResumedActor.tools.some((t) => t?.function?.name === "run_command"),
-      false,
-      "run_command must remain hidden when allowShell=false and allowedCommands is empty",
+
+    // Resumed actor with priorSession allowShell=true rejects verifyCommand explicitly denied by deniedCommands
+    await assert.rejects(
+      () =>
+        createMagpieAgentActor(
+          {
+            ...baseParams,
+            priorSession: { allowWrite: false, allowShell: true, workspaceRoot: tmpDir, messages: [] },
+            deniedCommands: ["echo"],
+            verifyCommand: "echo nope",
+          },
+          env,
+        ),
+      /blocked by shell policy/i,
     );
 
     // Resumed actor with explicit boolean overrides priorSession
@@ -347,8 +359,65 @@ test("MCP entry points reject non-boolean allowShell/allowWrite at top-level, wo
   });
 });
 
-test("startMagpieSwarm validates allowedCommands/deniedCommands at top-level and worker level before creating swarms", async () => {
+test("startMagpieSwarm preserves worker permission inheritance, enforces verifyCommand policy, and validates allowedCommands/deniedCommands", async () => {
   await withIsolatedDataDir(async ({ tmpDir, env }) => {
+    // Omitted worker.allowShell inherits top-level allowShell=false (default when omitted) -> rejects worker verifyCommand
+    await assert.rejects(
+      () =>
+        startMagpieSwarm(
+          {
+            workspaceRoot: tmpDir,
+            workers: [{ name: "w-inherit-default", task: "Inspect", verifyCommand: "echo nope" }],
+          },
+          env,
+        ),
+      /Worker "w-inherit-default" specifies 'verifyCommand' but 'allowShell' is false/i,
+    );
+
+    // Explicit worker.allowShell=false overrides top-level allowShell=true -> rejects worker verifyCommand
+    await assert.rejects(
+      () =>
+        startMagpieSwarm(
+          {
+            workspaceRoot: tmpDir,
+            allowShell: true,
+            workers: [{ name: "w-override-false", task: "Inspect", allowShell: false, verifyCommand: "echo nope" }],
+          },
+          env,
+        ),
+      /Worker "w-override-false" specifies 'verifyCommand' but 'allowShell' is false/i,
+    );
+
+    // Top-level verifyCommand with omitted allowShell defaults to allowShell=false -> rejects
+    await assert.rejects(
+      () =>
+        startMagpieSwarm(
+          {
+            workspaceRoot: tmpDir,
+            verifyCommand: "echo nope",
+            workers: [{ name: "w1", task: "Inspect" }],
+          },
+          env,
+        ),
+      /'verifyCommand' requires 'allowShell: true'/i,
+    );
+
+    // Explicitly denied verifyCommand is rejected even when allowShell=true
+    await assert.rejects(
+      () =>
+        startMagpieSwarm(
+          {
+            workspaceRoot: tmpDir,
+            allowShell: true,
+            deniedCommands: ["echo"],
+            verifyCommand: "echo nope",
+            workers: [{ name: "w1", task: "Inspect" }],
+          },
+          env,
+        ),
+      /blocked by shell policy/i,
+    );
+
     for (const field of ["allowedCommands", "deniedCommands"]) {
       for (const bad of ["npm test", 123, null, {}, [123]]) {
         await assert.rejects(

@@ -414,6 +414,27 @@ test("UI tools require explicit swarmId while model and UI start tools share val
         () =>
           server.handleToolCall(startTool, {
             workspaceRoot: tmpDir,
+            allowShell: false,
+            verifyCommand: "echo hi",
+            workers: [{ name: "w1", task: "noop" }],
+          }),
+        /allowShell/i,
+      );
+      await assert.rejects(
+        () =>
+          server.handleToolCall(startTool, {
+            workspaceRoot: tmpDir,
+            allowShell: true,
+            deniedCommands: ["echo"],
+            verifyCommand: "echo hi",
+            workers: [{ name: "w1", task: "noop" }],
+          }),
+        /blocked by shell policy/i,
+      );
+      await assert.rejects(
+        () =>
+          server.handleToolCall(startTool, {
+            workspaceRoot: tmpDir,
             allowedCommands: "npm test",
             workers: [{ name: "w1", task: "noop" }],
           }),

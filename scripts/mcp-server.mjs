@@ -15,7 +15,7 @@ import {
   runMagpieCouncil,
   warmupMagpieGateway,
 } from "./magpie-client.mjs";
-import { assertOptionalCommandList } from "./shell-policy.mjs";
+import { assertOptionalCommandList, assertVerifyCommandAllowed, resolveShellPolicy } from "./shell-policy.mjs";
 import {
   getMagpieSwarmDeltaSnapshot,
   getMagpieSwarmLiveMeta,
@@ -129,6 +129,55 @@ function normalizeWorkerDefinitions(rawWorkers) {
     if (w.system !== undefined) out.system = w.system;
     return out;
   });
+}
+
+function assertVerifyCommandAllowedForSwarm(
+  allowShell,
+  allowedCommands,
+  deniedCommands,
+  verifyCommand,
+  workers,
+  config,
+) {
+  const topAllowShell = assertOptionalBoolean(allowShell, "allowShell") ?? false;
+  const topAllowedCommands = assertOptionalCommandList(allowedCommands, "allowedCommands");
+  const topDeniedCommands = assertOptionalCommandList(deniedCommands, "deniedCommands");
+  const topShellPolicy = resolveShellPolicy({
+    allowShell: topAllowShell,
+    allowedCommands: topAllowedCommands,
+    deniedCommands: topDeniedCommands,
+    config,
+  });
+  const topVerify = typeof verifyCommand === "string" ? verifyCommand.trim() : "";
+  if (topVerify) {
+    assertVerifyCommandAllowed(topVerify, topShellPolicy);
+  }
+  for (let i = 0; i < workers.length; i++) {
+    const w = workers[i];
+    const label = w.name || `worker-${i + 1}`;
+    const workerAllowShell =
+      w.allowShell !== undefined
+        ? assertOptionalBoolean(w.allowShell, "allowShell", `Worker "${label}"`)
+        : topAllowShell;
+    const workerAllowedCommands =
+      w.allowedCommands !== undefined
+        ? assertOptionalCommandList(w.allowedCommands, "allowedCommands", `Worker "${label}"`)
+        : topShellPolicy.allowedCommands;
+    const workerDeniedCommands =
+      w.deniedCommands !== undefined
+        ? assertOptionalCommandList(w.deniedCommands, "deniedCommands", `Worker "${label}"`)
+        : topShellPolicy.deniedCommands;
+    const workerShellPolicy = resolveShellPolicy({
+      allowShell: workerAllowShell,
+      allowedCommands: workerAllowedCommands,
+      deniedCommands: workerDeniedCommands,
+      config,
+    });
+    const workerVerify = typeof w.verifyCommand === "string" ? w.verifyCommand.trim() : "";
+    if (workerVerify) {
+      assertVerifyCommandAllowed(workerVerify, workerShellPolicy, `Worker "${label}"`);
+    }
+  }
 }
 
 function truncateText(text, maxChars) {
@@ -1490,6 +1539,15 @@ class MagpieMcpServer {
     const topAllowedCommands = assertOptionalCommandList(args.allowedCommands, "allowedCommands");
     const topDeniedCommands = assertOptionalCommandList(args.deniedCommands, "deniedCommands");
     const workers = normalizeWorkerDefinitions(args.workers);
+    const cfg = resolveRuntimeConfig({}, process.env);
+    assertVerifyCommandAllowedForSwarm(
+      topAllowShell,
+      topAllowedCommands,
+      topDeniedCommands,
+      args.verifyCommand,
+      workers,
+      cfg,
+    );
     return startMagpieSwarm(
       {
         title: args.title,
@@ -1979,6 +2037,17 @@ class MagpieMcpServer {
       const explicitDeniedCommands = assertOptionalCommandList(args.deniedCommands, "deniedCommands");
       const resolvedAllowWrite = explicitAllowWrite !== undefined ? explicitAllowWrite : isResume ? undefined : false;
       const resolvedAllowShell = explicitAllowShell !== undefined ? explicitAllowShell : isResume ? undefined : false;
+      const trimmedVerifyCommand = typeof args.verifyCommand === "string" ? args.verifyCommand.trim() : "";
+      if (trimmedVerifyCommand && !isResume) {
+        const cfg = resolveRuntimeConfig({}, process.env);
+        const effectivePolicy = resolveShellPolicy({
+          allowShell: resolvedAllowShell,
+          allowedCommands: explicitAllowedCommands,
+          deniedCommands: explicitDeniedCommands,
+          config: cfg,
+        });
+        assertVerifyCommandAllowed(trimmedVerifyCommand, effectivePolicy);
+      }
       const res = await runMagpieAgentTask(
         {
           task: args.task,

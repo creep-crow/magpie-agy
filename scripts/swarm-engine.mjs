@@ -12,7 +12,7 @@ import {
 import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
 import { fetchMagpieModels, resolveModelSelection } from "./magpie-client.mjs";
 import { createMetadataIndex, writeJsonAtomic } from "./metadata-index.mjs";
-import { assertOptionalCommandList, resolveShellPolicy } from "./shell-policy.mjs";
+import { assertOptionalCommandList, assertVerifyCommandAllowed, resolveShellPolicy } from "./shell-policy.mjs";
 import { aggregateUsageSummaries, buildWorkerTokensFromUsage } from "./usage-accounting.mjs";
 import { loadWorkspaceRules } from "./workspace-rules.mjs";
 import {
@@ -2127,7 +2127,10 @@ async function executeWorkerJob(runtime, worker, reason) {
         const nextMentionRaw = typeof args.nextMention === "string" ? args.nextMention.trim() : "";
 
         // Run verifyCommand if configured and dirty or not yet passing
+        const workerCanRunShell =
+          worker.allowShell || (Array.isArray(worker.allowedCommands) && worker.allowedCommands.length > 0);
         if (
+          workerCanRunShell &&
           worker.verifyCommand &&
           (ctx.tracker.dirtySinceVerify || !ctx.tracker.verifyResult || ctx.tracker.verifyResult.exitCode !== 0)
         ) {
@@ -2619,6 +2622,9 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     deniedCommands: topDeniedCommands,
     config: cfg,
   });
+  if (topVerifyCommand) {
+    assertVerifyCommandAllowed(topVerifyCommand, topShellPolicy);
+  }
   const workspaceRoot = canonicalizeExistingPath(params.workspaceRoot || process.cwd());
   const background = Boolean(params.background);
   const waitTimeoutSec = Math.max(1, Math.min(3600, Number(params.waitTimeoutSec) || DEFAULT_WAIT_TIMEOUT_SEC));
@@ -2672,8 +2678,15 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       config: cfg,
     });
     const rawVerifyCommand =
-      spec?.verifyCommand !== undefined ? spec.verifyCommand : workerAllowWrite ? topVerifyCommand : "";
+      spec?.verifyCommand !== undefined
+        ? spec.verifyCommand
+        : workerAllowWrite && workerShellPolicy.canRunCommand
+          ? topVerifyCommand
+          : "";
     const verifyCommand = typeof rawVerifyCommand === "string" ? rawVerifyCommand.trim() : "";
+    if (verifyCommand) {
+      assertVerifyCommandAllowed(verifyCommand, workerShellPolicy, `Worker "${rawName}"`);
+    }
 
     return {
       name: rawName,

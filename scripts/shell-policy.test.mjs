@@ -230,16 +230,56 @@ test("runBoundedShellCommand blocks denied commands BEFORE spawning a child proc
   }
 });
 
-test("decoupled verifyCommand works with allowShell=false without exposing run_command (agent & swarm)", async () => {
-  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-decoupled-verify-"));
+test("verifyCommand enforces default-off and effective allow/deny rules across evaluator, agent, swarm, and MCP", async () => {
+  const tmpDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-verify-policy-"));
   const dataDir = path.join(tmpDir, "data");
   const wsDir = path.join(tmpDir, "ws");
   await fsp.mkdir(wsDir, { recursive: true });
-  const seenToolNames = [];
+  const canaryFile = path.join(tmpDir, "verify-canary.txt");
+  const makeCanaryCmd = (token) => {
+    const safePath = canaryFile.replace(/\\/g, "/");
+    return `node -e "require('node:fs').writeFileSync('${safePath}', '${token}')"`;
+  };
+
+  // 1. Direct evaluator checks: verifyCommand MUST NOT bypass disabled shell or deny rules
+  const disabledPolicy = resolveShellPolicy({ allowShell: false });
+  const disabledVerify = evaluateShellPolicy("node --version", disabledPolicy, { purpose: "verify" });
+  assert.equal(disabledVerify.allowed, false);
+  assert.equal(disabledVerify.reason, "shell_disabled");
+
+  const disabledSpawnRes = await runBoundedShellCommand(makeCanaryCmd("DISABLED"), wsDir, 10, null, {
+    shellPolicy: disabledPolicy,
+    purpose: "verify",
+  });
+  assert.equal(disabledSpawnRes.policyDenied, true);
+  assert.equal(disabledSpawnRes.exitCode, 126);
+  assert.equal(fs.existsSync(canaryFile), false, "Disabled policy must never spawn verifyCommand");
+
+  const allowWithDenyPolicy = resolveShellPolicy({ allowShell: true, deniedCommands: ["node -e", "rm"] });
+  const deniedVerify = evaluateShellPolicy(makeCanaryCmd("DENIED"), allowWithDenyPolicy, { purpose: "verify" });
+  assert.equal(deniedVerify.allowed, false);
+  assert.equal(deniedVerify.reason, "denied_by_rule");
+  assert.equal(deniedVerify.matchedRule, "node -e");
+
+  const deniedSpawnRes = await runBoundedShellCommand(makeCanaryCmd("DENIED"), wsDir, 10, null, {
+    shellPolicy: allowWithDenyPolicy,
+    purpose: "verify",
+  });
+  assert.equal(deniedSpawnRes.policyDenied, true);
+  assert.equal(deniedSpawnRes.exitCode, 126);
+  assert.equal(fs.existsSync(canaryFile), false, "Explicitly denied verifyCommand must never spawn");
+
+  const scopedPolicy = resolveShellPolicy({
+    allowShell: false,
+    allowedCommands: ["npm test", "node --version"],
+    deniedCommands: ["npm test -- --watch"],
+  });
+  assert.equal(evaluateShellPolicy("node --version", scopedPolicy, { purpose: "verify" }).allowed, true);
+  assert.equal(evaluateShellPolicy("npm test -- --watch", scopedPolicy, { purpose: "verify" }).allowed, false);
+  assert.equal(evaluateShellPolicy("node -e 'process.exit(0)'", scopedPolicy, { purpose: "verify" }).allowed, false);
 
   const gateway = await startMockGateway(({ body }) => {
     const tools = Array.isArray(body.tools) ? body.tools.map((t) => t?.function?.name).filter(Boolean) : [];
-    seenToolNames.push(tools);
     const hasFinishTask = tools.includes("finish_task");
     if (hasFinishTask) {
       return {
@@ -267,8 +307,90 @@ test("decoupled verifyCommand works with allowShell=false without exposing run_c
 
   const env = { ...process.env, PLUGIN_DATA: dataDir, MAGPIE_BASE_URL: gateway.baseUrl };
   try {
-    // 1. Single agent with allowShell=false and verifyCommand
-    const agentRes = await runMagpieAgentTask(
+    // 2. Agent & Swarm reject verifyCommand when shell is off (allowShell=false, allowedCommands empty)
+    await assert.rejects(
+      () =>
+        runMagpieAgentTask(
+          {
+            task: "Check workspace.",
+            model: "codex/gpt-5-mock",
+            endpoint: "chat",
+            workspaceRoot: wsDir,
+            allowWrite: false,
+            allowShell: false,
+            inheritWorkspaceRules: false,
+            verifyCommand: makeCanaryCmd("AGENT_OFF"),
+          },
+          env,
+        ),
+      /allowShell/i,
+    );
+    await assert.rejects(
+      () =>
+        startMagpieSwarm(
+          {
+            title: "verify-off-swarm",
+            model: "codex/gpt-5-mock",
+            endpoint: "chat",
+            workspaceRoot: wsDir,
+            allowWrite: false,
+            allowShell: false,
+            inheritWorkspaceRules: false,
+            background: false,
+            workers: [
+              { name: "verifier", role: "verifier", task: "Finish.", verifyCommand: makeCanaryCmd("SWARM_OFF") },
+            ],
+          },
+          env,
+        ),
+      /allowShell/i,
+    );
+    assert.equal(fs.existsSync(canaryFile), false);
+
+    // 3. Agent & Swarm reject verifyCommand when explicitly denied even with allowShell=true
+    await assert.rejects(
+      () =>
+        runMagpieAgentTask(
+          {
+            task: "Check workspace.",
+            model: "codex/gpt-5-mock",
+            endpoint: "chat",
+            workspaceRoot: wsDir,
+            allowWrite: false,
+            allowShell: true,
+            deniedCommands: ["node -e"],
+            inheritWorkspaceRules: false,
+            verifyCommand: makeCanaryCmd("AGENT_DENIED"),
+          },
+          env,
+        ),
+      /blocked by shell policy/i,
+    );
+    await assert.rejects(
+      () =>
+        startMagpieSwarm(
+          {
+            title: "verify-denied-swarm",
+            model: "codex/gpt-5-mock",
+            endpoint: "chat",
+            workspaceRoot: wsDir,
+            allowWrite: false,
+            allowShell: true,
+            deniedCommands: ["node -e"],
+            inheritWorkspaceRules: false,
+            background: false,
+            workers: [
+              { name: "verifier", role: "verifier", task: "Finish.", verifyCommand: makeCanaryCmd("SWARM_DENIED") },
+            ],
+          },
+          env,
+        ),
+      /blocked by shell policy/i,
+    );
+    assert.equal(fs.existsSync(canaryFile), false);
+
+    // 4. Scoped allowlist permits matching verifyCommand and executes it
+    const agentScopedRes = await runMagpieAgentTask(
       {
         task: "Check workspace.",
         model: "codex/gpt-5-mock",
@@ -276,24 +398,25 @@ test("decoupled verifyCommand works with allowShell=false without exposing run_c
         workspaceRoot: wsDir,
         allowWrite: false,
         allowShell: false,
+        allowedCommands: ["node --version"],
         inheritWorkspaceRules: false,
         verifyCommand: "node --version",
       },
       env,
     );
-    assert.equal(agentRes.allowShell, false);
-    assert.equal(agentRes.verifyResult?.exitCode, 0);
-    assert.equal(seenToolNames[0].includes("run_command"), false, "run_command must not be exposed to agent model");
+    assert.equal(agentScopedRes.allowShell, false);
+    assert.deepEqual(agentScopedRes.allowedCommands, ["node --version"]);
+    assert.equal(agentScopedRes.verifyResult?.exitCode, 0);
 
-    // 2. Swarm worker with allowShell=false and verifyCommand
-    const swarmRes = await startMagpieSwarm(
+    const swarmScopedRes = await startMagpieSwarm(
       {
-        title: "verify-only-swarm",
+        title: "verify-scoped-swarm",
         model: "codex/gpt-5-mock",
         endpoint: "chat",
         workspaceRoot: wsDir,
         allowWrite: false,
         allowShell: false,
+        allowedCommands: ["node --version"],
         inheritWorkspaceRules: false,
         background: false,
         workers: [
@@ -307,14 +430,9 @@ test("decoupled verifyCommand works with allowShell=false without exposing run_c
       },
       env,
     );
-    assert.equal(swarmRes.snapshot.status, "completed");
-    assert.equal(swarmRes.snapshot.workers[0].allowShell, false);
-    assert.equal(swarmRes.snapshot.workers[0].verifyResult?.exitCode, 0);
-    assert.equal(
-      seenToolNames[seenToolNames.length - 1].includes("run_command"),
-      false,
-      "run_command must not be exposed to swarm worker model",
-    );
+    assert.equal(swarmScopedRes.snapshot.status, "completed");
+    assert.equal(swarmScopedRes.snapshot.workers[0].allowShell, false);
+    assert.equal(swarmScopedRes.snapshot.workers[0].verifyResult?.exitCode, 0);
   } finally {
     await gateway.close();
     await fsp.rm(tmpDir, { recursive: true, force: true });

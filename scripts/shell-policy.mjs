@@ -625,23 +625,12 @@ export function evaluateShellPolicy(command, policy, { purpose = "run_command", 
     };
   }
 
-  // Caller-supplied verifyCommand is explicitly decoupled from unrestricted allowShell.
-  if (purpose === "verify") {
-    return {
-      allowed: true,
-      reason: "verify_command_allowed",
-      detail: "Caller-supplied verifyCommand permitted.",
-      segment: cmdStr,
-      matchedRule: null,
-      mode: "verify",
-    };
-  }
-
   if (!effectivePolicy.canRunCommand || effectivePolicy.mode === "disabled") {
+    const disabledTarget = purpose === "verify" ? "verifyCommand" : "run_command";
     return {
       allowed: false,
       reason: "shell_disabled",
-      detail: "run_command is disabled because allowShell=false and allowedCommands is empty.",
+      detail: `${disabledTarget} is disabled because allowShell=false and allowedCommands is empty.`,
       segment: cmdStr,
       matchedRule: null,
       mode: "disabled",
@@ -760,7 +749,7 @@ export function formatShellPolicyRefusal(decision, policy) {
   const denyList = Array.isArray(effectivePolicy.deniedCommands) ? effectivePolicy.deniedCommands : [];
 
   if (decision?.reason === "shell_disabled") {
-    return "Error: run_command is disabled because allowShell=false and allowedCommands is empty.";
+    return `Error: ${decision.detail || "run_command is disabled because allowShell=false and allowedCommands is empty."}`;
   }
 
   const segmentLabel = decision?.segment ? `"${decision.segment}"` : "(empty)";
@@ -773,4 +762,29 @@ export function formatShellPolicyRefusal(decision, policy) {
   }
   const policySummary = ruleBits.length > 0 ? ` Active policy: ${ruleBits.join("; ")}.` : "";
   return `Error: Shell policy blocked command segment ${segmentLabel} (${decision?.detail || "policy denied"}).${policySummary}`;
+}
+
+/**
+ * Validates that a non-empty verifyCommand is permitted by the effective shell policy.
+ * Throws when shell execution is disabled (allowShell=false and allowedCommands is empty)
+ * or when the command violates effective allow/deny rules.
+ */
+export function assertVerifyCommandAllowed(verifyCommand, policy, contextLabel = "") {
+  const trimmed = typeof verifyCommand === "string" ? verifyCommand.trim() : "";
+  if (!trimmed) return "";
+
+  const decision = evaluateShellPolicy(trimmed, policy, { purpose: "verify" });
+  if (decision.allowed) return trimmed;
+
+  if (decision.reason === "shell_disabled") {
+    if (contextLabel) {
+      throw new Error(
+        `${contextLabel} specifies 'verifyCommand' but 'allowShell' is false and 'allowedCommands' is empty.`,
+      );
+    }
+    throw new Error("'verifyCommand' requires 'allowShell: true' or a matching entry in 'allowedCommands'.");
+  }
+
+  const prefix = contextLabel ? `${contextLabel}: ` : "";
+  throw new Error(`${prefix}'verifyCommand' blocked by shell policy: ${formatShellPolicyRefusal(decision, policy)}`);
 }

@@ -15,6 +15,7 @@ import {
   runMagpieCouncil,
   warmupMagpieGateway,
 } from "./magpie-client.mjs";
+import { assertOptionalCommandList } from "./shell-policy.mjs";
 import {
   getMagpieSwarmDeltaSnapshot,
   getMagpieSwarmLiveMeta,
@@ -111,6 +112,12 @@ function normalizeWorkerDefinitions(rawWorkers) {
     if (w.allowShell !== undefined) {
       out.allowShell = assertOptionalBoolean(w.allowShell, "allowShell", `Worker "${workerLabel}"`);
     }
+    if (w.allowedCommands !== undefined) {
+      out.allowedCommands = assertOptionalCommandList(w.allowedCommands, "allowedCommands", `Worker "${workerLabel}"`);
+    }
+    if (w.deniedCommands !== undefined) {
+      out.deniedCommands = assertOptionalCommandList(w.deniedCommands, "deniedCommands", `Worker "${workerLabel}"`);
+    }
     if (w.isolatedWorktree !== undefined) out.isolatedWorktree = Boolean(w.isolatedWorktree);
     if (w.verifyCommand !== undefined) out.verifyCommand = w.verifyCommand;
     if (w.maxSteps !== undefined) out.maxSteps = Number(w.maxSteps);
@@ -122,26 +129,6 @@ function normalizeWorkerDefinitions(rawWorkers) {
     if (w.system !== undefined) out.system = w.system;
     return out;
   });
-}
-
-function assertVerifyCommandAllowedForSwarm(allowShell, verifyCommand, workers) {
-  const topAllowShell = assertOptionalBoolean(allowShell, "allowShell") ?? false;
-  const topVerify = typeof verifyCommand === "string" ? verifyCommand.trim() : "";
-  if (topVerify && !topAllowShell) {
-    throw new Error("'verifyCommand' requires 'allowShell: true'.");
-  }
-  for (let i = 0; i < workers.length; i++) {
-    const w = workers[i];
-    const label = w.name || `worker-${i + 1}`;
-    const workerAllowShell =
-      w.allowShell !== undefined
-        ? assertOptionalBoolean(w.allowShell, "allowShell", `Worker "${label}"`)
-        : topAllowShell;
-    const workerVerify = typeof w.verifyCommand === "string" ? w.verifyCommand.trim() : "";
-    if (workerVerify && !workerAllowShell) {
-      throw new Error(`Worker "${label}" specifies 'verifyCommand' but 'allowShell' is false.`);
-    }
-  }
 }
 
 function truncateText(text, maxChars) {
@@ -879,6 +866,16 @@ const TOOL_DEFINITIONS = [
               },
               allowWrite: { type: "boolean" },
               allowShell: { type: "boolean" },
+              allowedCommands: {
+                type: "array",
+                items: { type: "string" },
+                description: "Optional per-worker shell command prefix allowlist.",
+              },
+              deniedCommands: {
+                type: "array",
+                items: { type: "string" },
+                description: "Optional per-worker shell command prefix denylist (longest-prefix precedence).",
+              },
               isolatedWorktree: {
                 type: "boolean",
                 description: "Run this worker in its own isolated git worktree branch.",
@@ -916,6 +913,17 @@ const TOOL_DEFINITIONS = [
         allowShell: {
           type: "boolean",
           description: "Enable workspace-confined run_command for workers (default false).",
+        },
+        allowedCommands: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional shell command prefix allowlist for scoped run_command execution.",
+        },
+        deniedCommands: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional shell command prefix denylist (longest-prefix precedence; overrides built-in high-risk defaults).",
         },
         isolatedWorktree: {
           type: "boolean",
@@ -1033,6 +1041,17 @@ const TOOL_DEFINITIONS = [
         },
         allowWrite: { type: "boolean", description: "Allow apply_edits/edit_file/write_file inside workspaceRoot." },
         allowShell: { type: "boolean", description: "Allow workspace-confined run_command for tests/builds." },
+        allowedCommands: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional shell command prefix allowlist for scoped run_command execution.",
+        },
+        deniedCommands: {
+          type: "array",
+          items: { type: "string" },
+          description:
+            "Optional shell command prefix denylist (longest-prefix precedence; overrides built-in high-risk defaults).",
+        },
         verifyCommand: {
           type: "string",
           description: "Optional command run automatically after edits to verify & self-heal.",
@@ -1280,6 +1299,8 @@ const TOOL_DEFINITIONS = [
         workspaceRoot: { type: "string" },
         allowWrite: { type: "boolean" },
         allowShell: { type: "boolean" },
+        allowedCommands: { type: "array", items: { type: "string" } },
+        deniedCommands: { type: "array", items: { type: "string" } },
         isolatedWorktree: { type: "boolean" },
         autoMergeWorktrees: { type: "boolean" },
         verifyCommand: { type: "string" },
@@ -1466,8 +1487,9 @@ class MagpieMcpServer {
   async #startSwarm(args, { background, waitTimeoutSec }) {
     const topAllowWrite = assertOptionalBoolean(args.allowWrite, "allowWrite") ?? false;
     const topAllowShell = assertOptionalBoolean(args.allowShell, "allowShell") ?? false;
+    const topAllowedCommands = assertOptionalCommandList(args.allowedCommands, "allowedCommands");
+    const topDeniedCommands = assertOptionalCommandList(args.deniedCommands, "deniedCommands");
     const workers = normalizeWorkerDefinitions(args.workers);
-    assertVerifyCommandAllowedForSwarm(topAllowShell, args.verifyCommand, workers);
     return startMagpieSwarm(
       {
         title: args.title,
@@ -1478,6 +1500,8 @@ class MagpieMcpServer {
         workspaceRoot: this.resolveEffectiveCwd(args.workspaceRoot),
         allowWrite: topAllowWrite,
         allowShell: topAllowShell,
+        allowedCommands: topAllowedCommands,
+        deniedCommands: topDeniedCommands,
         isolatedWorktree: Boolean(args.isolatedWorktree),
         autoMergeWorktrees: Boolean(args.autoMergeWorktrees),
         verifyCommand: args.verifyCommand,
@@ -1951,12 +1975,10 @@ class MagpieMcpServer {
       const isResume = Boolean(args.resumeAgentId && String(args.resumeAgentId).trim());
       const explicitAllowWrite = assertOptionalBoolean(args.allowWrite, "allowWrite");
       const explicitAllowShell = assertOptionalBoolean(args.allowShell, "allowShell");
+      const explicitAllowedCommands = assertOptionalCommandList(args.allowedCommands, "allowedCommands");
+      const explicitDeniedCommands = assertOptionalCommandList(args.deniedCommands, "deniedCommands");
       const resolvedAllowWrite = explicitAllowWrite !== undefined ? explicitAllowWrite : isResume ? undefined : false;
       const resolvedAllowShell = explicitAllowShell !== undefined ? explicitAllowShell : isResume ? undefined : false;
-      const trimmedVerifyCommand = typeof args.verifyCommand === "string" ? args.verifyCommand.trim() : "";
-      if (trimmedVerifyCommand && resolvedAllowShell === false) {
-        throw new Error("'verifyCommand' requires 'allowShell: true'.");
-      }
       const res = await runMagpieAgentTask(
         {
           task: args.task,
@@ -1969,6 +1991,8 @@ class MagpieMcpServer {
           seedFiles: normalizeStringArrayArg(args.seedFiles),
           allowWrite: resolvedAllowWrite,
           allowShell: resolvedAllowShell,
+          allowedCommands: explicitAllowedCommands,
+          deniedCommands: explicitDeniedCommands,
           verifyCommand: args.verifyCommand,
           maxSteps: args.maxSteps,
           reasoningEffort: args.reasoningEffort,
@@ -1985,6 +2009,8 @@ class MagpieMcpServer {
           resolvedModel: res.resolvedModel,
           provider: res.provider,
           protocolsUsed: res.protocolsUsed || [],
+          allowedCommands: res.allowedCommands || [],
+          deniedCommands: res.deniedCommands || [],
           stepsExecuted: res.stepsExecuted,
           compactedToolOutputs: res.compactedToolOutputs || 0,
           filesRead: res.filesRead,

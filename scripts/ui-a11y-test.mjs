@@ -1737,7 +1737,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     });
   }
 
-  function pushStoppedSwarm({ swarmId, title, workers, allowWrite, allowShell }) {
+  function pushStoppedSwarm({ swarmId, title, workers, allowWrite, allowShell, allowedCommands, deniedCommands }) {
     const swarm = {
       swarmId,
       title,
@@ -1750,6 +1750,8 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     };
     if (allowWrite !== undefined) swarm.allowWrite = allowWrite;
     if (allowShell !== undefined) swarm.allowShell = allowShell;
+    if (allowedCommands !== undefined) swarm.allowedCommands = allowedCommands;
+    if (deniedCommands !== undefined) swarm.deniedCommands = deniedCommands;
     dispatchWindowMessage({
       jsonrpc: "2.0",
       method: "ui/notifications/tool-result",
@@ -1856,9 +1858,14 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     workers,
     allowWrite,
     allowShell,
+    allowedCommands,
+    deniedCommands,
     presetDraftChecks,
     expectedAllowWrite,
     expectedAllowShell,
+    expectedVerifyCommand,
+    expectedAllowedCommands,
+    expectedDeniedCommands,
   }) {
     if (presetDraftChecks) {
       const existingForm = document.querySelector("#launcher-drawer .launch-form");
@@ -1870,7 +1877,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       }
     }
 
-    pushStoppedSwarm({ swarmId, title: label, workers, allowWrite, allowShell });
+    pushStoppedSwarm({ swarmId, title: label, workers, allowWrite, allowShell, allowedCommands, deniedCommands });
     await flushMicrotasks();
 
     const cloneBtn = document.getElementById("btn-clone-swarm");
@@ -1928,21 +1935,31 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       `[${label}] Launch payload allowShell must be ${expectedAllowShell} (no permission escalation)`,
     );
     const verifyInputs = Array.from(form.querySelectorAll('[data-field="verifyCommand"]'));
-    if (!expectedAllowShell) {
-      for (const vInput of verifyInputs) {
-        assert.equal(
-          vInput.value,
-          "",
-          `[${label}] Cloned verifyCommand input must be cleared when allowShell is false`,
-        );
-      }
-      for (const w of launchArgs.workers || []) {
-        assert.equal(
-          w.verifyCommand,
-          undefined,
-          `[${label}] Launch payload worker must omit verifyCommand when allowShell is false`,
-        );
-      }
+    if (expectedVerifyCommand !== undefined) {
+      assert.equal(
+        verifyInputs[0]?.value,
+        expectedVerifyCommand,
+        `[${label}] Cloned verifyCommand input must match expected value`,
+      );
+      assert.equal(
+        launchArgs.workers?.[0]?.verifyCommand,
+        expectedVerifyCommand || undefined,
+        `[${label}] Launch payload worker verifyCommand must match expected value`,
+      );
+    }
+    if (expectedAllowedCommands !== undefined) {
+      assert.deepEqual(
+        Array.from(launchArgs.allowedCommands || []),
+        expectedAllowedCommands,
+        `[${label}] Launch payload allowedCommands must match cloned policy`,
+      );
+    }
+    if (expectedDeniedCommands !== undefined) {
+      assert.deepEqual(
+        Array.from(launchArgs.deniedCommands || []),
+        expectedDeniedCommands,
+        `[${label}] Launch payload deniedCommands must match cloned policy`,
+      );
     }
     return { form, launchArgs };
   }
@@ -1971,11 +1988,13 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       expectedAllowShell: false,
     });
 
-    // 2. Read-only researcher with historical verifyResult: { ok: false } and verifyCommand
+    // 2. Read-only researcher with decoupled verifyCommand & scoped shell policy
     await cloneAndVerifyLaunch({
       label: "read-only with historical verifyResult",
       swarmId: "sw_clone_ro_verify",
       presetDraftChecks: { allowWrite: true, allowShell: true },
+      allowedCommands: ["npm test", "git status"],
+      deniedCommands: ["npm test -- --watch"],
       workers: [
         {
           name: "researcher",
@@ -1991,6 +2010,9 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       ],
       expectedAllowWrite: false,
       expectedAllowShell: false,
+      expectedVerifyCommand: "npm test",
+      expectedAllowedCommands: ["npm test", "git status"],
+      expectedDeniedCommands: ["npm test -- --watch"],
     });
 
     // 3. Explicit uniform read-write + shell (verifyCommand preserved when allowShell=true)
@@ -2144,8 +2166,8 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     assert.equal(manualArgs.allowShell, false);
     assert.equal(
       manualArgs.workers[0].verifyCommand,
-      undefined,
-      "Launch serialization must omit verifyCommand when allowShell is false",
+      "npm test",
+      "Launch serialization must preserve decoupled verifyCommand when allowShell is false",
     );
 
     // 9. Failed swarm retry controls (live vs disk-only), amber delivery warning toast, and clone visibility

@@ -25,6 +25,12 @@ import {
   resolveModelSelection,
 } from "./magpie-client.mjs";
 import { createMetadataIndex } from "./metadata-index.mjs";
+import {
+  assertOptionalCommandList,
+  evaluateShellPolicy,
+  formatShellPolicyRefusal,
+  resolveShellPolicy,
+} from "./shell-policy.mjs";
 import { createUsageAccumulator } from "./usage-accounting.mjs";
 import {
   canonicalizeExistingPath,
@@ -116,7 +122,7 @@ export async function walkWorkspaceFiles(rootDir, currentDir, out, maxEntries = 
   }
 }
 
-export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = null) {
+export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = null, options = {}) {
   const effectiveTimeoutMs = Math.max(2, Math.min(180, Number(timeoutSec) || 60)) * 1000;
   return new Promise((resolve) => {
     const startedAt = Date.now();
@@ -130,6 +136,25 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
         stderr: "Command cancelled.",
       });
       return;
+    }
+
+    if (options && typeof options === "object" && options.shellPolicy) {
+      const decision = evaluateShellPolicy(command, options.shellPolicy, {
+        purpose: options.purpose || "run_command",
+      });
+      if (!decision.allowed) {
+        resolve({
+          exitCode: 126,
+          timedOut: false,
+          aborted: false,
+          policyDenied: true,
+          policyDecision: decision,
+          durationMs: 0,
+          stdout: "",
+          stderr: formatShellPolicyRefusal(decision, options.shellPolicy),
+        });
+        return;
+      }
     }
 
     const isWin = process.platform === "win32";
@@ -563,13 +588,17 @@ export function buildAgentToolSpecs(allowWrite, allowShell, extraTools = [], opt
     );
   }
 
-  if (allowShell) {
+  const canRunCommand = Boolean(options?.shellPolicy ? options.shellPolicy.canRunCommand : allowShell);
+  if (canRunCommand) {
+    const scopedNote =
+      options?.shellPolicy?.mode === "scoped"
+        ? ` Restricted by shell policy allowlist (${options.shellPolicy.allowedCommands.join(", ")}).`
+        : "";
     specs.push({
       type: "function",
       function: {
         name: "run_command",
-        description:
-          "Run a non-interactive build, lint, or test command inside the workspace root (e.g. 'npm test', 'node --check file.js', 'python -m pytest').",
+        description: `Run a non-interactive build, lint, or test command inside the workspace root (e.g. 'npm test', 'node --check file.js', 'python -m pytest').${scopedNote}`,
         parameters: {
           type: "object",
           properties: {
@@ -678,7 +707,12 @@ async function executeAgentToolCall(
   signal = null,
   toolContext = {},
 ) {
-  const { workspaceRules = null, activatedGlobRules = new Set(), supportsImage = false } = toolContext;
+  const {
+    workspaceRules = null,
+    activatedGlobRules = new Set(),
+    supportsImage = false,
+    shellPolicy = null,
+  } = toolContext;
 
   if (name === "read_files_batch") {
     const specs = Array.isArray(args.specs) ? args.specs.slice(0, 8) : [];
@@ -924,11 +958,24 @@ async function executeAgentToolCall(
   }
 
   if (name === "run_command") {
-    if (!allowShell) return "Error: run_command is disabled because allowShell=false.";
+    const effectivePolicy = shellPolicy || resolveShellPolicy({ allowShell });
+    if (!effectivePolicy.canRunCommand) {
+      return formatShellPolicyRefusal({ reason: "shell_disabled" }, effectivePolicy);
+    }
     const cmd = String(args.command || "").trim();
     if (!cmd) return "Error: command must not be empty.";
+    const decision = evaluateShellPolicy(cmd, effectivePolicy, { purpose: "run_command" });
+    if (!decision.allowed) {
+      return formatShellPolicyRefusal(decision, effectivePolicy);
+    }
     const execCwd = args.subDir ? resolveConfinedPath(args.subDir, workspaceRoot, { forWrite: false }) : workspaceRoot;
-    const res = await runBoundedShellCommand(cmd, execCwd, args.timeoutSec || 60, signal);
+    const res = await runBoundedShellCommand(cmd, execCwd, args.timeoutSec || 60, signal, {
+      shellPolicy: effectivePolicy,
+      purpose: "run_command",
+    });
+    if (res.policyDenied) {
+      return res.stderr || formatShellPolicyRefusal(res.policyDecision, effectivePolicy);
+    }
     tracker.commandsRun.push({ command: cmd, exitCode: res.exitCode, durationMs: res.durationMs });
     return [
       `Command: ${cmd}`,
@@ -1326,13 +1373,19 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
   const priorSession = params.priorSession && typeof params.priorSession === "object" ? params.priorSession : null;
   const requestedAllowWrite = assertOptionalBoolean(params.allowWrite, "allowWrite");
   const requestedAllowShell = assertOptionalBoolean(params.allowShell, "allowShell");
+  const requestedAllowedCommands = assertOptionalCommandList(params.allowedCommands, "allowedCommands");
+  const requestedDeniedCommands = assertOptionalCommandList(params.deniedCommands, "deniedCommands");
   const allowWrite = requestedAllowWrite !== undefined ? requestedAllowWrite : priorSession?.allowWrite === true;
   const allowShell = requestedAllowShell !== undefined ? requestedAllowShell : priorSession?.allowShell === true;
   const verifyCommand = typeof params.verifyCommand === "string" ? params.verifyCommand.trim() : "";
-  if (verifyCommand && !allowShell) {
-    throw new Error("'verifyCommand' requires 'allowShell: true'.");
-  }
   const cfg = resolveRuntimeConfig(params.configOverrides || {}, env);
+  const shellPolicy = resolveShellPolicy({
+    allowShell,
+    allowedCommands: requestedAllowedCommands,
+    deniedCommands: requestedDeniedCommands,
+    priorSession,
+    config: cfg,
+  });
   const requestedModel = params.model || priorSession?.model;
   assertNotTosBlocked(requestedModel, cfg);
   const workspaceRoot = canonicalizeExistingPath(params.workspaceRoot || priorSession?.workspaceRoot || process.cwd());
@@ -1393,10 +1446,22 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
 
   const modalities = getModelInputModalities(resolved.meta);
   const supportsImage = Boolean(modalities.supportsImage);
-  const tools = buildAgentToolSpecs(allowWrite, allowShell, extraTools, { supportsImage });
+  const tools = buildAgentToolSpecs(allowWrite, shellPolicy.canRunCommand, extraTools, {
+    supportsImage,
+    shellPolicy,
+  });
 
   const staticRulesText =
     inheritWorkspaceRules && workspaceRules?.staticRulesText ? String(workspaceRules.staticRulesText).trim() : "";
+
+  const shellPromptLine =
+    shellPolicy.mode === "scoped"
+      ? `Scoped shell execution enabled via run_command (confined to workspaceRoot; allowedCommands: ${shellPolicy.allowedCommands.join(", ")}${shellPolicy.deniedCommands.length > 0 ? `; deniedCommands: ${shellPolicy.deniedCommands.join(", ")}` : ""}).`
+      : shellPolicy.canRunCommand
+        ? `Shell verification enabled via run_command (confined to workspaceRoot${shellPolicy.deniedCommands.length > 0 ? `; deniedCommands: ${shellPolicy.deniedCommands.join(", ")}` : ""}).`
+        : verifyCommand
+          ? "Direct run_command is disabled; automated verification will run the caller-supplied verifyCommand."
+          : "";
 
   const systemPrompt = [
     `You are an autonomous coding & engineering agent running directly on ${resolved.modelId} via Magpie Gateway.`,
@@ -1405,7 +1470,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     allowWrite
       ? "Mode: READ-WRITE. Read exact target lines before editing, make clean minimal edits, fix any instant syntax diagnostics immediately, and verify your changes."
       : "Mode: READ-ONLY. Return a concise report with exact file paths and line numbers.",
-    allowShell ? "Shell verification enabled via run_command (confined to workspaceRoot)." : "",
+    shellPromptLine,
     staticRulesText,
     params.system ? String(params.system).trim() : "",
   ]
@@ -1497,6 +1562,9 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     injectedSeedFiles,
     allowWrite,
     allowShell,
+    allowedCommands: [...shellPolicy.allowedCommands],
+    deniedCommands: [...shellPolicy.deniedCommands],
+    shellPolicy,
     verifyCommand,
     tools,
     messages,
@@ -1510,6 +1578,8 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         protocolsUsed: Array.from(tracker.protocolsUsed),
         allowWrite,
         allowShell,
+        allowedCommands: [...shellPolicy.allowedCommands],
+        deniedCommands: [...shellPolicy.deniedCommands],
         stepsExecuted: tracker.stepLogs.length,
         compactedToolOutputs: tracker.compactedToolOutputs,
         filesRead: Array.from(tracker.filesRead),
@@ -1529,10 +1599,10 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
     async runVerification(customCommand = null, signal = null) {
       const cmd = typeof customCommand === "string" && customCommand.trim() ? customCommand.trim() : verifyCommand;
       if (!cmd) return null;
-      if (!allowShell) {
-        throw new Error("'verifyCommand' requires 'allowShell: true'.");
-      }
-      const vRes = await runBoundedShellCommand(cmd, workspaceRoot, 90, signal);
+      const vRes = await runBoundedShellCommand(cmd, workspaceRoot, 90, signal, {
+        shellPolicy,
+        purpose: "verify",
+      });
       tracker.verifyResult = { command: cmd, ...vRes };
       tracker.commandsRun.push({ command: cmd, exitCode: vRes.exitCode, durationMs: vRes.durationMs });
       tracker.dirtySinceVerify = false;
@@ -1679,7 +1749,6 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         if (!turn.toolCalls || turn.toolCalls.length === 0) {
           if (
             !skipAutoVerify() &&
-            allowShell &&
             verifyCommand &&
             (tracker.dirtySinceVerify || verifyAttempts === 0) &&
             verifyAttempts < 2 &&
@@ -1814,6 +1883,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
                     workspaceRules,
                     activatedGlobRules,
                     supportsImage,
+                    shellPolicy,
                   },
                 );
               }
@@ -1956,6 +2026,8 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
 export async function runMagpieAgentTask(params = {}, env = process.env) {
   assertOptionalBoolean(params.allowWrite, "allowWrite");
   assertOptionalBoolean(params.allowShell, "allowShell");
+  assertOptionalCommandList(params.allowedCommands, "allowedCommands");
+  assertOptionalCommandList(params.deniedCommands, "deniedCommands");
   const resumeRaw = typeof params.resumeAgentId === "string" ? params.resumeAgentId.trim() : "";
   const customAgentRaw = typeof params.agentId === "string" ? params.agentId.trim() : "";
 
@@ -2003,6 +2075,8 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
       workspaceRoot: actor.workspaceRoot,
       allowWrite: actor.allowWrite,
       allowShell: actor.allowShell,
+      allowedCommands: [...actor.allowedCommands],
+      deniedCommands: [...actor.deniedCommands],
       inheritWorkspaceRules: actor.inheritWorkspaceRules,
       createdAt: priorSession?.createdAt || nowIso,
       updatedAt: nowIso,
@@ -2034,6 +2108,8 @@ export async function runMagpieAgentTask(params = {}, env = process.env) {
     protocolsUsed: res.protocolsUsed,
     allowWrite: res.allowWrite,
     allowShell: res.allowShell,
+    allowedCommands: res.allowedCommands,
+    deniedCommands: res.deniedCommands,
     stepsExecuted: res.stepsExecuted,
     compactedToolOutputs: res.compactedToolOutputs,
     exhaustedSteps: res.exhaustedSteps,

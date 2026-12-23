@@ -454,6 +454,7 @@ test("Two-stage writer chain: downstream edits and deletions supersede upstream 
         workspaceRoot: repoDir,
         allowWrite: true,
         allowShell: true,
+        deniedCommands: [],
         isolatedWorktree: true,
         autoMergeWorktrees: true,
         configOverrides: { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" },

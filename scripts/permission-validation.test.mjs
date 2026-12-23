@@ -140,18 +140,21 @@ test("createMagpieAgentActor preserves default and priorSession inheritance when
     assert.strictEqual(inheritedTrueActor.allowWrite, true);
     assert.strictEqual(inheritedTrueActor.allowShell, true);
 
-    // Resumed actor with priorSession allowShell=false rejects verifyCommand when allowShell is omitted
-    await assert.rejects(
-      () =>
-        createMagpieAgentActor(
-          {
-            ...baseParams,
-            priorSession: { allowWrite: false, allowShell: false, workspaceRoot: tmpDir, messages: [] },
-            verifyCommand: "echo nope",
-          },
-          env,
-        ),
-      /'verifyCommand' requires 'allowShell: true'/i,
+    // Resumed actor with priorSession allowShell=false permits verifyCommand (decoupled) without exposing run_command
+    const verifyOnlyResumedActor = await createMagpieAgentActor(
+      {
+        ...baseParams,
+        priorSession: { allowWrite: false, allowShell: false, workspaceRoot: tmpDir, messages: [] },
+        verifyCommand: "echo ok-decoupled",
+      },
+      env,
+    );
+    assert.strictEqual(verifyOnlyResumedActor.allowShell, false);
+    assert.strictEqual(verifyOnlyResumedActor.verifyCommand, "echo ok-decoupled");
+    assert.strictEqual(
+      verifyOnlyResumedActor.tools.some((t) => t?.function?.name === "run_command"),
+      false,
+      "run_command must remain hidden when allowShell=false and allowedCommands is empty",
     );
 
     // Resumed actor with explicit boolean overrides priorSession
@@ -344,48 +347,41 @@ test("MCP entry points reject non-boolean allowShell/allowWrite at top-level, wo
   });
 });
 
-test("startMagpieSwarm preserves worker permission inheritance when omitted and enforces verifyCommand before task creation", async () => {
+test("startMagpieSwarm validates allowedCommands/deniedCommands at top-level and worker level before creating swarms", async () => {
   await withIsolatedDataDir(async ({ tmpDir, env }) => {
-    // Omitted worker.allowShell inherits top-level allowShell=false (default when omitted) -> rejects worker verifyCommand
-    await assert.rejects(
-      () =>
-        startMagpieSwarm(
-          {
-            workspaceRoot: tmpDir,
-            workers: [{ name: "w-inherit-default", task: "Inspect", verifyCommand: "echo nope" }],
-          },
-          env,
-        ),
-      /Worker "w-inherit-default" specifies 'verifyCommand' but 'allowShell' is false/i,
-    );
+    for (const field of ["allowedCommands", "deniedCommands"]) {
+      for (const bad of ["npm test", 123, null, {}, [123]]) {
+        await assert.rejects(
+          () =>
+            startMagpieSwarm(
+              {
+                workspaceRoot: tmpDir,
+                [field]: bad,
+                workers: [{ name: "w1", task: "Inspect" }],
+              },
+              env,
+            ),
+          (err) => err instanceof Error && new RegExp(`'${field}`, "i").test(err.message),
+          `startMagpieSwarm must reject invalid top-level ${field}`,
+        );
 
-    // Explicit worker.allowShell=false overrides top-level allowShell=true -> rejects worker verifyCommand
-    await assert.rejects(
-      () =>
-        startMagpieSwarm(
-          {
-            workspaceRoot: tmpDir,
-            allowShell: true,
-            workers: [{ name: "w-override-false", task: "Inspect", allowShell: false, verifyCommand: "echo nope" }],
-          },
-          env,
-        ),
-      /Worker "w-override-false" specifies 'verifyCommand' but 'allowShell' is false/i,
-    );
-
-    // Top-level verifyCommand with omitted allowShell defaults to allowShell=false -> rejects
-    await assert.rejects(
-      () =>
-        startMagpieSwarm(
-          {
-            workspaceRoot: tmpDir,
-            verifyCommand: "echo nope",
-            workers: [{ name: "w1", task: "Inspect" }],
-          },
-          env,
-        ),
-      /'verifyCommand' requires 'allowShell: true'/i,
-    );
+        await assert.rejects(
+          () =>
+            startMagpieSwarm(
+              {
+                workspaceRoot: tmpDir,
+                workers: [{ name: "w-bad-policy", task: "Inspect", [field]: bad }],
+              },
+              env,
+            ),
+          (err) =>
+            err instanceof Error &&
+            /Worker "w-bad-policy"/i.test(err.message) &&
+            new RegExp(`'${field}`, "i").test(err.message),
+          `startMagpieSwarm must reject invalid worker-level ${field}`,
+        );
+      }
+    }
 
     assert.deepEqual(await listMagpieSwarms(env), [], "No swarms should be created on validation failure");
   });

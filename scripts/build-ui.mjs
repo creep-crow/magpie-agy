@@ -1871,6 +1871,8 @@ const state = {
     workspaceRoot: "",
     allowWrite: true,
     allowShell: false,
+    allowedCommands: "",
+    deniedCommands: "",
     isolatedWorktree: false,
     workers: [
       {
@@ -3009,6 +3011,8 @@ function handleCloneSwarm(triggerEl) {
   state.draft.isolatedWorktree = hasIsolatedWorktrees(sw);
   state.draft.allowWrite = writePerm.value;
   state.draft.allowShell = shellPerm.value;
+  state.draft.allowedCommands = Array.isArray(sw.allowedCommands) ? sw.allowedCommands.join(", ") : "";
+  state.draft.deniedCommands = Array.isArray(sw.deniedCommands) ? sw.deniedCommands.join(", ") : "";
   state.draft.model = (workers[0] && workers[0].model) || state.draft.model || "";
   if (workers.length > 0) {
     state.draft.workers = workers.map((w) => ({
@@ -3016,11 +3020,9 @@ function handleCloneSwarm(triggerEl) {
       role: String((w && w.role) || "author"),
       model: String((w && w.model) || ""),
       dependsOn: Array.isArray(w && w.dependsOn) ? w.dependsOn.join(", ") : "",
-      verifyCommand: shellPerm.value
-        ? String(
-            (w && w.verifyCommand) || (w && w.verifyResult && w.verifyResult.command) || ""
-          )
-        : "",
+      verifyCommand: String(
+        (w && w.verifyCommand) || (w && w.verifyResult && w.verifyResult.command) || ""
+      ),
       task: String(
         (w && w.task) ||
           (w && w.lastSummary
@@ -3295,6 +3297,8 @@ function cloneDraft(draft) {
     workspaceRoot: String(d.workspaceRoot || ""),
     allowWrite: Boolean(d.allowWrite),
     allowShell: Boolean(d.allowShell),
+    allowedCommands: String(d.allowedCommands || ""),
+    deniedCommands: String(d.deniedCommands || ""),
     isolatedWorktree: Boolean(d.isolatedWorktree),
     workers: Array.isArray(d.workers)
       ? d.workers.map((w) => ({
@@ -3510,7 +3514,7 @@ function validateDraft(draft, scope) {
     };
     if (w.model && String(w.model).trim()) spec.model = String(w.model).trim();
     if (deps.length > 0) spec.dependsOn = deps;
-    if (d.allowShell && w.verifyCommand && String(w.verifyCommand).trim()) {
+    if (w.verifyCommand && String(w.verifyCommand).trim()) {
       spec.verifyCommand = String(w.verifyCommand).trim();
     }
     if (workerValid) {
@@ -3615,6 +3619,19 @@ async function handleLaunchSwarm(formRoot) {
   if (d.model && d.model.trim()) payload.model = d.model.trim();
   if (d.workspaceRoot && d.workspaceRoot.trim()) {
     payload.workspaceRoot = d.workspaceRoot.trim();
+  }
+  const parseCmdPrefixes = (raw) =>
+    String(raw || "")
+      .split(/[\r\n,]+/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  const parsedAllowed = parseCmdPrefixes(d.allowedCommands);
+  const parsedDenied = parseCmdPrefixes(d.deniedCommands);
+  if (parsedAllowed.length > 0) {
+    payload.allowedCommands = parsedAllowed;
+  }
+  if (parsedDenied.length > 0) {
+    payload.deniedCommands = parsedDenied;
   }
 
   state.busyAction = "launch";
@@ -5478,6 +5495,8 @@ function buildLaunchFormHtml(scope) {
   const allowWriteId = getLaunchFieldId(scope, "allowWrite");
   const allowShellId = getLaunchFieldId(scope, "allowShell");
   const isolatedId = getLaunchFieldId(scope, "isolatedWorktree");
+  const allowedCmdsId = getLaunchFieldId(scope, "allowedCommands");
+  const deniedCmdsId = getLaunchFieldId(scope, "deniedCommands");
 
   const launching = state.busyAction === "launch";
   const isGatewayOffline = Boolean(state.gateway && state.gateway.online === false);
@@ -5564,6 +5583,28 @@ function buildLaunchFormHtml(scope) {
     (d.isolatedWorktree ? " checked" : "") +
     " /> 独立 Git Worktree 隔离</label>" +
     "</div>" +
+    '<div class="form-grid">' +
+    renderFormField({
+      id: allowedCmdsId,
+      label: "允许命令前缀 (allowedCommands)",
+      controlHtml:
+        '<input id="' +
+        escapeHtml(allowedCmdsId) +
+        '" class="input mono" data-top-field="allowedCommands" placeholder="可选，逗号分隔，如 npm test, git status" value="' +
+        escapeHtml(d.allowedCommands) +
+        '" />',
+    }) +
+    renderFormField({
+      id: deniedCmdsId,
+      label: "禁止命令前缀 (deniedCommands)",
+      controlHtml:
+        '<input id="' +
+        escapeHtml(deniedCmdsId) +
+        '" class="input mono" data-top-field="deniedCommands" placeholder="可选，逗号分隔（默认拒绝 rm, sudo, git push 等）" value="' +
+        escapeHtml(d.deniedCommands) +
+        '" />',
+    }) +
+    "</div>" +
     '<div class="worker-draft-list">' +
     workerRows +
     "</div>" +
@@ -5586,6 +5627,8 @@ function syncDraftFromForm(formRoot) {
   const titleEl = formRoot.querySelector('[data-top-field="title"]');
   const modelEl = formRoot.querySelector('[data-top-field="model"]');
   const wsEl = formRoot.querySelector('[data-top-field="workspaceRoot"]');
+  const allowedCmdsEl = formRoot.querySelector('[data-top-field="allowedCommands"]');
+  const deniedCmdsEl = formRoot.querySelector('[data-top-field="deniedCommands"]');
   const writeEl = formRoot.querySelector('[data-top-check="allowWrite"]');
   const shellEl = formRoot.querySelector('[data-top-check="allowShell"]');
   const wtEl = formRoot.querySelector('[data-top-check="isolatedWorktree"]');
@@ -5593,6 +5636,8 @@ function syncDraftFromForm(formRoot) {
   if (titleEl) state.draft.title = titleEl.value;
   if (modelEl) state.draft.model = modelEl.value;
   if (wsEl) state.draft.workspaceRoot = wsEl.value;
+  if (allowedCmdsEl) state.draft.allowedCommands = allowedCmdsEl.value;
+  if (deniedCmdsEl) state.draft.deniedCommands = deniedCmdsEl.value;
   if (writeEl) state.draft.allowWrite = writeEl.checked;
   if (shellEl) state.draft.allowShell = shellEl.checked;
   if (wtEl) state.draft.isolatedWorktree = wtEl.checked;
@@ -5705,6 +5750,8 @@ function patchLaunchForm(formRoot, scope, opts) {
       ["title", d.title],
       ["model", d.model],
       ["workspaceRoot", d.workspaceRoot],
+      ["allowedCommands", d.allowedCommands],
+      ["deniedCommands", d.deniedCommands],
     ];
     for (const [key, val] of topFields) {
       const el = formRoot.querySelector('[data-top-field="' + key + '"]');

@@ -175,7 +175,11 @@ async function waitForSwarmStatus(swarmId, env, targetStatuses, timeoutMs = 10_0
  * where `workerA` failed on turn 2 and `workerB` failed on turn 1 while holding a stale
  * isolated git worktree on disk.
  */
-async function setupFailedDagWithStaleDownstreamWorktree(repoDir, dataDir, { includeDoneWorker = false, onRetryTurn } = {}) {
+async function setupFailedDagWithStaleDownstreamWorktree(
+  repoDir,
+  dataDir,
+  { includeDoneWorker = false, onRetryTurn } = {},
+) {
   const env = { ...process.env, PLUGIN_DATA: dataDir };
   const gateway = await createMockSwarmGateway(async (ctx) => {
     const { workerName, callNumber } = ctx;
@@ -479,7 +483,10 @@ test("failure inside cleanupSwarmWorktrees releases retry reservation and leaves
     );
 
     // Reservation flag must be cleared and runtime must not leak in activeSwarms
-    assert.ok(!getActiveSwarmIds().includes(swarmId), "Failed retry cleanup must not leak failed swarm in activeSwarms");
+    assert.ok(
+      !getActiveSwarmIds().includes(swarmId),
+      "Failed retry cleanup must not leak failed swarm in activeSwarms",
+    );
     const snapAfterFail = await getMagpieSwarmSnapshot(swarmId, env);
     assert.equal(snapAfterFail.status, "failed");
     assert.equal(snapAfterFail.canRetryLive, true, "Swarm must remain retryable after cleanup failure");

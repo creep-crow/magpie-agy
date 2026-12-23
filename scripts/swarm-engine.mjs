@@ -1498,12 +1498,16 @@ function ensureCompletionDeferred(runtime) {
 }
 
 function enqueueWorkerExecution(runtime, worker, reason) {
-  if (isSwarmStopped(runtime) || evaluateSwarmBudget(runtime).swarmExceeded) return;
-  if (worker.exhaustedBudget || isWorkerBudgetExhausted(worker)) return;
-  if (worker.isRunningTurn || worker.queuedInScheduler) return;
+  if (isSwarmStopped(runtime) || evaluateSwarmBudget(runtime).swarmExceeded) return false;
+  if (worker.status === "stopped" || worker.exhaustedBudget || isWorkerBudgetExhausted(worker)) {
+    worker.inbox = [];
+    return false;
+  }
+  if (worker.isRunningTurn || worker.queuedInScheduler) return false;
   worker.queuedInScheduler = true;
   runtime.queue.push({ worker, reason });
   pumpScheduler(runtime);
+  return true;
 }
 
 function routeBoardMessageToTargets(runtime, message, options = {}) {
@@ -1684,9 +1688,19 @@ async function finalizeSwarmIfIdle(runtime) {
 
   for (const w of runtime.workers) {
     if (w.status === "working") return;
+    if (w.status === "stopped" || w.exhaustedBudget || isWorkerBudgetExhausted(w)) {
+      w.inbox = [];
+      continue;
+    }
     if (w.inbox.length > 0 && w.status !== "pending" && w.status !== "failed" && w.wakeups < w.maxWakeups) {
-      enqueueWorkerExecution(runtime, w, "wakeup");
-      return;
+      const enqueued = enqueueWorkerExecution(runtime, w, "wakeup");
+      if (isSwarmStopped(runtime)) {
+        runtime.resolveCompletion?.();
+        return;
+      }
+      if (enqueued || runtime.runningCount > 0 || runtime.queue.length > 0) {
+        return;
+      }
     }
   }
 
@@ -1695,15 +1709,24 @@ async function finalizeSwarmIfIdle(runtime) {
   if (strandedWaiting.length > 0) {
     let reawakenedAny = false;
     for (const w of strandedWaiting) {
+      if (w.exhaustedBudget || isWorkerBudgetExhausted(w)) {
+        w.inbox = [];
+        continue;
+      }
       const peer = w.waitingOnPeer ? runtime.workerMap.get(w.waitingOnPeer) : null;
       const hasUnseenDone =
         peer && peer.status === "done" && runtime.board.some((m) => m.seq > w.lastSeenSeq && m.from === peer.name);
       if (hasUnseenDone && w.wakeups < w.maxWakeups) {
         const peerMsgs = runtime.board.filter((m) => m.seq > w.lastSeenSeq && m.from === peer.name);
         w.inbox.push(...peerMsgs);
-        enqueueWorkerExecution(runtime, w, "wakeup");
-        reawakenedAny = true;
+        if (enqueueWorkerExecution(runtime, w, "wakeup")) {
+          reawakenedAny = true;
+        }
       }
+    }
+    if (isSwarmStopped(runtime)) {
+      runtime.resolveCompletion?.();
+      return;
     }
     if (reawakenedAny) return;
 
@@ -1835,13 +1858,9 @@ function pumpScheduler(runtime) {
         });
         return;
       }
-      if (
-        worker.inbox.length > 0 &&
-        worker.status !== "failed" &&
-        worker.status !== "stopped" &&
-        !worker.exhaustedBudget &&
-        worker.wakeups < worker.maxWakeups
-      ) {
+      if (worker.status === "stopped" || worker.exhaustedBudget || isWorkerBudgetExhausted(worker)) {
+        worker.inbox = [];
+      } else if (worker.inbox.length > 0 && worker.status !== "failed" && worker.wakeups < worker.maxWakeups) {
         enqueueWorkerExecution(runtime, worker, "wakeup");
       }
       scheduleReadyDagWorkers(runtime);
@@ -2023,6 +2042,7 @@ async function stopWorkerOnSwarmStop(runtime, worker, { requireDrainTimeout = tr
   if (shouldCleanup) {
     await cleanupWorkerWorktreeOnStop(runtime, worker);
   }
+  worker.inbox = [];
   worker.status = "stopped";
   if (persist) {
     schedulePersist(runtime);
@@ -2037,6 +2057,8 @@ function wakeReworkRequesterIfWaiting(runtime, worker, wokePeers) {
   if (
     requester &&
     requester.status === "waiting" &&
+    !requester.exhaustedBudget &&
+    !isWorkerBudgetExhausted(requester) &&
     !wokePeers.has(reqName) &&
     requester.wakeups < requester.maxWakeups
   ) {
@@ -2080,6 +2102,7 @@ async function executeWorkerJob(runtime, worker, reason) {
   }
   if (worker.exhaustedBudget || isWorkerBudgetExhausted(worker)) {
     worker.exhaustedBudget = true;
+    worker.inbox = [];
     worker.status = "stopped";
     schedulePersist(runtime);
     return;
@@ -2360,6 +2383,7 @@ async function executeWorkerJob(runtime, worker, reason) {
 
     if (turnRes.exhaustedBudget || isWorkerBudgetExhausted(worker)) {
       worker.exhaustedBudget = true;
+      worker.inbox = [];
       worker.status = "stopped";
       const spentLabel = formatUsd(worker.tokens?.estimatedCostUsd) || `$${worker.tokens?.estimatedCostUsd}`;
       const capLabel = formatUsd(worker.maxBudgetUsd) || `$${worker.maxBudgetUsd}`;

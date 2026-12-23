@@ -1711,6 +1711,7 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
           );
         } catch (err) {
           recordFailedTurnError(err);
+          onProgress?.(actor.getStats());
           if (err?.name === "AbortError" || shouldStop()) {
             stopped = true;
             exhaustedSteps = false;
@@ -1725,13 +1726,15 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
         tracker.usageAccumulator.recordCall(turn);
         syncUsageTotals();
 
+        const postCallStats = actor.getStats();
+        onProgress?.(postCallStats);
+
         if (shouldStop()) {
           stopped = true;
           exhaustedSteps = false;
           break;
         }
 
-        const postCallStats = actor.getStats();
         if (isBudgetExhausted(postCallStats)) {
           exhaustedBudget = true;
           exhaustedSteps = false;
@@ -1751,7 +1754,6 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
           } else if (typeof turn.content === "string" && turn.content.trim()) {
             finalAnswer = turn.content.trim();
           }
-          onProgress?.(postCallStats);
           break;
         }
 
@@ -1967,55 +1969,75 @@ export async function createMagpieAgentActor(params = {}, env = process.env) {
       }
 
       if (!stopped && !exhaustedBudget && exhaustedSteps && !finalAnswer) {
-        messages.push({
-          role: "user",
-          content: "Step budget reached. Summarize your findings and actions completed so far concisely.",
-        });
-        const wrapCompaction = compactMessagesIfNeeded(messages, {
-          byteThreshold: maxContextBytes,
-        });
-        if (wrapCompaction.compactedCount > 0) {
-          tracker.compactedToolOutputs += wrapCompaction.compactedCount;
-        }
-        try {
-          const wrapTurn = await raceWithSignal(
-            invokeMagpieRaw({
-              config: cfg,
-              allowedModels,
-              modelId: resolved.modelId,
-              modelMeta: resolved.meta,
-              messages,
-              reasoningEffort: params.reasoningEffort,
-              serviceTier: params.serviceTier,
-              endpoint: turnEndpoint,
+        if (shouldStop()) {
+          stopped = true;
+        } else if (isBudgetExhausted()) {
+          exhaustedBudget = true;
+        } else {
+          messages.push({
+            role: "user",
+            content: "Step budget reached. Summarize your findings and actions completed so far concisely.",
+          });
+          const wrapCompaction = compactMessagesIfNeeded(messages, {
+            byteThreshold: maxContextBytes,
+          });
+          if (wrapCompaction.compactedCount > 0) {
+            tracker.compactedToolOutputs += wrapCompaction.compactedCount;
+          }
+          try {
+            const wrapTurn = await raceWithSignal(
+              invokeMagpieRaw({
+                config: cfg,
+                allowedModels,
+                modelId: resolved.modelId,
+                modelMeta: resolved.meta,
+                messages,
+                reasoningEffort: params.reasoningEffort,
+                serviceTier: params.serviceTier,
+                endpoint: turnEndpoint,
+                signal,
+              }),
               signal,
-            }),
-            signal,
-          );
-          if (wrapTurn.protocolUsed) {
-            tracker.protocolsUsed.add(wrapTurn.protocolUsed);
-          }
-          tracker.usageAccumulator.recordCall(wrapTurn);
-          syncUsageTotals();
-          finalAnswer = wrapTurn.content || "(Step limit reached.)";
-          if (wrapTurn.assistantMessage && typeof wrapTurn.assistantMessage === "object") {
-            messages.push({
-              ...wrapTurn.assistantMessage,
-              role: "assistant",
-              content: finalAnswer,
-            });
-          } else {
-            messages.push({ role: "assistant", content: finalAnswer });
-          }
-        } catch (err) {
-          recordFailedTurnError(err);
-          if (err?.name === "AbortError" || shouldStop()) {
-            stopped = true;
-          } else {
-            finalAnswer = "(Step limit reached.)";
+            );
+            if (wrapTurn.protocolUsed) {
+              tracker.protocolsUsed.add(wrapTurn.protocolUsed);
+            }
+            tracker.usageAccumulator.recordCall(wrapTurn);
+            syncUsageTotals();
+            const postWrapStats = actor.getStats();
+            onProgress?.(postWrapStats);
+            if (shouldStop()) {
+              stopped = true;
+            }
+            if (isBudgetExhausted(postWrapStats)) {
+              exhaustedBudget = true;
+            }
+            if (!stopped) {
+              finalAnswer = wrapTurn.content || "(Step limit reached.)";
+              if (wrapTurn.assistantMessage && typeof wrapTurn.assistantMessage === "object") {
+                messages.push({
+                  ...wrapTurn.assistantMessage,
+                  role: "assistant",
+                  content: finalAnswer,
+                });
+              } else {
+                messages.push({ role: "assistant", content: finalAnswer });
+              }
+            }
+          } catch (err) {
+            recordFailedTurnError(err);
+            const postWrapErrStats = actor.getStats();
+            onProgress?.(postWrapErrStats);
+            if (err?.name === "AbortError" || shouldStop()) {
+              stopped = true;
+            } else {
+              if (isBudgetExhausted(postWrapErrStats)) {
+                exhaustedBudget = true;
+              }
+              finalAnswer = "(Step limit reached.)";
+            }
           }
         }
-        onProgress?.(actor.getStats());
       }
 
       const finalStats = actor.getStats();

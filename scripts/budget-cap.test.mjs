@@ -492,3 +492,292 @@ test("per-worker maxBudgetUsd stops affected worker while sibling worker complet
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("swarm-only cap crossed on a response blocks tool dispatch and verification immediately", async () => {
+  const { tmpRoot, repoDir, dataDir } = await createTempGitRepo("magpie-budget-immediate-");
+  let llmCalls = 0;
+
+  const gw = await createMockGateway({
+    models: [
+      {
+        id: "codex/gpt-6.2-immediate",
+        owned_by: "codex",
+        display_name: "GPT-6.2 Immediate",
+        tool_call: true,
+        pricing: { prompt: 0.00001, completion: 0.00002 },
+      },
+    ],
+    onChatCompletion: async (body) => {
+      llmCalls += 1;
+      const wName = getWorkerNameFromMessages(body.messages);
+      if (wName === "tool_worker") {
+        // $0.60 >= $0.50 swarm cap on response that tries to write a file
+        return {
+          role: "assistant",
+          content: "Attempting tool write",
+          tool_calls: [
+            {
+              id: "blocked_write_1",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({ path: "should-not-exist.txt", content: "blocked\n" }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 60_000, completion_tokens: 0 },
+        };
+      }
+      // $0.60 >= $0.50 swarm cap on text response that would otherwise trigger verifyCommand
+      return {
+        role: "assistant",
+        content: "Finished text response",
+        usage: { prompt_tokens: 60_000, completion_tokens: 0 },
+      };
+    },
+  });
+
+  const env = { ...process.env, MAGPIE_BRIDGE_DATA_DIR: dataDir };
+  try {
+    // Case 1: tool dispatch must be blocked before executing write_file
+    const toolSwarm = await startMagpieSwarm(
+      {
+        title: "Swarm-Only Cap Blocks Tools",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-immediate",
+        endpoint: "chat",
+        allowWrite: true,
+        maxBudgetUsd: 0.5,
+        configOverrides: { baseUrl: gw.baseUrl, apiKey: "test-key" },
+        workers: [{ name: "tool_worker", role: "author", task: "Write a file" }],
+      },
+      env,
+    );
+
+    assert.equal(llmCalls, 1);
+    assert.equal(toolSwarm.snapshot.status, "stopped");
+    assert.equal(toolSwarm.snapshot.budgetExceeded, true);
+    assert.equal(toolSwarm.snapshot.estimatedCostUsd, 0.6);
+    assert.equal(
+      fs.existsSync(path.join(repoDir, "should-not-exist.txt")),
+      false,
+      "Tool call from response that crossed swarm-only cap must not execute",
+    );
+    assert.equal(toolSwarm.snapshot.workers[0].stepsExecuted, 0);
+
+    // Case 2: auto-verification must be blocked before running verifyCommand
+    const verifySwarm = await startMagpieSwarm(
+      {
+        title: "Swarm-Only Cap Blocks Verification",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-immediate",
+        endpoint: "chat",
+        allowShell: true,
+        maxBudgetUsd: 0.5,
+        configOverrides: { baseUrl: gw.baseUrl, apiKey: "test-key" },
+        workers: [
+          {
+            name: "verify_worker",
+            role: "author",
+            allowShell: true,
+            verifyCommand: "node -e \"require('node:fs').writeFileSync('verify-ran.txt','ran')\"",
+            task: "Finish and trigger verify",
+          },
+        ],
+      },
+      env,
+    );
+
+    assert.equal(llmCalls, 2);
+    assert.equal(verifySwarm.snapshot.status, "stopped");
+    assert.equal(verifySwarm.snapshot.budgetExceeded, true);
+    assert.equal(verifySwarm.snapshot.estimatedCostUsd, 0.6);
+    assert.equal(
+      fs.existsSync(path.join(repoDir, "verify-ran.txt")),
+      false,
+      "verifyCommand must not run after response crosses swarm-only cap",
+    );
+    assert.equal(verifySwarm.snapshot.workers[0].verifyResult, null);
+  } finally {
+    await gw.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("single-agent maxBudgetUsd crossed during wrap-up response sets exhaustedBudget=true", async () => {
+  const { tmpRoot, repoDir, dataDir } = await createTempGitRepo("magpie-budget-wrapup-");
+  let llmCalls = 0;
+
+  const gw = await createMockGateway({
+    models: [
+      {
+        id: "codex/gpt-6.2-wrapup",
+        owned_by: "codex",
+        display_name: "GPT-6.2 Wrapup",
+        tool_call: true,
+        pricing: { prompt: 0.00001, completion: 0.00002 },
+      },
+    ],
+    onChatCompletion: async () => {
+      llmCalls += 1;
+      if (llmCalls === 1) {
+        // Step 1: $0.60 < $1.00 cap, uses a tool and exhausts maxSteps=1
+        return {
+          role: "assistant",
+          content: "Listing files",
+          tool_calls: [
+            {
+              id: "wrap_list_1",
+              type: "function",
+              function: { name: "list_files", arguments: JSON.stringify({}) },
+            },
+          ],
+          usage: { prompt_tokens: 60_000, completion_tokens: 0 },
+        };
+      }
+      // Wrap-up call: $0.50 -> total $1.10 >= $1.00 cap
+      return {
+        role: "assistant",
+        content: "Wrap-up summary after step limit.",
+        usage: { prompt_tokens: 50_000, completion_tokens: 0 },
+      };
+    },
+  });
+
+  try {
+    const env = { ...process.env, MAGPIE_BRIDGE_DATA_DIR: dataDir };
+    const res = await runMagpieAgentTask(
+      {
+        task: "Inspect repository",
+        model: "codex/gpt-6.2-wrapup",
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        maxSteps: 1,
+        maxBudgetUsd: 1.0,
+        configOverrides: { baseUrl: gw.baseUrl, apiKey: "test-key" },
+      },
+      env,
+    );
+
+    assert.equal(llmCalls, 2);
+    assert.equal(res.exhaustedSteps, true);
+    assert.equal(res.exhaustedBudget, true);
+    assert.equal(res.estimatedCostUsd, 1.1);
+    assert.equal(res.maxBudgetUsd, 1.0);
+    assert.equal(res.finalAnswer, "Wrap-up summary after step limit.");
+  } finally {
+    await gw.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("message queued during an exhausted worker's final call does not leave an idle swarm running", async () => {
+  const { tmpRoot, repoDir, dataDir } = await createTempGitRepo("magpie-budget-inbox-");
+  const callsByWorker = new Map();
+
+  let releaseCappedCall;
+  const cappedGate = new Promise((resolve) => {
+    releaseCappedCall = resolve;
+  });
+  let cappedStarted;
+  const cappedStartedPromise = new Promise((resolve) => {
+    cappedStarted = resolve;
+  });
+
+  const gw = await createMockGateway({
+    models: [
+      {
+        id: "codex/gpt-6.2-inbox",
+        owned_by: "codex",
+        display_name: "GPT-6.2 Inbox",
+        tool_call: true,
+        pricing: { prompt: 0.00001, completion: 0.00002 },
+      },
+    ],
+    onChatCompletion: async (body) => {
+      const wName = getWorkerNameFromMessages(body.messages);
+      const count = (callsByWorker.get(wName) || 0) + 1;
+      callsByWorker.set(wName, count);
+
+      if (wName === "capped") {
+        cappedStarted();
+        // Wait until sibling has posted a message into capped's inbox while capped is mid-call
+        await cappedGate;
+        // Resolve with $0.60 >= $0.50 per-worker cap
+        return {
+          role: "assistant",
+          content: "Capped final partial response",
+          usage: { prompt_tokens: 60_000, completion_tokens: 0 },
+        };
+      }
+
+      if (wName === "sibling" && count === 1) {
+        // Ensure capped is actively in-flight before posting to @capped
+        await cappedStartedPromise;
+        return {
+          role: "assistant",
+          content: "Messaging @capped",
+          tool_calls: [
+            {
+              id: "sib_post_1",
+              type: "function",
+              function: {
+                name: "board_post",
+                arguments: JSON.stringify({
+                  to: ["@capped"],
+                  kind: "message",
+                  text: "Follow up on this message @capped",
+                }),
+              },
+            },
+          ],
+          usage: { prompt_tokens: 10_000, completion_tokens: 0 },
+        };
+      }
+
+      // Sibling's 2nd call: board_post has already queued into capped.inbox -> release capped and finish
+      releaseCappedCall();
+      return {
+        role: "assistant",
+        content: "Sibling finished cleanly.",
+        usage: { prompt_tokens: 10_000, completion_tokens: 0 },
+      };
+    },
+  });
+
+  const env = { ...process.env, MAGPIE_BRIDGE_DATA_DIR: dataDir };
+  try {
+    const started = await startMagpieSwarm(
+      {
+        title: "Exhausted Worker Inbox Settlement Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-inbox",
+        endpoint: "chat",
+        concurrency: 2,
+        maxBudgetUsd: 5.0,
+        configOverrides: { baseUrl: gw.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "capped", role: "researcher", maxBudgetUsd: 0.5, task: "Do capped research" },
+          { name: "sibling", role: "researcher", task: "Notify @capped and finish" },
+        ],
+      },
+      env,
+    );
+
+    const snap = started.snapshot;
+    const capped = snap.workers.find((w) => w.name === "capped");
+    const sibling = snap.workers.find((w) => w.name === "sibling");
+
+    assert.equal(snap.status, "stopped");
+    assert.equal(snap.budgetExceeded, true);
+    assert.equal(callsByWorker.get("capped"), 1, "Exhausted worker must not be woken by queued inbox messages");
+    assert.equal(capped.status, "stopped");
+    assert.equal(capped.exhaustedBudget, true);
+    assert.equal(sibling.status, "done");
+    assert.equal(sibling.exhaustedBudget, false);
+  } finally {
+    releaseCappedCall?.();
+    await gw.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

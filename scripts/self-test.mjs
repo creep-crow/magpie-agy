@@ -465,6 +465,8 @@ async function main() {
       "magpie_ui_stop_swarm",
       "magpie_ui_retry_swarm",
       "magpie_ui_merge_worktrees",
+      "magpie_ui_preview_worktree_diff",
+      "magpie_ui_discard_worktrees",
       "magpie_ui_start_swarm",
     ];
     for (const name of [...expectedModelTools, ...expectedAppTools]) {
@@ -504,6 +506,36 @@ async function main() {
       toolMap.get("magpie_swarm_control")?.inputSchema?.properties?.cleanupWorktrees?.type,
       "boolean",
       "magpie_swarm_control must declare boolean cleanupWorktrees property",
+    );
+    const controlActions = toolMap.get("magpie_swarm_control")?.inputSchema?.properties?.action?.enum || [];
+    assert.ok(
+      controlActions.includes("diff") && controlActions.includes("discard") && controlActions.includes("merge"),
+      "magpie_swarm_control must support diff, discard, and merge actions",
+    );
+    assert.equal(
+      toolMap.get("magpie_swarm_control")?.inputSchema?.properties?.file?.type,
+      "string",
+      "magpie_swarm_control must declare string file property",
+    );
+    assert.equal(
+      toolMap.get("magpie_swarm_control")?.inputSchema?.properties?.maxBytes?.type,
+      "integer",
+      "magpie_swarm_control must declare integer maxBytes property",
+    );
+    assert.equal(
+      toolMap.get("magpie_ui_merge_worktrees")?.inputSchema?.properties?.workers?.type,
+      "array",
+      "magpie_ui_merge_worktrees must declare array workers property",
+    );
+    assert.equal(
+      toolMap.get("magpie_ui_preview_worktree_diff")?.inputSchema?.properties?.file?.type,
+      "string",
+      "magpie_ui_preview_worktree_diff must declare string file property",
+    );
+    assert.equal(
+      toolMap.get("magpie_ui_discard_worktrees")?.inputSchema?.properties?.workers?.type,
+      "array",
+      "magpie_ui_discard_worktrees must declare array workers property",
     );
     assert.equal(
       toolMap.get("magpie_ui_stop_swarm")?.inputSchema?.properties?.cleanupWorktrees?.type,

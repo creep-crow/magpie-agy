@@ -17,17 +17,20 @@ import {
 } from "./magpie-client.mjs";
 import { assertOptionalCommandList, assertVerifyCommandAllowed, resolveShellPolicy } from "./shell-policy.mjs";
 import {
+  discardMagpieSwarmWorktrees,
   getMagpieSwarmDeltaSnapshot,
   getMagpieSwarmLiveMeta,
   getMagpieSwarmSnapshot,
   listMagpieSwarms,
   mergeMagpieSwarmWorktrees,
   postToMagpieSwarm,
+  previewMagpieSwarmWorktrees,
   retryFailedWorkers,
   startMagpieSwarm,
   stopAllActiveMagpieSwarms,
   stopMagpieSwarm,
 } from "./swarm-engine.mjs";
+import { assertOptionalMaxBudgetUsd, formatUsd } from "./usage-accounting.mjs";
 import { canonicalizeExistingPath } from "./workspace-paths.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -73,6 +76,56 @@ function normalizeStringArrayArg(val) {
       .filter(Boolean);
   }
   return [];
+}
+
+function normalizeOptionalWorkerFilterArg(rawWorkers) {
+  if (rawWorkers === undefined) return undefined;
+  if (rawWorkers === null) {
+    throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
+  }
+  const validateArray = (items) => {
+    if (items.length === 0) {
+      throw new Error("'workers' cannot be empty; omit 'workers' to target all workers.");
+    }
+    const seen = new Set();
+    const cleanedNames = [];
+    for (const item of items) {
+      if (typeof item !== "string") {
+        throw new Error("'workers' must contain only non-empty worker name strings.");
+      }
+      const cleaned = item.trim().replace(/^@/, "").trim();
+      if (!cleaned) {
+        throw new Error("'workers' must contain only non-empty worker name strings.");
+      }
+      if (seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      cleanedNames.push(cleaned);
+    }
+    return cleanedNames;
+  };
+  if (Array.isArray(rawWorkers)) {
+    return validateArray(rawWorkers);
+  }
+  if (typeof rawWorkers === "string") {
+    const trimmed = rawWorkers.trim();
+    if (!trimmed) {
+      throw new Error("'workers' cannot be empty; omit 'workers' to target all workers.");
+    }
+    if (trimmed.startsWith("[")) {
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
+      }
+      return validateArray(parsed);
+    }
+    return validateArray(trimmed.split(/[\r\n,]+/));
+  }
+  throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
 }
 
 function normalizeObjectArrayArg(val, fieldName) {
@@ -122,6 +175,9 @@ function normalizeWorkerDefinitions(rawWorkers) {
     if (w.verifyCommand !== undefined) out.verifyCommand = w.verifyCommand;
     if (w.maxSteps !== undefined) out.maxSteps = Number(w.maxSteps);
     if (w.maxWakeups !== undefined) out.maxWakeups = Number(w.maxWakeups);
+    if (w.maxBudgetUsd !== undefined) {
+      out.maxBudgetUsd = assertOptionalMaxBudgetUsd(w.maxBudgetUsd, "maxBudgetUsd", `Worker "${workerLabel}"`);
+    }
     if (w.endpoint !== undefined) out.endpoint = String(w.endpoint).trim();
     if (w.inheritWorkspaceRules !== undefined) out.inheritWorkspaceRules = Boolean(w.inheritWorkspaceRules);
     if (w.reasoningEffort !== undefined) out.reasoningEffort = w.reasoningEffort;
@@ -254,6 +310,7 @@ function trimStructuredPayload(payload, boardKey, maxBytes = MAX_STRUCTURED_SNAP
         ...w,
         task: typeof w?.task === "string" ? truncateText(w.task, s.summaryChars) : w?.task,
         filesRead: Array.isArray(w?.filesRead) ? w.filesRead.slice(0, s.maxFilesRead) : [],
+        diffStat: typeof w?.diffStat === "string" ? truncateText(w.diffStat, s.summaryChars) : w?.diffStat,
         verifyResult: trimVerifyResult(w?.verifyResult, s.verifyChars),
         lastSummary: typeof w?.lastSummary === "string" ? truncateText(w.lastSummary, s.summaryChars) : w?.lastSummary,
         error: typeof w?.error === "string" ? truncateText(w.error, s.summaryChars) : w?.error,
@@ -551,14 +608,23 @@ function formatAgentTaskMarkdown(res) {
   if (res.usage?.failedAttemptUsage?.attempts > 0) {
     usageExtras.push(`failedAttempts=${res.usage.failedAttemptUsage.attempts}`);
   }
-  if (typeof res.estimatedCostUsd === "number" && res.estimatedCostUsd > 0) {
-    usageExtras.push(`est=$${res.estimatedCostUsd}`);
+  const hasEstimatedCost = typeof res.estimatedCostUsd === "number" && Number.isFinite(res.estimatedCostUsd);
+  const hasBudgetCap = typeof res.maxBudgetUsd === "number" && Number.isFinite(res.maxBudgetUsd);
+  if (hasEstimatedCost && (res.estimatedCostUsd > 0 || hasBudgetCap)) {
+    usageExtras.push(`est=${formatUsd(res.estimatedCostUsd)}`);
   }
   const usageExtraStr = usageExtras.length > 0 ? ` (${usageExtras.join(", ")})` : "";
+  const budgetStr = hasBudgetCap
+    ? ` | **Budget**: ${hasEstimatedCost ? formatUsd(res.estimatedCostUsd) : "N/A"} / ${formatUsd(res.maxBudgetUsd)}`
+    : "";
 
   const lines = [
     `# Magpie Autonomous Agent Report (\`${res.resolvedModel}\` — \`${res.agentId}\`${resumeBadge})`,
-    `- **Agent ID**: \`${res.agentId}\` | **Mode**: ${modeBits.join("+")}${protoStr} | **Tool Calls**: ${res.stepsExecuted} | **Latency**: ${(res.latencyMs / 1000).toFixed(2)}s | **Tokens**: ${res.totalPromptTokens}in / ${res.totalCompletionTokens}out${usageExtraStr}${compactStr}`,
+    `- **Agent ID**: \`${res.agentId}\` | **Mode**: ${modeBits.join("+")}${protoStr} | **Tool Calls**: ${res.stepsExecuted} | **Latency**: ${(res.latencyMs / 1000).toFixed(2)}s | **Tokens**: ${res.totalPromptTokens}in / ${res.totalCompletionTokens}out${usageExtraStr}${budgetStr}${compactStr}`,
+    res.exhaustedBudget
+      ? `> ⚠️ **Budget cap reached**: Stopped before starting another model call (${hasEstimatedCost ? formatUsd(res.estimatedCostUsd) : "N/A"} / ${hasBudgetCap ? formatUsd(res.maxBudgetUsd) : "N/A"}).`
+      : null,
+    res.budgetWarning ? `> ⚠️ ${res.budgetWarning}` : null,
     rulesParts.length > 0 ? `- **Workspace Rules**: ${rulesParts.join(" | ")}` : null,
     res.filesRead.length > 0
       ? `- **Files Read (${res.filesRead.length})**: ${res.filesRead.map((f) => `\`${f}\``).join(", ")}`
@@ -635,12 +701,35 @@ function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
   const failedCount = workers.filter((w) => w.status === "failed").length;
   const activeCount = workers.filter((w) => w.status === "working" || w.status === "waiting").length;
   const wallSec = ((Number(snapshot.wallTimeMs) || 0) / 1000).toFixed(2);
+  const swarmCostUsd =
+    typeof snapshot.estimatedCostUsd === "number" && Number.isFinite(snapshot.estimatedCostUsd)
+      ? snapshot.estimatedCostUsd
+      : typeof snapshot.usage?.estimatedCostUsd === "number" && Number.isFinite(snapshot.usage.estimatedCostUsd)
+        ? snapshot.usage.estimatedCostUsd
+        : null;
+  const swarmBudgetCap =
+    typeof snapshot.maxBudgetUsd === "number" && Number.isFinite(snapshot.maxBudgetUsd) ? snapshot.maxBudgetUsd : null;
+  const spendSummaryStr =
+    swarmBudgetCap !== null
+      ? ` | **Budget**: ${swarmCostUsd !== null ? formatUsd(swarmCostUsd) : "N/A"} / ${formatUsd(swarmBudgetCap)}`
+      : swarmCostUsd !== null
+        ? ` | **Spend**: ${formatUsd(swarmCostUsd)}`
+        : "";
 
   const lines = [
     `# Magpie Swarm: ${snapshot.title || "Untitled Swarm"} (\`${snapshot.swarmId}\`)`,
-    `- **Status**: \`${snapshot.status}\` | **Workers**: ${doneCount}/${workers.length} done${failedCount ? `, ${failedCount} failed` : ""}${activeCount ? `, ${activeCount} active` : ""} | **Wall Time**: ${wallSec}s | **Board**: ${board.length} message(s)`,
+    `- **Status**: \`${snapshot.status}\` | **Workers**: ${doneCount}/${workers.length} done${failedCount ? `, ${failedCount} failed` : ""}${activeCount ? `, ${activeCount} active` : ""} | **Wall Time**: ${wallSec}s${spendSummaryStr} | **Board**: ${board.length} message(s)`,
     snapshot.workspaceRoot ? `- **Workspace**: \`${snapshot.workspaceRoot}\`` : null,
   ].filter(Boolean);
+
+  if (snapshot.budgetExceeded) {
+    lines.push(
+      `> ⚠️ **Budget cap reached**: ${snapshot.budgetStopReason || "Swarm stopped after reaching its USD budget cap."}`,
+    );
+  }
+  if (snapshot.budgetWarning) {
+    lines.push(`> ⚠️ ${snapshot.budgetWarning}`);
+  }
 
   if (opts.headerNote) {
     lines.push(`> ${opts.headerNote}`);
@@ -687,6 +776,23 @@ function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
     const phaseLabel = `Phase ${w.phase ?? 0}`;
     const roleLabel = w.role || "author";
     const tokens = w.tokens || { prompt: 0, completion: 0 };
+    const workerCostUsd =
+      typeof tokens.estimatedCostUsd === "number" && Number.isFinite(tokens.estimatedCostUsd)
+        ? tokens.estimatedCostUsd
+        : null;
+    const workerBudgetCap =
+      typeof w.maxBudgetUsd === "number" && Number.isFinite(w.maxBudgetUsd) ? w.maxBudgetUsd : null;
+    let costBadge = "";
+    if (workerCostUsd !== null && workerBudgetCap !== null) {
+      costBadge = ` | ${formatUsd(workerCostUsd)} / ${formatUsd(workerBudgetCap)} cap`;
+    } else if (workerCostUsd !== null) {
+      costBadge = ` | ${formatUsd(workerCostUsd)}`;
+    } else if (workerBudgetCap !== null) {
+      costBadge = ` | cap ${formatUsd(workerBudgetCap)}`;
+    }
+    if (w.exhaustedBudget) {
+      costBadge += " (budget reached)";
+    }
     const verifyBadge = w.verifyResult
       ? ` | verify: ${
           w.verifyResult.exitCode === 0
@@ -702,7 +808,7 @@ function formatSwarmSnapshotMarkdown(snapshot, opts = {}) {
 
     lines.push(`## ${icon} [${phaseLabel}] \`${w.name}\` (${roleLabel}) — \`${w.model || "default"}\` [${w.status}]`);
     lines.push(
-      `- ${w.stepsExecuted ?? 0} tool call(s) | ${w.wakeups ?? 0} wakeup(s) | ${tokens.prompt ?? 0}in/${tokens.completion ?? 0}out${verifyBadge}${wtBadge}${depsStr}`,
+      `- ${w.stepsExecuted ?? 0} tool call(s) | ${w.wakeups ?? 0} wakeup(s) | ${tokens.prompt ?? 0}in/${tokens.completion ?? 0}out${costBadge}${verifyBadge}${wtBadge}${depsStr}`,
     );
     if (Array.isArray(w.filesModified) && w.filesModified.length > 0) {
       lines.push(`- **Modified**: ${w.filesModified.map((f) => `\`${f}\``).join(", ")}`);
@@ -829,6 +935,73 @@ function formatWorktreeMergeMarkdown(snapshot, mergeResult) {
           `- \`${c.file || c.path || "unknown"}\`: ${c.reason || (Array.isArray(c.workers) ? `edited by ${c.workers.join(", ")}` : JSON.stringify(c))}`,
         );
       }
+    }
+  }
+  return lines.join("\n");
+}
+
+function formatWorktreeDiffMarkdown(snapshot, diffPreview) {
+  const workers = Array.isArray(diffPreview?.workers) ? diffPreview.workers : [];
+  const conflicts = Array.isArray(diffPreview?.conflicts) ? diffPreview.conflicts : [];
+  const lines = [
+    `# Magpie Swarm Worktree Diff Preview (\`${snapshot?.swarmId || "unknown"}\`)`,
+    `- **Preflight**: ${diffPreview?.ok ? "✅ Clean (no conflicts)" : `⚠️ ${conflicts.length} conflict(s) detected`}`,
+    `- **Workers**: ${workers.length} | **Files**: ${diffPreview?.totalFiles || 0}${diffPreview?.truncated ? " (truncated)" : ""}`,
+  ];
+  if (diffPreview?.file) {
+    lines.push(`- **File Filter**: \`${diffPreview.file}\``);
+  }
+  if (conflicts.length > 0) {
+    lines.push("", "### Preflight Conflicts");
+    for (const c of conflicts) {
+      const involved =
+        Array.isArray(c.workers) && c.workers.length ? ` (${c.workers.map((n) => `@${n}`).join(", ")})` : "";
+      const missing =
+        Array.isArray(c.missingDependencies) && c.missingDependencies.length
+          ? ` — missing: ${c.missingDependencies.map((d) => `@${d}`).join(", ")}`
+          : "";
+      lines.push(`- \`${c.file || "*"}\`: ${c.reason || "conflict"}${involved}${missing}`);
+    }
+  }
+  if (workers.length === 0) {
+    lines.push("", "_No preserved isolated worktrees found._");
+    return lines.join("\n");
+  }
+  for (const w of workers) {
+    lines.push("", `## @${w.name} (${w.status || "unknown"}) — ${w.files?.length || 0} file(s)`);
+    if (w.diffStat) {
+      lines.push("```text", w.diffStat, "```");
+    }
+    for (const f of w.files || []) {
+      const tag = f.binary ? " [binary]" : f.omitted ? " [omitted]" : f.truncated ? " [truncated]" : "";
+      lines.push(`- \`${f.path}\` (${f.status})${tag}`);
+      if (typeof f.patch === "string" && f.patch) {
+        lines.push("```diff", f.patch, "```");
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
+function formatWorktreeDiscardMarkdown(snapshot, discardResult) {
+  const ok = Boolean(discardResult?.ok);
+  const discarded = Array.isArray(discardResult?.discardedWorkers) ? discardResult.discardedWorkers : [];
+  const remaining = Array.isArray(discardResult?.remainingWorkers) ? discardResult.remainingWorkers : [];
+  const errors = Array.isArray(discardResult?.errors) ? discardResult.errors : [];
+  const lines = [
+    `# Magpie Swarm Worktree Discard (\`${snapshot?.swarmId || "unknown"}\`)`,
+    `- **Result**: ${ok ? "✅ Discarded cleanly" : "⚠️ Discard incomplete"}`,
+    discarded.length > 0
+      ? `- **Discarded Workers**: ${discarded.map((w) => `\`@${w}\``).join(", ")}`
+      : "- **Discarded Workers**: none",
+    remaining.length > 0
+      ? `- **Remaining Preserved Worktrees**: ${remaining.map((w) => `\`@${w}\``).join(", ")}`
+      : "- **Remaining Preserved Worktrees**: 0",
+  ];
+  if (errors.length > 0) {
+    lines.push("", "### Errors");
+    for (const err of errors) {
+      lines.push(`- ${err}`);
     }
   }
   return lines.join("\n");
@@ -987,6 +1160,11 @@ const TOOL_DEFINITIONS = [
               },
               maxSteps: { type: "integer", description: "Max tool rounds per turn/wakeup (1-50, default 16)." },
               maxWakeups: { type: "integer", description: "Max inter-worker @mention wakeups (default 6)." },
+              maxBudgetUsd: {
+                type: "number",
+                exclusiveMinimum: 0,
+                description: "Optional per-worker hard USD spend cap (positive number).",
+              },
               endpoint: { type: "string", enum: ["auto", "chat", "responses", "messages"] },
               inheritWorkspaceRules: {
                 type: "boolean",
@@ -1036,6 +1214,12 @@ const TOOL_DEFINITIONS = [
         },
         verifyCommand: { type: "string", description: "Optional shared verification command." },
         maxSteps: { type: "integer", description: "Per-worker max tool rounds (1-50, default 16)." },
+        maxBudgetUsd: {
+          type: "number",
+          exclusiveMinimum: 0,
+          description:
+            "Optional swarm-wide hard USD spend cap (positive number). Parallel in-flight worker calls may overshoot by at most one active request per concurrent worker because usage settles per API response.",
+        },
         maxBoardMessages: { type: "integer", description: "Max board messages before throttling (default 80)." },
         concurrency: { type: "integer", description: "Max parallel workers (1-8, default workers.length)." },
         background: {
@@ -1058,14 +1242,14 @@ const TOOL_DEFINITIONS = [
     name: "magpie_swarm_control",
     title: "Magpie Swarm Control",
     description:
-      "Inspect status, read the message board, send @mention messages to wake workers, retry failed workers, list persistent swarms, stop a running swarm, or merge isolated git worktrees.",
+      "Inspect status, read the message board, send @mention messages to wake workers, retry failed workers, list persistent swarms, stop a running swarm, preview isolated worktree diffs, selectively merge completed worktrees, or discard preserved worktrees.",
     _meta: SWARM_UI_META,
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["status", "board", "send", "retry", "list", "stop", "merge"],
+          enum: ["status", "board", "send", "retry", "list", "stop", "merge", "diff", "discard"],
           description: "Control action to execute.",
         },
         swarmId: { type: "string", description: "Target swarm ID (defaults to the most recent swarm if omitted)." },
@@ -1086,7 +1270,16 @@ const TOOL_DEFINITIONS = [
           type: "array",
           items: { type: "string" },
           description:
-            "Optional list of failed worker names to retry for action='retry' (defaults to all failed workers).",
+            "Optional list of worker names to filter for action='retry', action='diff', action='merge', or action='discard'.",
+        },
+        file: {
+          type: "string",
+          description:
+            "Optional relative file path filter for action='diff' to load a single file's bounded unified diff.",
+        },
+        maxBytes: {
+          type: "integer",
+          description: "Optional maximum diff byte budget for action='diff' (clamped between 1024 and 131072).",
         },
         cleanupWorktrees: {
           type: "boolean",
@@ -1158,6 +1351,11 @@ const TOOL_DEFINITIONS = [
           description: "Optional command run automatically after edits to verify & self-heal.",
         },
         maxSteps: { type: "integer", description: "Max tool-calling rounds (1-50, default 16)." },
+        maxBudgetUsd: {
+          type: "number",
+          exclusiveMinimum: 0,
+          description: "Optional hard USD spend cap (positive number). Halts before the next step once reached.",
+        },
         inheritWorkspaceRules: {
           type: "boolean",
           description: "Automatically inherit workspace AGENTS.md, GEMINI.md, and .agents/rules (default true).",
@@ -1378,12 +1576,60 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "magpie_ui_merge_worktrees",
-    description: "App-only: merge completed isolated git worktrees into workspaceRoot from the Swarm UI.",
+    description:
+      "App-only: merge selected (or all) completed isolated git worktrees into workspaceRoot from the Swarm UI.",
     _meta: APP_ONLY_META,
     inputSchema: {
       type: "object",
       properties: {
         swarmId: { type: "string" },
+        workers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of completed worker names to merge selectively.",
+        },
+      },
+      required: ["swarmId"],
+    },
+  },
+  {
+    name: "magpie_ui_preview_worktree_diff",
+    description: "App-only: read-only preview of preserved isolated worktree diffs, diffStat, and preflight conflicts.",
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarmId: { type: "string" },
+        workers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of worker names to preview.",
+        },
+        file: {
+          type: "string",
+          description: "Optional relative file path to load its bounded unified diff.",
+        },
+        maxBytes: {
+          type: "integer",
+          description: "Optional maximum byte budget for returned unified diffs.",
+        },
+      },
+      required: ["swarmId"],
+    },
+  },
+  {
+    name: "magpie_ui_discard_worktrees",
+    description: "App-only: discard selected (or all remaining) preserved isolated worktrees from the Swarm UI.",
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarmId: { type: "string" },
+        workers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of worker names whose preserved worktrees should be discarded.",
+        },
       },
       required: ["swarmId"],
     },
@@ -1406,6 +1652,7 @@ const TOOL_DEFINITIONS = [
         autoMergeWorktrees: { type: "boolean" },
         verifyCommand: { type: "string" },
         maxSteps: { type: "integer" },
+        maxBudgetUsd: { type: "number", exclusiveMinimum: 0 },
         maxBoardMessages: { type: "integer" },
         concurrency: { type: "integer" },
         workers: { type: "array", items: { type: "object" } },
@@ -1590,6 +1837,7 @@ class MagpieMcpServer {
     const topAllowShell = assertOptionalBoolean(args.allowShell, "allowShell") ?? false;
     const topAllowedCommands = assertOptionalCommandList(args.allowedCommands, "allowedCommands");
     const topDeniedCommands = assertOptionalCommandList(args.deniedCommands, "deniedCommands");
+    const topMaxBudgetUsd = assertOptionalMaxBudgetUsd(args.maxBudgetUsd, "maxBudgetUsd");
     const workers = normalizeWorkerDefinitions(args.workers);
     const cfg = resolveRuntimeConfig({}, process.env);
     assertVerifyCommandAllowedForSwarm(
@@ -1616,6 +1864,7 @@ class MagpieMcpServer {
         autoMergeWorktrees: Boolean(args.autoMergeWorktrees),
         verifyCommand: args.verifyCommand,
         maxSteps: args.maxSteps,
+        ...(topMaxBudgetUsd !== undefined ? { maxBudgetUsd: topMaxBudgetUsd } : {}),
         maxBoardMessages: args.maxBoardMessages,
         concurrency: args.concurrency,
         background,
@@ -1667,13 +1916,52 @@ class MagpieMcpServer {
     return { snapshot, cleanupStatus, cleanupErrors, remainingCount };
   }
 
-  async #mergeSwarmWorktrees(swarmId) {
-    const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, process.env);
+  async #mergeSwarmWorktrees(swarmId, args = {}) {
+    const workers = normalizeOptionalWorkerFilterArg(args.workers);
+    const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(
+      swarmId,
+      process.env,
+      workers !== undefined ? { workers } : {},
+    );
     return {
       text: formatWorktreeMergeMarkdown(snapshot, mergeResult),
       structuredContent: {
         swarm: trimSnapshotForPayload(snapshot),
         mergeResult,
+      },
+    };
+  }
+
+  async #previewSwarmWorktrees(swarmId, args = {}) {
+    const workers = normalizeOptionalWorkerFilterArg(args.workers);
+    const file = typeof args.file === "string" && args.file.trim() ? args.file.trim() : undefined;
+    const maxBytes = Number.isFinite(Number(args.maxBytes)) ? Number(args.maxBytes) : undefined;
+    const { snapshot, diffPreview } = await previewMagpieSwarmWorktrees(swarmId, process.env, {
+      ...(workers !== undefined ? { workers } : {}),
+      ...(file ? { file } : {}),
+      ...(maxBytes !== undefined ? { maxBytes } : {}),
+    });
+    return {
+      text: formatWorktreeDiffMarkdown(snapshot, diffPreview),
+      structuredContent: {
+        swarm: trimSnapshotForPayload(snapshot),
+        diffPreview,
+      },
+    };
+  }
+
+  async #discardSwarmWorktrees(swarmId, args = {}) {
+    const workers = normalizeOptionalWorkerFilterArg(args.workers);
+    const { snapshot, discardResult } = await discardMagpieSwarmWorktrees(
+      swarmId,
+      process.env,
+      workers !== undefined ? { workers } : {},
+    );
+    return {
+      text: formatWorktreeDiscardMarkdown(snapshot, discardResult),
+      structuredContent: {
+        swarm: trimSnapshotForPayload(snapshot),
+        discardResult,
       },
     };
   }
@@ -1782,7 +2070,15 @@ class MagpieMcpServer {
       }
       if (action === "merge") {
         const swarmId = await this.resolveSwarmId(args.swarmId);
-        return this.#mergeSwarmWorktrees(swarmId);
+        return this.#mergeSwarmWorktrees(swarmId, args);
+      }
+      if (action === "diff") {
+        const swarmId = await this.resolveSwarmId(args.swarmId);
+        return this.#previewSwarmWorktrees(swarmId, args);
+      }
+      if (action === "discard") {
+        const swarmId = await this.resolveSwarmId(args.swarmId);
+        return this.#discardSwarmWorktrees(swarmId, args);
       }
       throw new Error(`Unknown magpie_swarm_control action "${action}".`);
     }
@@ -1960,7 +2256,17 @@ class MagpieMcpServer {
 
     if (name === "magpie_ui_merge_worktrees") {
       const swarmId = this.#requireSwarmId(args.swarmId);
-      return this.#mergeSwarmWorktrees(swarmId);
+      return this.#mergeSwarmWorktrees(swarmId, args);
+    }
+
+    if (name === "magpie_ui_preview_worktree_diff") {
+      const swarmId = this.#requireSwarmId(args.swarmId);
+      return this.#previewSwarmWorktrees(swarmId, args);
+    }
+
+    if (name === "magpie_ui_discard_worktrees") {
+      const swarmId = this.#requireSwarmId(args.swarmId);
+      return this.#discardSwarmWorktrees(swarmId, args);
     }
 
     if (name === "magpie_ui_start_swarm") {
@@ -2087,6 +2393,7 @@ class MagpieMcpServer {
       const explicitAllowShell = assertOptionalBoolean(args.allowShell, "allowShell");
       const explicitAllowedCommands = assertOptionalCommandList(args.allowedCommands, "allowedCommands");
       const explicitDeniedCommands = assertOptionalCommandList(args.deniedCommands, "deniedCommands");
+      const validatedMaxBudgetUsd = assertOptionalMaxBudgetUsd(args.maxBudgetUsd, "maxBudgetUsd");
       const resolvedAllowWrite = explicitAllowWrite !== undefined ? explicitAllowWrite : isResume ? undefined : false;
       const resolvedAllowShell = explicitAllowShell !== undefined ? explicitAllowShell : isResume ? undefined : false;
       const trimmedVerifyCommand = typeof args.verifyCommand === "string" ? args.verifyCommand.trim() : "";
@@ -2116,6 +2423,7 @@ class MagpieMcpServer {
           deniedCommands: explicitDeniedCommands,
           verifyCommand: args.verifyCommand,
           maxSteps: args.maxSteps,
+          ...(validatedMaxBudgetUsd !== undefined ? { maxBudgetUsd: validatedMaxBudgetUsd } : {}),
           reasoningEffort: args.reasoningEffort,
           serviceTier: args.serviceTier,
           system: args.system,
@@ -2133,6 +2441,9 @@ class MagpieMcpServer {
           allowedCommands: res.allowedCommands || [],
           deniedCommands: res.deniedCommands || [],
           stepsExecuted: res.stepsExecuted,
+          exhaustedBudget: Boolean(res.exhaustedBudget),
+          maxBudgetUsd: res.maxBudgetUsd ?? null,
+          budgetWarning: res.budgetWarning ?? null,
           compactedToolOutputs: res.compactedToolOutputs || 0,
           filesRead: res.filesRead,
           filesModified: res.filesModified,
@@ -2537,6 +2848,7 @@ class MagpieMcpServer {
 }
 
 export {
+  formatAgentTaskMarkdown,
   formatSwarmSnapshotMarkdown,
   MAX_STRUCTURED_SNAPSHOT_BYTES,
   MagpieMcpServer,

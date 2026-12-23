@@ -1583,55 +1583,79 @@ export async function runSwarmUiKeyboardRegressionTest(htmlPath = DEFAULT_HTML_P
       "Pressing Escape after opening from Clone must restore focus to #btn-clone-swarm, not #btn-new-swarm",
     );
 
-    // Irreversible discard confirmation defaults focus to Cancel button & announces failure inside dialog
+    // Review & Merge Drawer opened via #btn-discard-worktrees: focus management, discard confirmation, error alert & Escape focus restore
+    const reviewDrawer = document.getElementById("worktree-review-drawer");
+    assert.ok(reviewDrawer, "Expected #worktree-review-drawer container in DOM");
     const discardBtn = document.getElementById("btn-discard-worktrees");
     assert.ok(discardBtn && !discardBtn.classList.contains("hidden"), "Expected visible #btn-discard-worktrees");
     discardBtn.focus();
     discardBtn.click();
+    await flushMicrotasks();
     assert.equal(
-      stopConfirmPanel.classList.contains("hidden"),
+      reviewDrawer.classList.contains("hidden"),
       false,
-      "Clicking #btn-discard-worktrees must open discard dialog",
+      "Clicking #btn-discard-worktrees must open #worktree-review-drawer",
     );
-    const discardCancelBtn = stopConfirmPanel.querySelector('[data-action="cancel-stop-confirm"]');
-    const discardConfirmBtn = stopConfirmPanel.querySelector('[data-action="confirm-discard-worktrees"]');
-    assert.ok(discardCancelBtn && discardConfirmBtn, "Expected discard confirm and cancel buttons");
-    assert.strictEqual(
-      document.activeElement,
-      discardCancelBtn,
-      "Irreversible discard confirmation dialog must default focus to the Cancel button",
+    assert.equal(
+      reviewDrawer.contains(document.activeElement),
+      true,
+      "Opening #worktree-review-drawer must move focus inside the drawer",
     );
+    assert.equal(
+      topbar.hasAttribute("inert"),
+      true,
+      "header.topbar must be inert while #worktree-review-drawer is open",
+    );
+
+    const requestDiscardBtn = reviewDrawer.querySelector('[data-action="review-request-discard"]');
+    assert.ok(requestDiscardBtn && !requestDiscardBtn.disabled, "Expected enabled review-request-discard button");
+    requestDiscardBtn.click();
+    const confirmDiscardInDrawer = reviewDrawer.querySelector('[data-action="review-confirm-discard"]');
+    assert.ok(confirmDiscardInDrawer, "Expected review-confirm-discard confirmation button inside drawer");
 
     nextToolCallResult = {
       isError: true,
       content: [{ type: "text", text: "无法清理工作树：目录被外部进程占用" }],
     };
-    discardConfirmBtn.click();
+    confirmDiscardInDrawer.click();
     await flushMicrotasks();
     await flushMicrotasks();
     assert.equal(
-      stopConfirmPanel.classList.contains("hidden"),
+      reviewDrawer.classList.contains("hidden"),
       false,
-      "Discard dialog must remain open on server error",
+      "Review drawer must remain open on discard server error",
     );
-    const discardErrAlert = stopConfirmPanel.querySelector('.confirm-error[role="alert"]');
+    const discardErrAlert = reviewDrawer.querySelector('.review-conflicts-box[role="alert"]');
     assert.ok(
       discardErrAlert?.textContent.includes("无法清理工作树：目录被外部进程占用"),
-      "Discard dialog must announce server rejection inside its own role='alert' container",
+      "Review drawer must announce server rejection inside its own role='alert' container",
     );
-    assert.equal(toastEl.hasAttribute("inert"), true, "#toast must remain inert while discard dialog shows error");
-    const discardCancelBtnAfterErr = stopConfirmPanel.querySelector('[data-action="cancel-stop-confirm"]');
-    assert.strictEqual(
-      document.activeElement,
-      discardCancelBtnAfterErr,
-      "After discard rejection re-enables buttons, focus must safely land on the Cancel button",
-    );
+    assert.equal(toastEl.hasAttribute("inert"), true, "#toast must remain inert while review drawer shows error");
     document.dispatchEvent(new MiniEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }));
-    assert.equal(stopConfirmPanel.classList.contains("hidden"), true);
+    assert.equal(reviewDrawer.classList.contains("hidden"), true);
     assert.strictEqual(
       document.activeElement,
       discardBtn,
-      "Pressing Escape in discard dialog must restore focus to #btn-discard-worktrees",
+      "Pressing Escape in review drawer must restore focus to #btn-discard-worktrees",
+    );
+
+    // Preserved-worktree file chip opens #worktree-review-drawer instead of aux pane
+    const wtFileChip = document.querySelector('.file-chip[data-action="review-worktree-file"]');
+    assert.ok(wtFileChip, "Expected preserved-worktree file chip to use data-action='review-worktree-file'");
+    wtFileChip.focus();
+    wtFileChip.click();
+    await flushMicrotasks();
+    assert.equal(
+      reviewDrawer.classList.contains("hidden"),
+      false,
+      "Clicking a preserved-worktree file chip must open #worktree-review-drawer",
+    );
+    document.dispatchEvent(new MiniEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }));
+    assert.equal(reviewDrawer.classList.contains("hidden"), true);
+    assert.strictEqual(
+      document.activeElement,
+      wtFileChip,
+      "Closing review drawer opened from a file chip must restore focus to that file chip",
     );
   } finally {
     for (const id of timers) clearTimeout(id);
@@ -3095,13 +3119,75 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
       "Failed swarm with preserved worktrees must show #btn-discard-worktrees",
     );
 
-    // 4a. Clicking merge when backend returns skipped merge (ok: false, conflicts: [], reason) shows warning toast, NOT conflict toast
-    nextToolResponses.set("magpie_ui_merge_worktrees", () => ({
+    const reviewDrawer2 = document.getElementById("worktree-review-drawer");
+    assert.ok(reviewDrawer2, "Expected #worktree-review-drawer in mixed swarm test");
+    nextToolResponses.set("magpie_ui_preview_worktree_diff", () => ({
       content: [],
       structuredContent: {
-        swarm: {
-          ...failedMixedSwarm,
-          worktreeMergeSummary: {
+        swarm: failedMixedSwarm,
+        diffPreview: {
+          ok: true,
+          conflicts: [],
+          totalFiles: 2,
+          truncated: false,
+          workers: [
+            {
+              name: "author",
+              status: "done",
+              diffStat: "src/auth.ts | 4 ++--\n1 file changed, 2 insertions(+), 2 deletions(-)",
+              conflicts: [],
+              files: [
+                {
+                  path: "src/auth.ts",
+                  status: "modified",
+                  binary: false,
+                  patch: "@@ -1,2 +1,2 @@\n-old\n+new",
+                  truncated: false,
+                  omitted: false,
+                  conflicts: [],
+                },
+              ],
+            },
+            {
+              name: "verifier",
+              status: "failed",
+              diffStat: "src/test.ts | 1 +",
+              conflicts: [],
+              files: [
+                {
+                  path: "src/test.ts",
+                  status: "added",
+                  binary: false,
+                  patch: "--- /dev/null\n+++ b/src/test.ts\n@@ -0,0 +1,1 @@\n+test",
+                  truncated: false,
+                  omitted: false,
+                  conflicts: [],
+                },
+              ],
+            },
+          ],
+        },
+      },
+    }));
+
+    // 4a. Clicking #btn-merge opens the Review & Merge Drawer with inline diff & checkboxes; confirming when backend returns skipped merge shows warning toast
+    nextToolResponses.set("magpie_ui_merge_worktrees", (args) => {
+      assert.deepEqual(args.workers, ["author"], "Selective merge should pass only checked done worker");
+      return {
+        content: [],
+        structuredContent: {
+          swarm: {
+            ...failedMixedSwarm,
+            worktreeMergeSummary: {
+              ok: false,
+              mergedWorkers: [],
+              conflicts: [],
+              filesApplied: [],
+              skippedWorkers: [{ name: "verifier", status: "failed" }],
+              reason: skippedReason,
+            },
+          },
+          mergeResult: {
             ok: false,
             mergedWorkers: [],
             conflicts: [],
@@ -3110,17 +3196,24 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
             reason: skippedReason,
           },
         },
-        mergeResult: {
-          ok: false,
-          mergedWorkers: [],
-          conflicts: [],
-          filesApplied: [],
-          skippedWorkers: [{ name: "verifier", status: "failed" }],
-          reason: skippedReason,
-        },
-      },
-    }));
+      };
+    });
     mergeBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(
+      reviewDrawer2.classList.contains("hidden"),
+      false,
+      "Clicking #btn-merge must open #worktree-review-drawer",
+    );
+    assert.ok(reviewDrawer2.textContent.includes("src/auth.ts"), "Review drawer must render worker files");
+    assert.ok(reviewDrawer2.textContent.includes("+new"), "Review drawer must render inline unified diff");
+    const reqMergeBtn = reviewDrawer2.querySelector('[data-action="review-request-merge"]');
+    assert.ok(reqMergeBtn && !reqMergeBtn.disabled, "Expected enabled review-request-merge button");
+    reqMergeBtn.click();
+    const confMergeBtn = reviewDrawer2.querySelector('[data-action="review-confirm-merge"]');
+    assert.ok(confMergeBtn, "Expected review-confirm-merge button");
+    confMergeBtn.click();
     await flushMicrotasks();
     await flushMicrotasks();
     assert.ok(toastEl.classList.contains("t-warning"), "Skipped merge toast must have warning variant");
@@ -3166,7 +3259,12 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
         mergeResult: partialMergeResult,
       },
     }));
-    mergeBtn.click();
+    const reqMergeBtn2 = reviewDrawer2.querySelector('[data-action="review-request-merge"]');
+    assert.ok(reqMergeBtn2 && !reqMergeBtn2.disabled, "Expected enabled review-request-merge button for partial merge");
+    reqMergeBtn2.click();
+    const confMergeBtn2 = reviewDrawer2.querySelector('[data-action="review-confirm-merge"]');
+    assert.ok(confMergeBtn2, "Expected review-confirm-merge button for partial merge");
+    confMergeBtn2.click();
     await flushMicrotasks();
     await flushMicrotasks();
 
@@ -3198,54 +3296,65 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
       "Discard button must stay visible for skipped worktrees",
     );
 
-    // 6. Clicking inline discard opens confirmation panel and confirming calls magpie_ui_stop_swarm(cleanupWorktrees: true) while preserving failed status
-    inlineDiscardBtn.click();
-    await flushMicrotasks();
-    assert.equal(
-      confirmPanel.classList.contains("hidden"),
-      false,
-      "Discard confirmation panel must open on failed swarm",
-    );
-    const confirmDiscardBtn = confirmPanel.querySelector('[data-action="confirm-discard-worktrees"]');
-    assert.ok(confirmDiscardBtn, "Expected confirm-discard-worktrees button inside confirm panel");
-    assert.equal(
-      confirmPanel.querySelector('[role="alertdialog"]')?.getAttribute("aria-modal"),
-      "true",
-      "Discard confirmation alertdialog must set aria-modal='true'",
-    );
-    assert.equal(
-      confirmPanel.contains(document.activeElement),
-      true,
-      "Opening discard confirmation via open-discard-confirm must move focus inside #stop-confirm-panel",
-    );
-    const cancelDiscardBtn = confirmPanel.querySelector('[data-action="cancel-stop-confirm"]');
-    assert.ok(cancelDiscardBtn, "Expected cancel button in discard confirmation dialog");
-    cancelDiscardBtn.click();
-    assert.equal(confirmPanel.classList.contains("hidden"), true, "Canceling discard confirm must hide panel");
-    assert.equal(
-      document.querySelector("header.topbar")?.hasAttribute("inert"),
-      false,
-      "Canceling discard confirm must clear inert on header.topbar",
-    );
-    assert.strictEqual(
-      document.activeElement,
-      document.querySelector('[data-action="open-discard-confirm"]'),
-      "Canceling discard confirm must restore focus to open-discard-confirm trigger",
-    );
-    // Reopen via #btn-discard-worktrees and confirm cleanup
+    // Close drawer first before testing inline discard and #btn-discard-worktrees
+    if (!reviewDrawer2.classList.contains("hidden")) {
+      document.dispatchEvent(new MiniEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }));
+    }
+
+    // 6. Clicking #btn-discard-worktrees opens Review & Merge Drawer and confirming calls magpie_ui_discard_worktrees while preserving failed status
+    nextToolResponses.set("magpie_ui_preview_worktree_diff", () => ({
+      content: [],
+      structuredContent: {
+        swarm: partiallyMergedSwarm,
+        diffPreview: {
+          ok: true,
+          conflicts: [],
+          totalFiles: 1,
+          truncated: false,
+          workers: [
+            {
+              name: "verifier",
+              status: "failed",
+              diffStat: "src/test.ts | 1 +",
+              conflicts: [],
+              files: [
+                {
+                  path: "src/test.ts",
+                  status: "added",
+                  binary: false,
+                  patch: "--- /dev/null\n+++ b/src/test.ts\n@@ -0,0 +1,1 @@\n+test",
+                  truncated: false,
+                  omitted: false,
+                  conflicts: [],
+                },
+              ],
+            },
+          ],
+        },
+      },
+    }));
     discardBtn.focus();
     discardBtn.click();
+    await flushMicrotasks();
     assert.equal(
-      confirmPanel.contains(document.activeElement),
-      true,
-      "Opening discard confirmation via #btn-discard-worktrees must focus inside dialog",
+      reviewDrawer2.classList.contains("hidden"),
+      false,
+      "Clicking #btn-discard-worktrees must open #worktree-review-drawer",
     );
-    const confirmDiscardBtn2 = confirmPanel.querySelector('[data-action="confirm-discard-worktrees"]');
-    assert.ok(confirmDiscardBtn2, "Expected confirm-discard-worktrees button after reopening");
+    assert.equal(
+      reviewDrawer2.contains(document.activeElement),
+      true,
+      "Opening #worktree-review-drawer via #btn-discard-worktrees must focus inside dialog",
+    );
+    const reqDiscardBtn2 = reviewDrawer2.querySelector('[data-action="review-request-discard"]');
+    assert.ok(reqDiscardBtn2 && !reqDiscardBtn2.disabled, "Expected review-request-discard button");
+    reqDiscardBtn2.click();
+    const confirmDiscardBtn2 = reviewDrawer2.querySelector('[data-action="review-confirm-discard"]');
+    assert.ok(confirmDiscardBtn2, "Expected review-confirm-discard button after requesting discard");
 
-    nextToolResponses.set("magpie_ui_stop_swarm", (args) => {
+    nextToolResponses.set("magpie_ui_discard_worktrees", (args) => {
       assert.equal(args.swarmId, "sw_failed_mixed");
-      assert.equal(args.cleanupWorktrees, true);
+      assert.deepEqual(args.workers, ["verifier"]);
       return {
         content: [],
         structuredContent: {
@@ -3255,6 +3364,13 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
             worktreesCleanedUp: true,
             worktreeCleanupErrors: [],
             workers: partiallyMergedSwarm.workers.map((w) => ({ ...w, worktreePath: null })),
+          },
+          discardResult: {
+            ok: true,
+            discardedWorkers: ["verifier"],
+            remainingWorkers: [],
+            removed: ["/tmp/wt/verifier"],
+            errors: [],
           },
         },
       };
@@ -3286,6 +3402,103 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
     assert.ok(
       toastEl.textContent.includes("已丢弃并清理临时隔离工作树"),
       "Discard toast on failed swarm must report worktree discard rather than stopping swarm",
+    );
+
+    // Mixed pricing (one priced worker + one unpriced worker with token counts, numeric partial total, missingUsageCalls=0)
+    // must still flag missing pricing in telemetry, budget warning banner, and worker metrics even if budgetWarning is omitted.
+    pushSwarmSnapshot({
+      swarmId: "sw_mixed_pricing",
+      title: "Mixed Pricing UI Check",
+      status: "completed",
+      revision: 1,
+      workspaceRoot: "/tmp/magpie-mixed-pricing",
+      createdAt: "2026-03-01T00:00:00.000Z",
+      updatedAt: "2026-03-01T00:01:00.000Z",
+      wallTimeMs: 60000,
+      maxBudgetUsd: 1.0,
+      estimatedCostUsd: 0.5,
+      budgetExceeded: false,
+      budgetStopReason: null,
+      budgetWarning: null,
+      usage: {
+        promptTokens: 70000,
+        completionTokens: 5000,
+        totalTokens: 75000,
+        estimatedCostUsd: 0.5,
+        reportedUsageCalls: 2,
+        missingUsageCalls: 0,
+        unpricedCalls: 1,
+      },
+      board: [],
+      workers: [
+        {
+          name: "priced",
+          role: "researcher",
+          model: "codex/gpt-6.2-priced",
+          phase: 0,
+          status: "done",
+          stepsExecuted: 1,
+          wakeups: 1,
+          tokens: {
+            prompt: 50000,
+            completion: 0,
+            total: 50000,
+            estimatedCostUsd: 0.5,
+            reportedUsageCalls: 1,
+            missingUsageCalls: 0,
+            unpricedCalls: 0,
+          },
+          lastSummary: "Priced worker done",
+          filesRead: [],
+          filesModified: [],
+        },
+        {
+          name: "unpriced",
+          role: "researcher",
+          model: "codex/gpt-6.2-unpriced",
+          phase: 0,
+          status: "done",
+          stepsExecuted: 1,
+          wakeups: 1,
+          tokens: {
+            prompt: 20000,
+            completion: 5000,
+            total: 25000,
+            estimatedCostUsd: null,
+            reportedUsageCalls: 1,
+            missingUsageCalls: 0,
+            unpricedCalls: 1,
+          },
+          lastSummary: "Unpriced worker done",
+          filesRead: [],
+          filesModified: [],
+        },
+      ],
+    });
+    await flushMicrotasks();
+
+    const mixedCostTelemetry = telemetryEl.querySelector('[data-telemetry="cost"]');
+    assert.ok(mixedCostTelemetry, "Expected cost telemetry item for mixed-pricing swarm");
+    assert.ok(
+      mixedCostTelemetry.textContent.includes("$0.50+（部分计价）") && mixedCostTelemetry.textContent.includes("$1.00"),
+      `Expected partial-pricing telemetry text, got: ${mixedCostTelemetry.textContent}`,
+    );
+    const politeAlertsEl = document.getElementById("alerts-polite");
+    assert.ok(
+      politeAlertsEl?.textContent.includes("预算提示") && politeAlertsEl.textContent.includes("@unpriced"),
+      `Expected budget warning banner flagging @unpriced, got: ${politeAlertsEl?.textContent}`,
+    );
+    const unpricedCard = document
+      .querySelectorAll(".worker-card")
+      .find((c) => c.getAttribute("data-worker") === "unpriced");
+    assert.ok(unpricedCard, "Expected worker card for @unpriced");
+    const unpricedMetric = unpricedCard
+      .querySelectorAll("span")
+      .find((el) => el.getAttribute("data-metric") === "cost");
+    assert.equal(
+      unpricedMetric?.textContent,
+      "费用:未计价",
+      `Expected unpriced worker card to show 费用:未计价, got: ${unpricedMetric?.textContent}`,
     );
   } finally {
     for (const id of timers) clearTimeout(id);

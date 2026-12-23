@@ -35,6 +35,18 @@ function parsePositiveInt(raw, flagName) {
   return value;
 }
 
+function parsePositiveNumber(raw, flagName) {
+  const trimmed = String(raw ?? "").trim();
+  if (!trimmed || !/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) {
+    throw new CliUsageError(`Invalid value for ${flagName}: "${raw}". Expected a positive USD number (e.g. 1.5).`);
+  }
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value <= 0) {
+    throw new CliUsageError(`Invalid value for ${flagName}: "${raw}". Expected a positive USD number (> 0).`);
+  }
+  return value;
+}
+
 export const GLOBAL_OPTIONS = [
   {
     name: "json",
@@ -280,6 +292,13 @@ export const CLI_COMMANDS = [
         placeholder: "<n>",
         validate: (v) => parsePositiveInt(v, "--max-steps"),
         description: "Maximum tool-calling steps per turn (positive integer).",
+      },
+      {
+        name: "max-budget-usd",
+        type: "string",
+        placeholder: "<usd>",
+        validate: (v) => parsePositiveNumber(v, "--max-budget-usd"),
+        description: "Hard USD spend cap for this agent run (positive number).",
       },
       {
         name: "effort",
@@ -897,6 +916,7 @@ async function resolveToolInvocation(parsed) {
         deniedCommands: opts["deny-cmd"],
         verifyCommand: opts.verify,
         maxSteps: opts["max-steps"],
+        maxBudgetUsd: opts["max-budget-usd"],
         reasoningEffort: opts.effort,
         serviceTier: opts.tier,
         task: taskText,

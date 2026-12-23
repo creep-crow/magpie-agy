@@ -1132,7 +1132,9 @@ test("mergeMagpieSwarmWorktrees clears worktreePath on cleanly merged workers an
       "utf8",
     );
 
-    const { snapshot: mergedSnap, mergeResult } = await mergeMagpieSwarmWorktrees(failedSwarmId, env);
+    const { snapshot: mergedSnap, mergeResult } = await mergeMagpieSwarmWorktrees(failedSwarmId, env, {
+      allowPartialFinalize: true,
+    });
     assert.equal(mergeResult.ok, true);
     assert.deepEqual(mergeResult.mergedWorkers, ["good"]);
     assert.equal(mergeResult.skippedWorkers.length, 1);

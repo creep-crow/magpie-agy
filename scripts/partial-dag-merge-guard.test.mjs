@@ -1,0 +1,509 @@
+import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import http from "node:http";
+import os from "node:os";
+import path from "node:path";
+import test from "node:test";
+import { MagpieMcpServer } from "./mcp-server.mjs";
+import {
+  getMagpieSwarmSnapshot,
+  mergeMagpieSwarmWorktrees,
+  retryFailedWorkers,
+  startMagpieSwarm,
+  stopMagpieSwarm,
+} from "./swarm-engine.mjs";
+
+function runGitSync(args, cwd) {
+  return execFileSync("git", args, {
+    cwd,
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "pipe"],
+  }).trim();
+}
+
+async function initTempGitRepo(prefix) {
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), prefix));
+  const repoDir = path.join(tmpRoot, "repo");
+  const dataDir = path.join(tmpRoot, "data");
+  await fsp.mkdir(repoDir, { recursive: true });
+  await fsp.mkdir(dataDir, { recursive: true });
+  runGitSync(["init"], repoDir);
+  runGitSync(["config", "user.email", "test@example.com"], repoDir);
+  runGitSync(["config", "user.name", "Test User"], repoDir);
+  await fsp.writeFile(path.join(repoDir, "README.md"), "# dag-partial-merge\n", "utf8");
+  runGitSync(["add", "."], repoDir);
+  runGitSync(["commit", "-m", "initial"], repoDir);
+  return { tmpRoot, repoDir, dataDir };
+}
+
+async function startScriptedMockGateway(handler) {
+  const workerTurns = new Map();
+  const server = http.createServer(async (req, res) => {
+    if (req.url === "/v1/models") {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "mock/test-model",
+              owned_by: "mock",
+              tool_call: true,
+              reasoning: false,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    let raw = "";
+    for await (const chunk of req) raw += chunk.toString("utf8");
+    const body = raw ? JSON.parse(raw) : {};
+    const messages = Array.isArray(body.messages) ? body.messages : [];
+    const sysMsg = messages.find((m) => m.role === "system")?.content || "";
+    const match = /You are worker @([^\s,.\n]+)/.exec(String(sysMsg));
+    const workerName = match ? match[1] : "unknown";
+    const turn = workerTurns.get(workerName) || 0;
+    workerTurns.set(workerName, turn + 1);
+
+    const outcome = await handler({ workerName, turn, body, messages });
+    if (outcome?.status && outcome.status >= 400) {
+      res.writeHead(outcome.status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(outcome.body || { error: { message: "mock error" } }));
+      return;
+    }
+
+    const msg = {
+      role: "assistant",
+      content: outcome?.content ?? "",
+      ...(Array.isArray(outcome?.toolCalls) && outcome.toolCalls.length > 0 ? { tool_calls: outcome.toolCalls } : {}),
+    };
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        id: `chatcmpl-${workerName}-${turn}`,
+        object: "chat.completion",
+        choices: [
+          {
+            index: 0,
+            message: msg,
+            finish_reason: msg.tool_calls ? "tool_calls" : "stop",
+          },
+        ],
+        usage: { prompt_tokens: 10, completion_tokens: 5, total_tokens: 15 },
+      }),
+    );
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    close: () => new Promise((resolve) => server.close(resolve)),
+  };
+}
+
+async function waitForSwarmTerminal(swarmId, env, timeoutMs = 15_000) {
+  const deadline = Date.now() + timeoutMs;
+  let lastSnap = null;
+  while (Date.now() < deadline) {
+    lastSnap = await getMagpieSwarmSnapshot(swarmId, env);
+    if (lastSnap && (lastSnap.status === "completed" || lastSnap.status === "failed" || lastSnap.status === "stopped")) {
+      return lastSnap;
+    }
+    await new Promise((r) => setTimeout(r, 40));
+  }
+  throw new Error(`Timed out waiting for swarm ${swarmId}; last status=${lastSnap?.status}`);
+}
+
+function createFourWorkerDagHandler(state) {
+  return ({ workerName, turn, messages }) => {
+    if (workerName === "A") {
+      if (turn === 0) {
+        return {
+          toolCalls: [
+            {
+              id: "call_a_write",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({ path: "a.txt", content: "from-A\n" }),
+              },
+            },
+          ],
+        };
+      }
+      return {
+        toolCalls: [
+          {
+            id: "call_a_done",
+            type: "function",
+            function: {
+              name: "finish_task",
+              arguments: JSON.stringify({ summary: "Wrote a.txt" }),
+            },
+          },
+        ],
+      };
+    }
+
+    if (workerName === "B") {
+      if (turn === 0) {
+        return {
+          toolCalls: [
+            {
+              id: "call_b_write",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({ path: "b.txt", content: "from-B\n" }),
+              },
+            },
+          ],
+        };
+      }
+      return {
+        toolCalls: [
+          {
+            id: "call_b_done",
+            type: "function",
+            function: {
+              name: "finish_task",
+              arguments: JSON.stringify({ summary: "Wrote b.txt" }),
+            },
+          },
+        ],
+      };
+    }
+
+    if (workerName === "C") {
+      if (state.failC) {
+        return {
+          status: 500,
+          body: { error: { message: "Simulated transient failure in C" } },
+        };
+      }
+      if (!state.cWrote) {
+        state.cWrote = true;
+        return {
+          toolCalls: [
+            {
+              id: "call_c_write",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({ path: "c.txt", content: "from-C\n" }),
+              },
+            },
+          ],
+        };
+      }
+      return {
+        toolCalls: [
+          {
+            id: "call_c_done",
+            type: "function",
+            function: {
+              name: "finish_task",
+              arguments: JSON.stringify({ summary: "Wrote c.txt" }),
+            },
+          },
+        ],
+      };
+    }
+
+    if (workerName === "D") {
+      // Read upstream files b.txt and c.txt to prove staging preserved both upstream branches
+      if (turn === 0) {
+        return {
+          toolCalls: [
+            {
+              id: "call_d_read_b",
+              type: "function",
+              function: {
+                name: "read_file",
+                arguments: JSON.stringify({ path: "b.txt" }),
+              },
+            },
+            {
+              id: "call_d_read_c",
+              type: "function",
+              function: {
+                name: "read_file",
+                arguments: JSON.stringify({ path: "c.txt" }),
+              },
+            },
+          ],
+        };
+      }
+      if (turn === 1) {
+        const toolResults = messages.filter((m) => m.role === "tool").map((m) => String(m.content || ""));
+        state.dReadOutputs = toolResults;
+        const combined = `from-D|sawB=${toolResults.some((t) => t.includes("from-B"))}|sawC=${toolResults.some((t) => t.includes("from-C"))}\n`;
+        return {
+          toolCalls: [
+            {
+              id: "call_d_write",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({ path: "d.txt", content: combined }),
+              },
+            },
+          ],
+        };
+      }
+      return {
+        toolCalls: [
+          {
+            id: "call_d_done",
+            type: "function",
+            function: {
+              name: "finish_task",
+              arguments: JSON.stringify({ summary: "Verified b.txt & c.txt and wrote d.txt" }),
+            },
+          },
+        ],
+      };
+    }
+
+    return { content: "done" };
+  };
+}
+
+test("refuses partial DAG merge while retryable workers remain, then retry stages b.txt & c.txt into D and auto-merges cleanly", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-partial-dag-guard-retry-");
+  const state = { failC: true, cWrote: false, dReadOutputs: [] };
+  const gateway = await startScriptedMockGateway(createFourWorkerDagHandler(state));
+
+  try {
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key",
+    };
+
+    const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
+      {
+        title: "4-Worker DAG Partial Merge Guard + Auto-Merge",
+        workspaceRoot: repoDir,
+        model: "mock/test-model",
+        endpoint: "chat",
+        allowWrite: true,
+        isolatedWorktree: true,
+        autoMergeWorktrees: true,
+        inheritWorkspaceRules: false,
+        background: false,
+        workers: [
+          { name: "A", task: "Create a.txt", isolatedWorktree: true },
+          { name: "B", task: "Create b.txt", dependsOn: ["A"], isolatedWorktree: true },
+          { name: "C", task: "Create c.txt", isolatedWorktree: true },
+          { name: "D", task: "Verify b.txt and c.txt, then create d.txt", dependsOn: ["B", "C"], isolatedWorktree: true },
+        ],
+      },
+      env,
+    );
+
+    assert.equal(failedSnap.status, "failed");
+    assert.equal(failedSnap.canRetryLive, true);
+    assert.equal(failedSnap.partialMergeFinalized, false);
+
+    const wA = failedSnap.workers.find((w) => w.name === "A");
+    const wB = failedSnap.workers.find((w) => w.name === "B");
+    const wC = failedSnap.workers.find((w) => w.name === "C");
+    const wD = failedSnap.workers.find((w) => w.name === "D");
+    assert.equal(wA?.status, "done");
+    assert.equal(wB?.status, "done");
+    assert.equal(wC?.status, "failed");
+    assert.equal(wD?.status, "failed");
+    assert.ok(wA?.worktreePath && fs.existsSync(wA.worktreePath));
+    assert.ok(wB?.worktreePath && fs.existsSync(wB.worktreePath));
+
+    // Attempt partial merge without allowPartialFinalize: must refuse cleanly without touching repo or worktrees
+    const refused = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(refused.mergeResult.ok, false);
+    assert.equal(refused.mergeResult.partialMergeBlocked, true);
+    assert.deepEqual(refused.mergeResult.mergedWorkers, []);
+    assert.deepEqual(refused.mergeResult.filesApplied, []);
+    assert.deepEqual(refused.mergeResult.conflicts, []);
+    assert.match(refused.mergeResult.reason, /@C \(failed\)/);
+    assert.match(refused.mergeResult.reason, /@D \(failed\)/);
+    assert.match(refused.mergeResult.reason, /retryFailedWorkers/i);
+    assert.match(refused.mergeResult.reason, /allowPartialFinalize/i);
+    assert.deepEqual(
+      refused.mergeResult.incompleteWorkers.map((w) => w.name).sort(),
+      ["C", "D"],
+    );
+
+    // Main repo and upstream worktrees must remain completely untouched, and worktreeMergeSummary must stay null
+    assert.equal(refused.snapshot.worktreeMergeSummary, null);
+    assert.equal(refused.snapshot.partialMergeFinalized, false);
+    assert.equal(refused.snapshot.canRetryLive, true);
+    assert.equal(fs.existsSync(path.join(repoDir, "a.txt")), false);
+    assert.equal(fs.existsSync(path.join(repoDir, "b.txt")), false);
+    assert.equal(fs.existsSync(wA.worktreePath), true);
+    assert.equal(fs.existsSync(wB.worktreePath), true);
+
+    // Now allow C to succeed and retry failed workers
+    state.failC = false;
+    await retryFailedWorkers(swarmId, {}, env);
+    const completedSnap = await waitForSwarmTerminal(swarmId, env);
+
+    assert.equal(completedSnap.status, "completed");
+    assert.equal(completedSnap.worktreeMergeSummary?.ok, true, "autoMergeWorktrees must run after refused partial merge + retry");
+    assert.deepEqual([...(completedSnap.worktreeMergeSummary?.mergedWorkers || [])].sort(), ["A", "B", "C", "D"]);
+    assert.deepEqual(completedSnap.worktreeMergeSummary?.conflicts || [], []);
+    assert.equal(completedSnap.worktreesCleanedUp, true);
+
+    // Verify D saw both b.txt and c.txt staged into its worktree, and all 4 files landed cleanly in repoDir
+    assert.equal(await fsp.readFile(path.join(repoDir, "a.txt"), "utf8"), "from-A\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "b.txt"), "utf8"), "from-B\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "c.txt"), "utf8"), "from-C\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "d.txt"), "utf8"), "from-D|sawB=true|sawC=true\n");
+    assert.equal(fs.existsSync(wA.worktreePath), false);
+    assert.equal(fs.existsSync(wB.worktreePath), false);
+  } finally {
+    await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("explicit allowPartialFinalize merges completed workers, persists partialMergeFinalized, and rejects retryFailedWorkers", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-partial-dag-finalize-");
+  const state = { failC: true, cWrote: false, dReadOutputs: [] };
+  const gateway = await startScriptedMockGateway(createFourWorkerDagHandler(state));
+
+  try {
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key",
+    };
+
+    const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
+      {
+        title: "4-Worker DAG Explicit Partial Finalize",
+        workspaceRoot: repoDir,
+        model: "mock/test-model",
+        endpoint: "chat",
+        allowWrite: true,
+        isolatedWorktree: true,
+        autoMergeWorktrees: false,
+        inheritWorkspaceRules: false,
+        background: false,
+        workers: [
+          { name: "A", task: "Create a.txt", isolatedWorktree: true },
+          { name: "B", task: "Create b.txt", dependsOn: ["A"], isolatedWorktree: true },
+          { name: "C", task: "Create c.txt", isolatedWorktree: true },
+          { name: "D", task: "Verify b.txt and c.txt, then create d.txt", dependsOn: ["B", "C"], isolatedWorktree: true },
+        ],
+      },
+      env,
+    );
+
+    assert.equal(failedSnap.status, "failed");
+    const wA = failedSnap.workers.find((w) => w.name === "A");
+    const wB = failedSnap.workers.find((w) => w.name === "B");
+    assert.ok(wA?.worktreePath && fs.existsSync(wA.worktreePath));
+    assert.ok(wB?.worktreePath && fs.existsSync(wB.worktreePath));
+
+    // Explicitly finalize partial merge
+    const { snapshot: finalizedSnap, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, env, {
+      allowPartialFinalize: true,
+    });
+    assert.equal(mergeResult.ok, true);
+    assert.equal(mergeResult.partialMergeFinalized, true);
+    assert.deepEqual([...mergeResult.mergedWorkers].sort(), ["A", "B"]);
+    assert.deepEqual([...mergeResult.filesApplied].sort(), ["a.txt", "b.txt"]);
+    assert.equal(finalizedSnap.partialMergeFinalized, true);
+    assert.equal(finalizedSnap.canRetryLive, false);
+
+    // Merged worktrees A and B are cleaned up and their files applied to repoDir
+    assert.equal(await fsp.readFile(path.join(repoDir, "a.txt"), "utf8"), "from-A\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "b.txt"), "utf8"), "from-B\n");
+    assert.equal(fs.existsSync(wA.worktreePath), false);
+    assert.equal(fs.existsSync(wB.worktreePath), false);
+
+    // Verify partialMergeFinalized is persisted on disk
+    const diskRaw = JSON.parse(await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8"));
+    assert.equal(diskRaw.partialMergeFinalized, true);
+
+    // Retrying after a finalized partial merge must throw a clear error
+    state.failC = false;
+    await assert.rejects(
+      () => retryFailedWorkers(swarmId, {}, env),
+      /finalized partial merge already merged and cleaned up upstream worktrees/i,
+    );
+
+    // stopMagpieSwarm cleanup remains compatible and preserves failed status
+    const stoppedSnap = await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: true });
+    assert.equal(stoppedSnap.status, "failed");
+    assert.equal(stoppedSnap.worktreesCleanedUp, true);
+  } finally {
+    await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("MCP magpie_swarm_control merge exposes partial merge block and forwards allowPartialFinalize", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-partial-dag-mcp-");
+  const state = { failC: true, cWrote: false, dReadOutputs: [] };
+  const gateway = await startScriptedMockGateway(createFourWorkerDagHandler(state));
+  const prevPluginData = process.env.PLUGIN_DATA;
+
+  try {
+    process.env.PLUGIN_DATA = dataDir;
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key",
+    };
+
+    const { swarmId } = await startMagpieSwarm(
+      {
+        title: "MCP Partial Finalize Test",
+        workspaceRoot: repoDir,
+        model: "mock/test-model",
+        endpoint: "chat",
+        allowWrite: true,
+        isolatedWorktree: true,
+        autoMergeWorktrees: false,
+        inheritWorkspaceRules: false,
+        background: false,
+        workers: [
+          { name: "A", task: "Create a.txt", isolatedWorktree: true },
+          { name: "C", task: "Create c.txt", isolatedWorktree: true },
+        ],
+      },
+      env,
+    );
+
+    const server = new MagpieMcpServer();
+    const blockedRes = await server.handleToolCall("magpie_swarm_control", {
+      action: "merge",
+      swarmId,
+    });
+    assert.equal(blockedRes.structuredContent?.mergeResult?.ok, false);
+    assert.equal(blockedRes.structuredContent?.mergeResult?.partialMergeBlocked, true);
+    assert.match(blockedRes.text, /Partial merge blocked/i);
+    assert.match(blockedRes.text, /allowPartialFinalize/i);
+
+    const finalizedRes = await server.handleToolCall("magpie_ui_merge_worktrees", {
+      swarmId,
+      allowPartialFinalize: true,
+    });
+    assert.equal(finalizedRes.structuredContent?.mergeResult?.ok, true);
+    assert.equal(finalizedRes.structuredContent?.swarm?.partialMergeFinalized, true);
+    assert.equal(await fsp.readFile(path.join(repoDir, "a.txt"), "utf8"), "from-A\n");
+  } finally {
+    if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
+    else process.env.PLUGIN_DATA = prevPluginData;
+    await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});

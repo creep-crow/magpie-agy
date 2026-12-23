@@ -1935,6 +1935,29 @@ async function drainActiveWorkers(runtime, timeoutMs) {
   };
 }
 
+function invalidateWorkerWorktreeRuntime(w, { discarded = false, clearHistory = false } = {}) {
+  if (!w) return;
+  w.worktreePath = null;
+  w.branch = null;
+  w.baseCommit = null;
+  w.mainBaseCommit = null;
+  w.snapshotCommit = null;
+  if ("actor" in w) {
+    w.actor = null;
+  }
+  if (discarded) {
+    w.worktreeDiscarded = true;
+    w.worktreeMerged = false;
+  } else {
+    w.worktreeDiscarded = false;
+  }
+  if (clearHistory) {
+    w.worktreeMerged = false;
+    w.diffStat = "";
+    w.filesModified = [];
+  }
+}
+
 async function executeWorkerJob(runtime, worker, reason) {
   if (isSwarmStopped(runtime)) {
     if (worker.status === "pending" || worker.status === "working" || worker.status === "waiting") {
@@ -1942,6 +1965,14 @@ async function executeWorkerJob(runtime, worker, reason) {
     }
     schedulePersist(runtime);
     return;
+  }
+
+  if (
+    worker.isolatedWorktree &&
+    worker.actor !== null &&
+    (!worker.worktreePath || !fs.existsSync(worker.worktreePath))
+  ) {
+    invalidateWorkerWorktreeRuntime(worker, { discarded: false, clearHistory: true });
   }
 
   const isWakeup = reason === "wakeup" && worker.actor !== null;
@@ -2017,6 +2048,13 @@ async function executeWorkerJob(runtime, worker, reason) {
           worker.baseCommit = wt.baseCommit;
           worker.mainBaseCommit = wt.mainBaseCommit || wt.baseCommit;
           worker.snapshotCommit = wt.baseCommit;
+          worker.worktreeDiscarded = false;
+          worker.worktreeMerged = false;
+          if (Array.isArray(runtime.mergedWorktreeWorkers)) {
+            runtime.mergedWorktreeWorkers = runtime.mergedWorktreeWorkers.filter((n) => n !== worker.name);
+          }
+          runtime.worktreesCleanedUp = false;
+          runtime.worktreeCleanupErrors = [];
           effectiveWorkspace = wt.effectiveWorkdir || wt.worktreePath;
 
           if (isSwarmStopped(runtime)) {
@@ -2659,6 +2697,9 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, option
       const absWt = w.worktreePath ? path.resolve(w.worktreePath) : "";
       if (!absWt || removedSet.has(absWt) || !fs.existsSync(absWt)) {
         w.worktreePath = null;
+        if ("actor" in w) {
+          w.actor = null;
+        }
       }
     }
     const anyRemaining = allWorkers.some((w) => w?.isolatedWorktree && w.worktreePath);
@@ -3621,12 +3662,9 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
         worktreePath: w.worktreePath,
         branch: w.branch || getWorkerWorktreeBranch(live.swarmId, w.name),
       });
-      w.worktreePath = null;
-      w.branch = null;
-      w.baseCommit = null;
-      w.mainBaseCommit = null;
-      w.snapshotCommit = null;
-      w.actor = null;
+      invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
+    } else if (w.isolatedWorktree) {
+      invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
     }
   }
   if (staleDownstreamWorktrees.length > 0) {
@@ -3644,6 +3682,9 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
     w.verifyResult = null;
     w.failedByUpstreamCascade = false;
     w.waitingOnPeer = null;
+    if (w.isolatedWorktree && (!w.worktreePath || !fs.existsSync(w.worktreePath))) {
+      invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
+    }
     if (w.actor !== null) {
       if (w.actor.tracker) {
         w.actor.tracker.verifyResult = null;
@@ -4206,8 +4247,7 @@ export async function discardMagpieSwarmWorktrees(swarmId, env = process.env, op
   for (const w of targetWorkers) {
     const absWt = path.resolve(w.worktreePath);
     if (removedSet.has(absWt) || !fs.existsSync(absWt)) {
-      w.worktreePath = null;
-      w.worktreeDiscarded = true;
+      invalidateWorkerWorktreeRuntime(w, { discarded: true });
       discardedWorkers.push(w.name);
     } else {
       failedWorkers.push(w);

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
@@ -10,7 +11,10 @@ import {
   discardMagpieSwarmWorktrees,
   getMagpieSwarmSnapshot,
   mergeMagpieSwarmWorktrees,
+  postToMagpieSwarm,
   previewMagpieSwarmWorktrees,
+  retryFailedWorkers,
+  startMagpieSwarm,
 } from "./swarm-engine.mjs";
 import { createWorkerWorktree, getWorktreeSummary, previewSwarmWorktrees } from "./worktree-manager.mjs";
 
@@ -971,6 +975,381 @@ test("discarded or missing DAG ancestor blocks dependent worker in filtered and 
     assert.equal(depMerged.ok, true);
     assert.equal(fs.existsSync(path.join(repoDir, "dep.js")), true);
   } finally {
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+const LIVE_TEST_MODEL_ID = "openai/mock-worktree-retry-model";
+
+async function waitForSwarmStatus(swarmId, env, targetStatuses, timeoutMs = 15_000) {
+  const targets = new Set(Array.isArray(targetStatuses) ? targetStatuses : [targetStatuses]);
+  const deadline = Date.now() + timeoutMs;
+  let lastSnap = null;
+  while (Date.now() < deadline) {
+    lastSnap = await getMagpieSwarmSnapshot(swarmId, env);
+    if (lastSnap && targets.has(lastSnap.status)) {
+      return lastSnap;
+    }
+    await new Promise((r) => setTimeout(r, 30));
+  }
+  throw new Error(
+    `Timed out waiting for swarm "${swarmId}" status in [${Array.from(targets).join(", ")}] (last=${lastSnap?.status || "null"})`,
+  );
+}
+
+function extractLiveWorkerName(body) {
+  const texts = [];
+  if (typeof body?.instructions === "string") texts.push(body.instructions);
+  if (Array.isArray(body?.messages)) {
+    for (const m of body.messages) {
+      if (typeof m?.content === "string") texts.push(m.content);
+    }
+  }
+  const combined = texts.join("\n");
+  const match = combined.match(/You are worker @([a-zA-Z0-9._-]+)/);
+  return match ? match[1] : "unknown";
+}
+
+async function createLiveMockGateway(onCompletion) {
+  const callsByWorker = new Map();
+  const server = http.createServer((req, res) => {
+    if (req.url?.includes("/v1/models")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: LIVE_TEST_MODEL_ID,
+              owned_by: "openai",
+              display_name: "Mock Worktree Retry Model",
+              tool_call: true,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    let raw = "";
+    req.setEncoding("utf8");
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", async () => {
+      let body = {};
+      try {
+        body = raw ? JSON.parse(raw) : {};
+      } catch {
+        body = {};
+      }
+      const workerName = extractLiveWorkerName(body);
+      const callNumber = (callsByWorker.get(workerName) || 0) + 1;
+      callsByWorker.set(workerName, callNumber);
+      try {
+        const outcome = await onCompletion({ workerName, callNumber, body });
+        if (outcome?.statusCode && outcome.statusCode >= 400) {
+          res.writeHead(outcome.statusCode, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: { message: outcome.errorMessage || "Simulated failure" } }));
+          return;
+        }
+        const message = outcome?.toolCalls
+          ? { role: "assistant", content: outcome.content || "", tool_calls: outcome.toolCalls }
+          : { role: "assistant", content: typeof outcome === "string" ? outcome : outcome?.content || "Done." };
+        const finishReason = outcome?.toolCalls ? "tool_calls" : "stop";
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [{ message, finish_reason: finishReason }],
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }),
+        );
+      } catch (err) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: err instanceof Error ? err.message : String(err) } }));
+      }
+    });
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    getCalls: (name) => callsByWorker.get(name) || 0,
+    close: () =>
+      new Promise((resolve) => {
+        server.close(resolve);
+        server.closeAllConnections?.();
+      }),
+  };
+}
+
+test("live swarm: discarding a failed isolated worker worktree invalidates stale actor and retry provisions a fresh isolated workspace", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-live-discard-retry-");
+  const env = { ...process.env, PLUGIN_DATA: dataDir, MAGPIE_BRIDGE_DATA_DIR: dataDir };
+  let worktreeCreateCount = 0;
+
+  const gateway = await createLiveMockGateway(({ workerName, callNumber }) => {
+    if (workerName === "flaky") {
+      // Attempt 1: write a draft file inside the isolated worktree, then fail on step 2
+      if (callNumber === 1) {
+        return {
+          toolCalls: [
+            {
+              id: "call_draft_1",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({ path: "draft.txt", content: "discarded draft\n" }),
+              },
+            },
+          ],
+        };
+      }
+      if (callNumber === 2) {
+        return { statusCode: 500, errorMessage: "Simulated gateway failure after worktree creation" };
+      }
+      // Attempt 2 (after discard + retry): write recovered.txt into the freshly provisioned worktree and finish
+      if (callNumber === 3) {
+        return {
+          toolCalls: [
+            {
+              id: "call_recover_1",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({ path: "recovered.txt", content: "recovered in fresh worktree\n" }),
+              },
+            },
+          ],
+        };
+      }
+      return {
+        toolCalls: [
+          {
+            id: "call_finish_1",
+            type: "function",
+            function: {
+              name: "finish_task",
+              arguments: JSON.stringify({ summary: "Recovered in fresh isolated worktree." }),
+            },
+          },
+        ],
+      };
+    }
+    return "Completed normally.";
+  });
+
+  try {
+    const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
+      {
+        title: "Live Discard Then Retry Isolated Worker",
+        model: LIVE_TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          {
+            name: "flaky",
+            role: "author",
+            task: "Write output file and finish.",
+            allowWrite: true,
+            isolatedWorktree: true,
+          },
+        ],
+        _createWorkerWorktree: async (args) => {
+          worktreeCreateCount++;
+          return createWorkerWorktree(args);
+        },
+      },
+      env,
+    );
+
+    assert.equal(failedSnap.status, "failed");
+    assert.equal(failedSnap.canRetryLive, true);
+    assert.equal(worktreeCreateCount, 1);
+    const failedWorker = failedSnap.workers.find((w) => w.name === "flaky");
+    assert.equal(failedWorker.status, "failed");
+    assert.ok(failedWorker.worktreePath && fs.existsSync(failedWorker.worktreePath));
+    assert.equal(fs.existsSync(path.join(failedWorker.worktreePath, "draft.txt")), true);
+    assert.equal(fs.existsSync(path.join(repoDir, "draft.txt")), false);
+
+    // Discard the failed worker's worktree on the live swarm
+    const { snapshot: discardedSnap, discardResult } = await discardMagpieSwarmWorktrees(swarmId, env, {
+      workers: ["flaky"],
+    });
+    assert.equal(discardResult.ok, true);
+    assert.deepEqual(discardResult.discardedWorkers, ["flaky"]);
+    assert.equal(fs.existsSync(failedWorker.worktreePath), false);
+    assert.equal(discardedSnap.status, "failed");
+    assert.equal(discardedSnap.canRetryLive, true);
+    assert.equal(discardedSnap.worktreesCleanedUp, true);
+    const discardedWorker = discardedSnap.workers.find((w) => w.name === "flaky");
+    assert.equal(discardedWorker.worktreePath, null);
+    assert.equal(discardedWorker.branch, null);
+    assert.equal(discardedWorker.baseCommit, null);
+    assert.equal(discardedWorker.worktreeDiscarded, true);
+
+    // Retry the failed worker from the board on the live runtime
+    await retryFailedWorkers(swarmId, { workers: ["flaky"], text: "Retry in a fresh worktree." }, env);
+    const completedSnap = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+
+    assert.equal(completedSnap.status, "completed");
+    assert.equal(worktreeCreateCount, 2, "Retry after discard must provision a fresh isolated worktree");
+    assert.equal(completedSnap.worktreesCleanedUp, false);
+    const recoveredWorker = completedSnap.workers.find((w) => w.name === "flaky");
+    assert.equal(recoveredWorker.status, "done");
+    assert.equal(recoveredWorker.worktreeDiscarded, false);
+    assert.ok(recoveredWorker.worktreePath && fs.existsSync(recoveredWorker.worktreePath));
+    assert.ok(recoveredWorker.branch);
+    assert.ok(recoveredWorker.baseCommit);
+    assert.equal(fs.existsSync(path.join(recoveredWorker.worktreePath, "recovered.txt")), true);
+    assert.equal(
+      fs.existsSync(path.join(recoveredWorker.worktreePath, "draft.txt")),
+      false,
+      "Fresh worktree must not contain files from the discarded worktree",
+    );
+    assert.equal(
+      fs.existsSync(path.join(repoDir, "recovered.txt")),
+      false,
+      "Isolated retry must not write directly to repoRoot before merge",
+    );
+
+    // Preview and merge the freshly provisioned worktree cleanly into repoRoot
+    const { diffPreview } = await previewMagpieSwarmWorktrees(swarmId, env, { workers: ["flaky"] });
+    assert.equal(diffPreview.ok, true);
+    assert.equal(diffPreview.workers.length, 1);
+    assert.ok(diffPreview.workers[0].files.some((f) => f.path === "recovered.txt"));
+
+    const { mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, env, { workers: ["flaky"] });
+    assert.equal(mergeResult.ok, true);
+    assert.deepEqual(mergeResult.mergedWorkers, ["flaky"]);
+    assert.equal(await fsp.readFile(path.join(repoDir, "recovered.txt"), "utf8"), "recovered in fresh worktree\n");
+    assert.equal(fs.existsSync(path.join(repoDir, "draft.txt")), false);
+  } finally {
+    await gateway.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("live swarm: follow-up board wakeup after discarding a done isolated worker provisions a fresh worktree", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-live-discard-wakeup-");
+  const env = { ...process.env, PLUGIN_DATA: dataDir, MAGPIE_BRIDGE_DATA_DIR: dataDir };
+  let worktreeCreateCount = 0;
+
+  const gateway = await createLiveMockGateway(({ callNumber }) => {
+    if (callNumber === 1) {
+      return {
+        toolCalls: [
+          {
+            id: "call_v1",
+            type: "function",
+            function: {
+              name: "write_file",
+              arguments: JSON.stringify({ path: "v1.txt", content: "first attempt\n" }),
+            },
+          },
+        ],
+      };
+    }
+    if (callNumber === 2) {
+      return {
+        toolCalls: [
+          {
+            id: "call_done_1",
+            type: "function",
+            function: {
+              name: "finish_task",
+              arguments: JSON.stringify({ summary: "Created v1.txt." }),
+            },
+          },
+        ],
+      };
+    }
+    if (callNumber === 3) {
+      return {
+        toolCalls: [
+          {
+            id: "call_v2",
+            type: "function",
+            function: {
+              name: "write_file",
+              arguments: JSON.stringify({ path: "v2.txt", content: "follow-up after discard\n" }),
+            },
+          },
+        ],
+      };
+    }
+    return {
+      toolCalls: [
+        {
+          id: "call_done_2",
+          type: "function",
+          function: {
+            name: "finish_task",
+            arguments: JSON.stringify({ summary: "Created v2.txt in fresh worktree." }),
+          },
+        },
+      ],
+    };
+  });
+
+  try {
+    const { swarmId, snapshot: doneSnap } = await startMagpieSwarm(
+      {
+        title: "Live Discard Then Wakeup Isolated Worker",
+        model: LIVE_TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          {
+            name: "builder",
+            role: "author",
+            task: "Write output file and finish.",
+            allowWrite: true,
+            isolatedWorktree: true,
+          },
+        ],
+        _createWorkerWorktree: async (args) => {
+          worktreeCreateCount++;
+          return createWorkerWorktree(args);
+        },
+      },
+      env,
+    );
+
+    assert.equal(doneSnap.status, "completed");
+    assert.equal(worktreeCreateCount, 1);
+
+    // Discard builder's worktree
+    const { discardResult } = await discardMagpieSwarmWorktrees(swarmId, env, { workers: ["builder"] });
+    assert.equal(discardResult.ok, true);
+
+    // Send follow-up wakeup to @builder
+    await postToMagpieSwarm(swarmId, { to: ["@builder"], text: "Please implement v2.txt instead." }, env);
+    const reopenedSnap = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+
+    assert.equal(reopenedSnap.status, "completed");
+    assert.equal(worktreeCreateCount, 2, "Wakeup after discard must provision a fresh isolated worktree");
+    const builder = reopenedSnap.workers.find((w) => w.name === "builder");
+    assert.equal(builder.status, "done");
+    assert.equal(builder.worktreeDiscarded, false);
+    assert.ok(builder.worktreePath && fs.existsSync(builder.worktreePath));
+    assert.equal(fs.existsSync(path.join(builder.worktreePath, "v2.txt")), true);
+    assert.equal(fs.existsSync(path.join(builder.worktreePath, "v1.txt")), false);
+
+    const { mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, env, { workers: ["builder"] });
+    assert.equal(mergeResult.ok, true);
+    assert.equal(await fsp.readFile(path.join(repoDir, "v2.txt"), "utf8"), "follow-up after discard\n");
+    assert.equal(fs.existsSync(path.join(repoDir, "v1.txt")), false);
+  } finally {
+    await gateway.close();
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
 });

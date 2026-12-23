@@ -110,7 +110,10 @@ async function waitForSwarmTerminal(swarmId, env, timeoutMs = 15_000) {
   let lastSnap = null;
   while (Date.now() < deadline) {
     lastSnap = await getMagpieSwarmSnapshot(swarmId, env);
-    if (lastSnap && (lastSnap.status === "completed" || lastSnap.status === "failed" || lastSnap.status === "stopped")) {
+    if (
+      lastSnap &&
+      (lastSnap.status === "completed" || lastSnap.status === "failed" || lastSnap.status === "stopped")
+    ) {
       return lastSnap;
     }
     await new Promise((r) => setTimeout(r, 40));
@@ -301,7 +304,12 @@ test("refuses partial DAG merge while retryable workers remain, then retry stage
           { name: "A", task: "Create a.txt", isolatedWorktree: true },
           { name: "B", task: "Create b.txt", dependsOn: ["A"], isolatedWorktree: true },
           { name: "C", task: "Create c.txt", isolatedWorktree: true },
-          { name: "D", task: "Verify b.txt and c.txt, then create d.txt", dependsOn: ["B", "C"], isolatedWorktree: true },
+          {
+            name: "D",
+            task: "Verify b.txt and c.txt, then create d.txt",
+            dependsOn: ["B", "C"],
+            isolatedWorktree: true,
+          },
         ],
       },
       env,
@@ -333,10 +341,7 @@ test("refuses partial DAG merge while retryable workers remain, then retry stage
     assert.match(refused.mergeResult.reason, /@D \(failed\)/);
     assert.match(refused.mergeResult.reason, /retryFailedWorkers/i);
     assert.match(refused.mergeResult.reason, /allowPartialFinalize/i);
-    assert.deepEqual(
-      refused.mergeResult.incompleteWorkers.map((w) => w.name).sort(),
-      ["C", "D"],
-    );
+    assert.deepEqual(refused.mergeResult.incompleteWorkers.map((w) => w.name).sort(), ["C", "D"]);
 
     // Main repo and upstream worktrees must remain completely untouched, and worktreeMergeSummary must stay null
     assert.equal(refused.snapshot.worktreeMergeSummary, null);
@@ -353,7 +358,11 @@ test("refuses partial DAG merge while retryable workers remain, then retry stage
     const completedSnap = await waitForSwarmTerminal(swarmId, env);
 
     assert.equal(completedSnap.status, "completed");
-    assert.equal(completedSnap.worktreeMergeSummary?.ok, true, "autoMergeWorktrees must run after refused partial merge + retry");
+    assert.equal(
+      completedSnap.worktreeMergeSummary?.ok,
+      true,
+      "autoMergeWorktrees must run after refused partial merge + retry",
+    );
     assert.deepEqual([...(completedSnap.worktreeMergeSummary?.mergedWorkers || [])].sort(), ["A", "B", "C", "D"]);
     assert.deepEqual(completedSnap.worktreeMergeSummary?.conflicts || [], []);
     assert.equal(completedSnap.worktreesCleanedUp, true);
@@ -399,7 +408,12 @@ test("explicit allowPartialFinalize merges completed workers, persists partialMe
           { name: "A", task: "Create a.txt", isolatedWorktree: true },
           { name: "B", task: "Create b.txt", dependsOn: ["A"], isolatedWorktree: true },
           { name: "C", task: "Create c.txt", isolatedWorktree: true },
-          { name: "D", task: "Verify b.txt and c.txt, then create d.txt", dependsOn: ["B", "C"], isolatedWorktree: true },
+          {
+            name: "D",
+            task: "Verify b.txt and c.txt, then create d.txt",
+            dependsOn: ["B", "C"],
+            isolatedWorktree: true,
+          },
         ],
       },
       env,

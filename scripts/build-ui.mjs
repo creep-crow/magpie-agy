@@ -3301,25 +3301,41 @@ function hasDraftShellAccess(allowShell, allowedCommands) {
   return Boolean(allowShell) || parseCmdPrefixes(allowedCommands).length > 0;
 }
 
-function resolveClonedAllowedCommands(sw, workers, shellPerm) {
-  if (shellPerm && shellPerm.defaultedOff) {
-    return { value: [], defaultedOff: true, reason: "mixed_shell" };
+function normalizeCmdList(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const trimmed = String(item || "").trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(trimmed);
   }
-  const topList = Array.isArray(sw && sw.allowedCommands)
-    ? sw.allowedCommands.map((s) => String(s || "").trim()).filter(Boolean)
-    : [];
+  return out;
+}
+
+function serializeCmdListKey(list) {
+  return JSON.stringify(list.map((s) => s.toLowerCase()).sort());
+}
+
+function resolveClonedCommandList(sw, workers, key, { unionOnMismatch = false } = {}) {
+  const topList = normalizeCmdList(sw && sw[key]);
   if (!Array.isArray(workers) || workers.length === 0) {
     return { value: topList, defaultedOff: false, reason: "explicit" };
   }
   const workerLists = workers.map((w) => {
-    if (w && Array.isArray(w.allowedCommands)) {
-      return w.allowedCommands.map((s) => String(s || "").trim()).filter(Boolean);
+    if (w && Array.isArray(w[key])) {
+      return normalizeCmdList(w[key]);
     }
     return topList;
   });
-  const serializeList = (list) => JSON.stringify(list.map((s) => s.toLowerCase()));
-  const firstKey = serializeList(workerLists[0]);
-  if (workerLists.some((list) => serializeList(list) !== firstKey)) {
+  const firstKey = serializeCmdListKey(workerLists[0]);
+  if (workerLists.some((list) => serializeCmdListKey(list) !== firstKey)) {
+    if (unionOnMismatch) {
+      return { value: normalizeCmdList(workerLists.flat()), defaultedOff: true, reason: "mixed" };
+    }
     return { value: [], defaultedOff: true, reason: "mixed" };
   }
   return { value: workerLists[0], defaultedOff: false, reason: "explicit" };
@@ -3338,16 +3354,23 @@ function handleCloneSwarm(triggerEl) {
 
   const writePerm = resolveClonedPermission(sw, workers, "allowWrite");
   const shellPerm = resolveClonedPermission(sw, workers, "allowShell");
-  const allowedCmdsPerm = resolveClonedAllowedCommands(sw, workers, shellPerm);
-  const canCloneVerify = Boolean(shellPerm.value) || allowedCmdsPerm.value.length > 0;
+  const allowedCmdsPerm = resolveClonedCommandList(sw, workers, "allowedCommands");
+  const deniedCmdsPerm = resolveClonedCommandList(sw, workers, "deniedCommands", {
+    unionOnMismatch: true,
+  });
+  const shellPolicyMismatch =
+    shellPerm.defaultedOff || allowedCmdsPerm.defaultedOff || deniedCmdsPerm.defaultedOff;
+  const effectiveAllowShell = shellPolicyMismatch ? false : Boolean(shellPerm.value);
+  const effectiveAllowedCommands = shellPolicyMismatch ? [] : allowedCmdsPerm.value;
+  const canCloneVerify = effectiveAllowShell || effectiveAllowedCommands.length > 0;
 
   state.draft.title = nextTitle;
   state.draft.workspaceRoot = sw.workspaceRoot || state.draft.workspaceRoot || "";
   state.draft.isolatedWorktree = hasIsolatedWorktrees(sw);
   state.draft.allowWrite = writePerm.value;
-  state.draft.allowShell = shellPerm.value;
-  state.draft.allowedCommands = allowedCmdsPerm.value.join(", ");
-  state.draft.deniedCommands = Array.isArray(sw.deniedCommands) ? sw.deniedCommands.join(", ") : "";
+  state.draft.allowShell = effectiveAllowShell;
+  state.draft.allowedCommands = effectiveAllowedCommands.join(", ");
+  state.draft.deniedCommands = deniedCmdsPerm.value.join(", ");
   state.draft.model = (workers[0] && workers[0].model) || state.draft.model || "";
   let clearedVerifyCount = 0;
   if (workers.length > 0) {
@@ -3381,7 +3404,7 @@ function handleCloneSwarm(triggerEl) {
       ? document.activeElement
       : document.getElementById("btn-clone-swarm"));
   openLauncherDrawer(resolvedTrigger);
-  if (writePerm.defaultedOff || shellPerm.defaultedOff || allowedCmdsPerm.defaultedOff) {
+  if (writePerm.defaultedOff || shellPolicyMismatch) {
     const clearedSuffix =
       clearedVerifyCount > 0
         ? "；已清空 " + clearedVerifyCount + " 个 Worker 的校验命令"

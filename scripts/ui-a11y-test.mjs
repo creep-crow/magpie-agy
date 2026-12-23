@@ -2231,6 +2231,127 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       `Expected mixed allowedCommands clone toast to report 1 cleared verifyCommand, got: ${mixedAllowedCmdsClone.cloneToastText}`,
     );
 
+    // 7d. Two shell-enabled workers with different non-empty allowedCommands prefixes and per-worker deniedCommands
+    // must default allowShell and verifyCommand off (never escalate to unrestricted shell) and preserve deny rules
+    const mixedShellScopedClone = await cloneAndVerifyLaunch({
+      label: "two shell-enabled workers with different prefixes and deny rules",
+      swarmId: "sw_clone_mixed_shell_scoped",
+      allowShell: true,
+      workers: [
+        {
+          name: "builder",
+          role: "author",
+          task: "Run build tests",
+          allowWrite: true,
+          allowShell: true,
+          allowedCommands: ["npm test"],
+          deniedCommands: ["npm test -- --watch"],
+          verifyCommand: "npm test",
+          phase: 0,
+          status: "stopped",
+        },
+        {
+          name: "inspector",
+          role: "verifier",
+          task: "Check git status",
+          allowWrite: true,
+          allowShell: true,
+          allowedCommands: ["git status"],
+          deniedCommands: ["git status --ignored"],
+          verifyCommand: "git status",
+          phase: 1,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: true,
+      expectedAllowShell: false,
+      expectedAllowedCommands: [],
+      expectedDeniedCommands: ["npm test -- --watch", "git status --ignored"],
+    });
+    assert.ok(
+      mixedShellScopedClone.cloneToastText.includes("已清空 2 个 Worker 的校验命令"),
+      `Expected mixed shell-scoped clone toast to report 2 cleared verifyCommands, got: ${mixedShellScopedClone.cloneToastText}`,
+    );
+
+    // 7e. Two shell-enabled workers with identical allowedCommands but different per-worker deniedCommands
+    // must default allowShell and verifyCommand off and preserve union of deny rules
+    const mixedDenyOnlyClone = await cloneAndVerifyLaunch({
+      label: "two shell-enabled workers with differing per-worker deniedCommands",
+      swarmId: "sw_clone_mixed_deny_only",
+      allowShell: true,
+      workers: [
+        {
+          name: "worker-a",
+          role: "author",
+          task: "Run tests A",
+          allowWrite: true,
+          allowShell: true,
+          allowedCommands: ["npm test"],
+          deniedCommands: ["npm test -- --watch"],
+          verifyCommand: "npm test",
+          phase: 0,
+          status: "stopped",
+        },
+        {
+          name: "worker-b",
+          role: "verifier",
+          task: "Run tests B",
+          allowWrite: true,
+          allowShell: true,
+          allowedCommands: ["npm test"],
+          deniedCommands: ["npm test -- --update"],
+          verifyCommand: "npm test",
+          phase: 1,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: true,
+      expectedAllowShell: false,
+      expectedAllowedCommands: [],
+      expectedDeniedCommands: ["npm test -- --watch", "npm test -- --update"],
+    });
+    assert.ok(
+      mixedDenyOnlyClone.cloneToastText.includes("已清空 2 个 Worker 的校验命令"),
+      `Expected mixed deny-only clone toast to report 2 cleared verifyCommands, got: ${mixedDenyOnlyClone.cloneToastText}`,
+    );
+
+    // 7f. Uniform per-worker allowedCommands and deniedCommands (with top-level omitted) must be preserved
+    await cloneAndVerifyLaunch({
+      label: "uniform per-worker prefixes and deny rules",
+      swarmId: "sw_clone_uniform_worker_policy",
+      workers: [
+        {
+          name: "worker-a",
+          role: "author",
+          task: "Run tests A",
+          allowWrite: true,
+          allowShell: true,
+          allowedCommands: ["npm test"],
+          deniedCommands: ["rm", "git push"],
+          verifyCommand: "npm test",
+          phase: 0,
+          status: "stopped",
+        },
+        {
+          name: "worker-b",
+          role: "verifier",
+          task: "Run tests B",
+          allowWrite: true,
+          allowShell: true,
+          allowedCommands: ["npm test"],
+          deniedCommands: ["git push", "rm"],
+          verifyCommand: "npm test",
+          phase: 1,
+          status: "stopped",
+        },
+      ],
+      expectedAllowWrite: true,
+      expectedAllowShell: true,
+      expectedVerifyCommand: "npm test",
+      expectedAllowedCommands: ["npm test"],
+      expectedDeniedCommands: ["rm", "git push"],
+    });
+
     // 8. verifyCommand with allowShell unchecked and empty allowedCommands shows inline warning, blocks launch, and succeeds after enable-allow-shell
     const newSwarmBtn = document.getElementById("btn-new-swarm");
     assert.ok(newSwarmBtn, "Expected #btn-new-swarm button");

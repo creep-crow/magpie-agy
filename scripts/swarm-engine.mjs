@@ -9,6 +9,7 @@ import {
   createMagpieAgentActor,
   walkWorkspaceFiles,
 } from "./agent-loop.mjs";
+import { mapWithConcurrency } from "./concurrency.mjs";
 import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
 import { fetchMagpieModels, resolveModelSelection } from "./magpie-client.mjs";
 import { createMetadataIndex, writeJsonAtomic } from "./metadata-index.mjs";
@@ -418,19 +419,6 @@ export async function closeRuntimeIpcServer() {
   }
 }
 
-async function runWithConcurrency(items, concurrency, workerFn) {
-  if (!Array.isArray(items) || items.length === 0) return;
-  const limit = Math.max(1, Math.min(concurrency, items.length));
-  let nextIndex = 0;
-  const workers = Array.from({ length: limit }, async () => {
-    while (nextIndex < items.length) {
-      const idx = nextIndex++;
-      await workerFn(items[idx], idx);
-    }
-  });
-  await Promise.all(workers);
-}
-
 async function listLiveRemoteIpcDescriptors(dataDir) {
   const resolvedDir = path.resolve(dataDir);
   const ipcDir = getRuntimeIpcDir(resolvedDir);
@@ -444,30 +432,29 @@ async function listLiveRemoteIpcDescriptors(dataDir) {
   const candidateNames = entries.filter((name) => name.startsWith(RUNTIME_IPC_FILE_PREFIX) && name.endsWith(".json"));
   if (candidateNames.length === 0) return [];
 
-  const results = new Array(candidateNames.length).fill(null);
-  await runWithConcurrency(candidateNames, RUNTIME_IPC_DESCRIPTOR_CONCURRENCY, async (name, idx) => {
+  const results = await mapWithConcurrency(candidateNames, RUNTIME_IPC_DESCRIPTOR_CONCURRENCY, async (name) => {
     const filePath = path.join(ipcDir, name);
     let parsed;
     try {
       const raw = await fsp.readFile(filePath, "utf8");
       parsed = JSON.parse(raw);
     } catch {
-      return;
+      return null;
     }
-    if (!parsed || typeof parsed !== "object") return;
+    if (!parsed || typeof parsed !== "object") return null;
     const pid = Number(parsed.pid);
     const port = Number(parsed.port);
     const token = typeof parsed.token === "string" ? parsed.token : "";
     const descDataDir = typeof parsed.dataDir === "string" ? path.resolve(parsed.dataDir) : "";
-    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return;
+    if (!Number.isInteger(pid) || pid <= 0 || pid === process.pid) return null;
     if (!isProcessAlive(pid)) {
       await fsp.unlink(filePath).catch(() => {});
-      return;
+      return null;
     }
     if (!Number.isInteger(port) || port < 1 || port > 65535 || !token || descDataDir !== resolvedDir) {
-      return;
+      return null;
     }
-    results[idx] = {
+    return {
       pid,
       port,
       token,
@@ -574,13 +561,12 @@ async function findRemoteIpcPeer(dataDir, safeId, matchResponse) {
 
   const resolvedDataDir = path.resolve(dataDir);
   const controller = new AbortController();
-  const limit = Math.max(1, Math.min(RUNTIME_IPC_PROBE_CONCURRENCY, descriptors.length));
-  let nextIndex = 0;
   let matched = null;
 
-  const workers = Array.from({ length: limit }, async () => {
-    while (!controller.signal.aborted && nextIndex < descriptors.length) {
-      const desc = descriptors[nextIndex++];
+  await mapWithConcurrency(
+    descriptors,
+    RUNTIME_IPC_PROBE_CONCURRENCY,
+    async (desc) => {
       const res = await callRemoteIpc(
         desc,
         "/swarm/live-status",
@@ -594,12 +580,11 @@ async function findRemoteIpcPeer(dataDir, safeId, matchResponse) {
       if (!matched && matchResponse(res)) {
         matched = desc;
         controller.abort();
-        return;
       }
-    }
-  });
+    },
+    { signal: controller.signal },
+  );
 
-  await Promise.all(workers);
   return matched;
 }
 

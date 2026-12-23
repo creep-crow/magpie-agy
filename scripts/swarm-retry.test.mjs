@@ -1664,3 +1664,428 @@ test("Remote retry preserves RETRY_REJECTED errors and falls back to disk-only e
     await fsp.rm(tmpDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+async function initTempGitRepoForRetry(prefix) {
+  const repoDir = await fsp.mkdtemp(path.join(os.tmpdir(), prefix));
+  const dataDir = await fsp.mkdtemp(path.join(os.tmpdir(), `${prefix}data-`));
+  const runGit = (args) => execFileSync("git", args, { cwd: repoDir, encoding: "utf8" });
+  runGit(["init"]);
+  runGit(["config", "user.email", "test@magpie.local"]);
+  runGit(["config", "user.name", "Magpie Test"]);
+  runGit(["config", "core.autocrlf", "false"]);
+  await fsp.writeFile(path.join(repoDir, "README.md"), "# retry worktree test\n", "utf8");
+  runGit(["add", "."]);
+  runGit(["commit", "-m", "init"]);
+  return { repoDir, dataDir, runGit };
+}
+
+function sendToolCalls(res, toolCalls) {
+  res.writeHead(200, { "Content-Type": "application/json" });
+  res.end(
+    JSON.stringify({
+      choices: [
+        {
+          message: {
+            role: "assistant",
+            content: null,
+            tool_calls: toolCalls.map((tc, idx) => ({
+              id: `call_${idx}_${Math.random().toString(36).slice(2, 7)}`,
+              type: "function",
+              function: {
+                name: tc.name,
+                arguments: JSON.stringify(tc.arguments || {}),
+              },
+            })),
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+      usage: { prompt_tokens: 14, completion_tokens: 8 },
+    }),
+  );
+}
+
+test("retryFailedWorkers resets stale downstream worktree and actor when single upstream snapshotCommit changes", async () => {
+  const { repoDir, dataDir } = await initTempGitRepoForRetry("magpie-retry-stale-single-");
+  const worktreeCreateCounts = new Map();
+  const gateway = await createMockSwarmGateway(({ workerName, callNumber, res }) => {
+    if (workerName === "upstream_a") {
+      if (callNumber === 1) {
+        sendToolCalls(res, [{ name: "write_file", arguments: { path: "api.txt", content: "v1-buggy\n" } }]);
+        return;
+      }
+      if (callNumber === 2) {
+        return "Wrote v1-buggy to api.txt.";
+      }
+      if (callNumber === 3) {
+        sendToolCalls(res, [{ name: "write_file", arguments: { path: "api.txt", content: "v2-fixed\n" } }]);
+        return;
+      }
+      return "Updated api.txt to v2-fixed.";
+    }
+    return `Verified api.txt for @${workerName} (turn ${callNumber}).`;
+  });
+  const env = { ...process.env, PLUGIN_DATA: dataDir };
+  const verifyApiV2 = `node -e "const fs = require('node:fs'); const txt = fs.readFileSync('api.txt', 'utf8').trim(); if (txt !== 'v2-fixed') { console.error('unexpected:', txt); process.exit(1); }"`;
+
+  try {
+    const { swarmId, snapshot: snap1 } = await startMagpieSwarm(
+      {
+        title: "Stale Single Upstream Retry Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        allowWrite: true,
+        allowShell: true,
+        isolatedWorktree: true,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "upstream_a", role: "author", task: "Write api.txt.", isolatedWorktree: true },
+          {
+            name: "downstream_b",
+            role: "verifier",
+            dependsOn: ["upstream_a"],
+            task: "Verify api.txt.",
+            isolatedWorktree: true,
+            verifyCommand: verifyApiV2,
+          },
+        ],
+        _createWorkerWorktree: async (args) => {
+          worktreeCreateCounts.set(args.workerName, (worktreeCreateCounts.get(args.workerName) || 0) + 1);
+          return createWorkerWorktree(args);
+        },
+      },
+      env,
+    );
+
+    assert.equal(snap1.status, "failed");
+    const upstreamBefore = snap1.workers.find((w) => w.name === "upstream_a");
+    const downstreamBefore = snap1.workers.find((w) => w.name === "downstream_b");
+    assert.equal(upstreamBefore.status, "done");
+    assert.equal(downstreamBefore.status, "failed");
+    assert.match(downstreamBefore.error || "", /Verification failed/i);
+    assert.equal(worktreeCreateCounts.get("downstream_b"), 1);
+
+    // Wake upstream_a to fix api.txt -> produces a new snapshotCommit
+    await postToMagpieSwarm(
+      swarmId,
+      { from: "coordinator", to: ["@upstream_a"], kind: "fix_request", text: "Fix api.txt to v2-fixed." },
+      env,
+    );
+    const snapAfterFix = await waitForSwarmStatus(swarmId, env, ["failed"]);
+    const upstreamAfterFix = snapAfterFix.workers.find((w) => w.name === "upstream_a");
+    assert.equal(upstreamAfterFix.status, "done");
+    assert.notEqual(
+      upstreamAfterFix.snapshotCommit,
+      upstreamBefore.snapshotCommit,
+      "Expected upstream_a to advance snapshotCommit after fixing api.txt",
+    );
+
+    // Retry downstream_b -> must detect stale upstream snapshot, recreate worktree, and pass verification
+    await retryFailedWorkers(swarmId, { workers: ["downstream_b"] }, env);
+    const snap2 = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+    assert.equal(snap2.status, "completed");
+
+    const downstreamAfter = snap2.workers.find((w) => w.name === "downstream_b");
+    assert.equal(downstreamAfter.status, "done");
+    assert.equal(downstreamAfter.error, null);
+    assert.equal(worktreeCreateCounts.get("downstream_b"), 2, "downstream_b worktree must be rebuilt on stale retry");
+    assert.equal(downstreamAfter.baseCommit, upstreamAfterFix.snapshotCommit);
+    assert.equal(
+      await fsp.readFile(path.join(downstreamAfter.worktreePath, "api.txt"), "utf8"),
+      "v2-fixed\n",
+      "Rebuilt downstream_b worktree must contain updated api.txt",
+    );
+  } finally {
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("retryFailedWorkers resets stale multi-upstream fan-in worktree when one upstream snapshotCommit changes", async () => {
+  const { repoDir, dataDir } = await initTempGitRepoForRetry("magpie-retry-stale-fanin-");
+  const worktreeCreateCounts = new Map();
+  const gateway = await createMockSwarmGateway(({ workerName, callNumber, res }) => {
+    if (workerName === "up_a") {
+      if (callNumber === 1) {
+        sendToolCalls(res, [{ name: "write_file", arguments: { path: "partA.txt", content: "from-a\n" } }]);
+        return;
+      }
+      return "Wrote partA.txt.";
+    }
+    if (workerName === "up_b") {
+      if (callNumber === 1) {
+        sendToolCalls(res, [{ name: "write_file", arguments: { path: "partB.txt", content: "v1-buggy\n" } }]);
+        return;
+      }
+      if (callNumber === 2) {
+        return "Wrote v1-buggy to partB.txt.";
+      }
+      if (callNumber === 3) {
+        sendToolCalls(res, [{ name: "write_file", arguments: { path: "partB.txt", content: "v2-fixed\n" } }]);
+        return;
+      }
+      return "Updated partB.txt to v2-fixed.";
+    }
+    return `Fan-in check turn ${callNumber}.`;
+  });
+  const env = { ...process.env, PLUGIN_DATA: dataDir };
+  const verifyFanIn = `node -e "const fs = require('node:fs'); const a = fs.readFileSync('partA.txt', 'utf8').trim(); const b = fs.readFileSync('partB.txt', 'utf8').trim(); if (a !== 'from-a' || b !== 'v2-fixed') { console.error(a, b); process.exit(1); }"`;
+
+  try {
+    const { swarmId, snapshot: snap1 } = await startMagpieSwarm(
+      {
+        title: "Stale Multi-Upstream Fan-In Retry Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        allowWrite: true,
+        allowShell: true,
+        isolatedWorktree: true,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "up_a", role: "author", task: "Write partA.txt.", isolatedWorktree: true },
+          { name: "up_b", role: "author", task: "Write partB.txt.", isolatedWorktree: true },
+          {
+            name: "fanin_c",
+            role: "verifier",
+            dependsOn: ["up_a", "up_b"],
+            task: "Verify partA.txt and partB.txt.",
+            isolatedWorktree: true,
+            verifyCommand: verifyFanIn,
+          },
+        ],
+        _createWorkerWorktree: async (args) => {
+          worktreeCreateCounts.set(args.workerName, (worktreeCreateCounts.get(args.workerName) || 0) + 1);
+          return createWorkerWorktree(args);
+        },
+      },
+      env,
+    );
+
+    assert.equal(snap1.status, "failed");
+    assert.equal(snap1.workers.find((w) => w.name === "up_a").status, "done");
+    assert.equal(snap1.workers.find((w) => w.name === "up_b").status, "done");
+    assert.equal(snap1.workers.find((w) => w.name === "fanin_c").status, "failed");
+    assert.equal(worktreeCreateCounts.get("fanin_c"), 1);
+
+    // Only up_b updates its worktree; up_a remains unchanged
+    await postToMagpieSwarm(
+      swarmId,
+      { from: "coordinator", to: ["@up_b"], kind: "fix_request", text: "Fix partB.txt to v2-fixed." },
+      env,
+    );
+    await waitForSwarmStatus(swarmId, env, ["failed"]);
+
+    await retryFailedWorkers(swarmId, { workers: ["fanin_c"] }, env);
+    const snap2 = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+    assert.equal(snap2.status, "completed");
+
+    const faninAfter = snap2.workers.find((w) => w.name === "fanin_c");
+    assert.equal(faninAfter.status, "done");
+    assert.equal(worktreeCreateCounts.get("fanin_c"), 2, "fanin_c worktree must be rebuilt when any upstream changes");
+    assert.equal(gateway.getCalls("up_a"), 2, "up_a must not re-run");
+    assert.equal(await fsp.readFile(path.join(faninAfter.worktreePath, "partA.txt"), "utf8"), "from-a\n");
+    assert.equal(await fsp.readFile(path.join(faninAfter.worktreePath, "partB.txt"), "utf8"), "v2-fixed\n");
+  } finally {
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("retryFailedWorkers preserves existing actor and worktree when upstream snapshots are unchanged", async () => {
+  const { repoDir, dataDir } = await initTempGitRepoForRetry("magpie-retry-unchanged-up-");
+  const worktreeCreateCounts = new Map();
+  let sawPriorAssistantHistoryOnRetry = false;
+  const gateway = await createMockSwarmGateway(({ workerName, callNumber, body, res }) => {
+    if (workerName === "upstream_a") {
+      if (callNumber === 1) {
+        sendToolCalls(res, [{ name: "write_file", arguments: { path: "api.txt", content: "stable-v1\n" } }]);
+        return;
+      }
+      return "Wrote stable-v1 to api.txt.";
+    }
+    if (workerName === "downstream_b") {
+      if (callNumber === 1) {
+        sendToolCalls(res, [{ name: "write_file", arguments: { path: "b-local.txt", content: "keep-me\n" } }]);
+        return;
+      }
+      if (callNumber === 2) {
+        return { statusCode: 500, errorMessage: "Transient 500 after local edit" };
+      }
+      const messages = Array.isArray(body?.messages) ? body.messages : [];
+      sawPriorAssistantHistoryOnRetry = messages.some(
+        (m) => m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0,
+      );
+      return "Completed downstream_b with preserved actor and worktree.";
+    }
+    return `Done @${workerName}`;
+  });
+  const env = { ...process.env, PLUGIN_DATA: dataDir };
+
+  try {
+    const { swarmId, snapshot: snap1 } = await startMagpieSwarm(
+      {
+        title: "Unchanged Upstream Preserve Actor Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "upstream_a", role: "author", task: "Write api.txt.", isolatedWorktree: true },
+          {
+            name: "downstream_b",
+            role: "author",
+            dependsOn: ["upstream_a"],
+            task: "Edit b-local.txt.",
+            isolatedWorktree: true,
+          },
+        ],
+        _createWorkerWorktree: async (args) => {
+          worktreeCreateCounts.set(args.workerName, (worktreeCreateCounts.get(args.workerName) || 0) + 1);
+          return createWorkerWorktree(args);
+        },
+      },
+      env,
+    );
+
+    assert.equal(snap1.status, "failed");
+    const downstreamBefore = snap1.workers.find((w) => w.name === "downstream_b");
+    assert.equal(downstreamBefore.status, "failed");
+    assert.equal(worktreeCreateCounts.get("downstream_b"), 1);
+    assert.equal(await fsp.readFile(path.join(downstreamBefore.worktreePath, "b-local.txt"), "utf8"), "keep-me\n");
+
+    // Retry downstream_b without modifying upstream_a -> must keep actor and worktree
+    await retryFailedWorkers(swarmId, { workers: ["downstream_b"] }, env);
+    const snap2 = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+    assert.equal(snap2.status, "completed");
+
+    const downstreamAfter = snap2.workers.find((w) => w.name === "downstream_b");
+    assert.equal(downstreamAfter.status, "done");
+    assert.equal(
+      worktreeCreateCounts.get("downstream_b"),
+      1,
+      "downstream_b worktree must NOT be recreated when upstream snapshots are unchanged",
+    );
+    assert.equal(downstreamAfter.baseCommit, downstreamBefore.baseCommit);
+    assert.equal(
+      await fsp.readFile(path.join(downstreamAfter.worktreePath, "b-local.txt"), "utf8"),
+      "keep-me\n",
+      "Existing files in downstream_b worktree must be preserved",
+    );
+    assert.equal(
+      sawPriorAssistantHistoryOnRetry,
+      true,
+      "Existing actor conversation history must be preserved on unchanged-upstream retry",
+    );
+  } finally {
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("retryFailedWorkers skips staleness invalidation for workers with a custom workspaceRoot", async () => {
+  const { repoDir, dataDir } = await initTempGitRepoForRetry("magpie-retry-custom-ws-");
+  const customWsDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-retry-custom-dir-"));
+  const worktreeCreateCounts = new Map();
+  let sawPriorHistoryOnRetry = false;
+  const gateway = await createMockSwarmGateway(({ workerName, callNumber, body, res }) => {
+    if (workerName === "upstream_a") {
+      if (callNumber === 1) {
+        sendToolCalls(res, [{ name: "write_file", arguments: { path: "api.txt", content: "v1\n" } }]);
+        return;
+      }
+      if (callNumber === 2) {
+        return "Wrote v1.";
+      }
+      if (callNumber === 3) {
+        sendToolCalls(res, [{ name: "write_file", arguments: { path: "api.txt", content: "v2\n" } }]);
+        return;
+      }
+      return "Wrote v2.";
+    }
+    if (workerName === "custom_b") {
+      if (callNumber === 1) {
+        sendToolCalls(res, [{ name: "write_file", arguments: { path: "custom.txt", content: "hello\n" } }]);
+        return;
+      }
+      if (callNumber === 2) {
+        return { statusCode: 500, errorMessage: "Transient failure on custom_b" };
+      }
+      const messages = Array.isArray(body?.messages) ? body.messages : [];
+      sawPriorHistoryOnRetry = messages.some(
+        (m) => m.role === "assistant" && Array.isArray(m.tool_calls) && m.tool_calls.length > 0,
+      );
+      return "Recovered custom_b with preserved actor.";
+    }
+    return `Done @${workerName}`;
+  });
+  const env = { ...process.env, PLUGIN_DATA: dataDir };
+
+  try {
+    const { swarmId, snapshot: snap1 } = await startMagpieSwarm(
+      {
+        title: "Custom WorkspaceRoot Skip Staleness Test",
+        model: TEST_MODEL_ID,
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        allowWrite: true,
+        isolatedWorktree: true,
+        background: false,
+        inheritWorkspaceRules: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+        workers: [
+          { name: "upstream_a", role: "author", task: "Write api.txt.", isolatedWorktree: true },
+          {
+            name: "custom_b",
+            role: "author",
+            dependsOn: ["upstream_a"],
+            task: "Write custom.txt in custom workspace.",
+            workspaceRoot: customWsDir,
+            isolatedWorktree: false,
+          },
+        ],
+        _createWorkerWorktree: async (args) => {
+          worktreeCreateCounts.set(args.workerName, (worktreeCreateCounts.get(args.workerName) || 0) + 1);
+          return createWorkerWorktree(args);
+        },
+      },
+      env,
+    );
+
+    assert.equal(snap1.status, "failed");
+    assert.equal(snap1.workers.find((w) => w.name === "custom_b").status, "failed");
+    assert.equal(worktreeCreateCounts.get("custom_b") || 0, 0);
+
+    // Update upstream_a so its snapshotCommit advances
+    await postToMagpieSwarm(
+      swarmId,
+      { from: "coordinator", to: ["@upstream_a"], kind: "fix_request", text: "Update api.txt to v2." },
+      env,
+    );
+    await waitForSwarmStatus(swarmId, env, ["failed"]);
+
+    // Retry custom_b -> must skip staleness invalidation and keep existing actor
+    await retryFailedWorkers(swarmId, { workers: ["custom_b"] }, env);
+    const snap2 = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+    assert.equal(snap2.status, "completed");
+    assert.equal(worktreeCreateCounts.get("custom_b") || 0, 0);
+    assert.equal(sawPriorHistoryOnRetry, true, "custom_b actor must be preserved when workspaceRoot differs");
+  } finally {
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(customWsDir, { recursive: true, force: true }).catch(() => {});
+  }
+});

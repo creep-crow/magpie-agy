@@ -2055,6 +2055,34 @@ function collectIsolatedUpstreamWorkers(runtime, worker) {
   return upstreams;
 }
 
+function hasStaleUpstreamWorktreeSnapshots(runtime, worker) {
+  if (!worker) return false;
+  const canStageFromSwarmRepo = !worker.customWorkspaceRoot || worker.customWorkspaceRoot === runtime.workspaceRoot;
+  if (!canStageFromSwarmRepo) {
+    return false;
+  }
+  const currentUpstreams = collectIsolatedUpstreamWorkers(runtime, worker);
+  const staged = worker.stagedUpstreamSnapshots;
+  if (currentUpstreams.length === 0) {
+    return Boolean(staged && typeof staged === "object" && Object.keys(staged).length > 0);
+  }
+  if (!staged || typeof staged !== "object") {
+    return true;
+  }
+  if (Object.keys(staged).length !== currentUpstreams.length) {
+    return true;
+  }
+  for (const upstream of currentUpstreams) {
+    if (!Object.hasOwn(staged, upstream.name)) {
+      return true;
+    }
+    if (!upstream.snapshotCommit || staged[upstream.name] !== upstream.snapshotCommit) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function getDeferredCleanupErrorPrefix(workerName) {
   return `Worker @${workerName} is still active after stop drain timeout`;
 }
@@ -2180,6 +2208,7 @@ function invalidateWorkerWorktreeRuntime(w, { discarded = false, clearHistory = 
   w.baseCommit = null;
   w.mainBaseCommit = null;
   w.snapshotCommit = null;
+  w.stagedUpstreamSnapshots = null;
   if ("actor" in w) {
     w.actor = null;
   }
@@ -2293,6 +2322,9 @@ async function executeWorkerJob(runtime, worker, reason) {
           worker.baseCommit = wt.baseCommit;
           worker.mainBaseCommit = wt.mainBaseCommit || wt.baseCommit;
           worker.snapshotCommit = wt.baseCommit;
+          worker.stagedUpstreamSnapshots = Object.fromEntries(
+            upstreamWorktrees.map((u) => [u.name, u.snapshotCommit || null]),
+          );
           worker.worktreeDiscarded = false;
           worker.worktreeMerged = false;
           if (Array.isArray(runtime.mergedWorktreeWorkers)) {
@@ -3252,6 +3284,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       baseCommit: null,
       mainBaseCommit: null,
       snapshotCommit: null,
+      stagedUpstreamSnapshots: null,
       stagingConflicts: null,
       verifyCommand,
       maxSteps: Math.max(1, Math.min(50, Number(spec?.maxSteps ?? params.maxSteps) || 16)),
@@ -3972,7 +4005,7 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
   );
 
   // Reset cascade-failed downstream dependents back to `pending`
-  const staleDownstreamWorktrees = [];
+  const staleWorktrees = [];
   for (const w of resetDownstreamWorkers) {
     w.status = "pending";
     w.error = null;
@@ -3983,8 +4016,9 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
     w.failedByUpstreamCascade = false;
     w.waitingOnPeer = null;
     w.inbox = [];
+    w.stagedUpstreamSnapshots = null;
     if (w.worktreePath) {
-      staleDownstreamWorktrees.push({
+      staleWorktrees.push({
         worktreePath: w.worktreePath,
         branch: w.branch || getWorkerWorktreeBranch(live.swarmId, w.name),
       });
@@ -3992,12 +4026,6 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
     } else if (w.isolatedWorktree) {
       invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
     }
-  }
-  if (staleDownstreamWorktrees.length > 0) {
-    await cleanupSwarmWorktrees({
-      workspaceRoot: live.workspaceRoot,
-      worktrees: staleDownstreamWorktrees,
-    }).catch(() => {});
   }
 
   // Prepare retried workers (preserving `done` workers untouched)
@@ -4008,7 +4036,15 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
     w.verifyResult = null;
     w.failedByUpstreamCascade = false;
     w.waitingOnPeer = null;
-    if (w.isolatedWorktree && (!w.worktreePath || !fs.existsSync(w.worktreePath))) {
+    const missingWorktree = w.isolatedWorktree && (!w.worktreePath || !fs.existsSync(w.worktreePath));
+    const staleUpstreams = hasStaleUpstreamWorktreeSnapshots(live, w);
+    if (missingWorktree || staleUpstreams) {
+      if (w.worktreePath) {
+        staleWorktrees.push({
+          worktreePath: w.worktreePath,
+          branch: w.branch || getWorkerWorktreeBranch(live.swarmId, w.name),
+        });
+      }
       invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
     }
     if (w.actor !== null) {
@@ -4022,6 +4058,12 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
     } else {
       w.inbox = [];
     }
+  }
+  if (staleWorktrees.length > 0) {
+    await cleanupSwarmWorktrees({
+      workspaceRoot: live.workspaceRoot,
+      worktrees: staleWorktrees,
+    }).catch(() => {});
   }
 
   deleteRecentRecoverableRuntime(dataDir, safeId);

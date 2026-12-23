@@ -1675,10 +1675,67 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   line-height: 1.35;
 }
 
+.input.input-warning {
+  border-color: var(--tx-warning);
+  box-shadow: 0 0 0 2px var(--bg-warning);
+}
+
 .input[aria-invalid="true"],
 .textarea[aria-invalid="true"],
 .select[aria-invalid="true"] {
   border-color: var(--tx-danger);
+  box-shadow: none;
+}
+
+.verify-shell-hint-slot:empty {
+  display: none;
+}
+
+.verify-shell-note {
+  font-size: 11px;
+  color: var(--tx-3);
+  line-height: 1.35;
+}
+
+.verify-shell-warning {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 2px;
+  padding: 6px 8px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--bd-warning);
+  background: var(--bg-warning);
+  color: var(--tx-warning);
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.verify-shell-warning-text {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+
+.verify-shell-warning-icon {
+  flex-shrink: 0;
+  font-size: 13px;
+  line-height: 1;
+}
+
+.verify-shell-enable-btn {
+  flex-shrink: 0;
+  border-color: var(--bd-warning);
+  background: var(--bg-1);
+  color: var(--tx-warning);
+}
+
+.verify-shell-enable-btn:hover {
+  border-color: var(--tx-warning);
+  background: var(--bg-warning);
 }
 
 .form-error-summary {
@@ -3324,24 +3381,29 @@ function handleCloneSwarm(triggerEl) {
   state.draft.allowWrite = writePerm.value;
   state.draft.allowShell = shellPerm.value;
   state.draft.model = (workers[0] && workers[0].model) || state.draft.model || "";
+  let clearedVerifyCount = 0;
   if (workers.length > 0) {
-    state.draft.workers = workers.map((w) => ({
-      name: String((w && w.name) || "worker"),
-      role: String((w && w.role) || "author"),
-      model: String((w && w.model) || ""),
-      dependsOn: Array.isArray(w && w.dependsOn) ? w.dependsOn.join(", ") : "",
-      verifyCommand: shellPerm.value
-        ? String(
-            (w && w.verifyCommand) || (w && w.verifyResult && w.verifyResult.command) || ""
-          )
-        : "",
-      task: String(
-        (w && w.task) ||
-          (w && w.lastSummary
-            ? "继续之前的工作：" + String(w.lastSummary).slice(0, 200)
-            : "继续 @" + String((w && w.name) || "worker") + " 的任务。")
-      ),
-    }));
+    state.draft.workers = workers.map((w) => {
+      const sourceVerifyCommand = String(
+        (w && w.verifyCommand) || (w && w.verifyResult && w.verifyResult.command) || ""
+      ).trim();
+      if (!shellPerm.value && sourceVerifyCommand) {
+        clearedVerifyCount += 1;
+      }
+      return {
+        name: String((w && w.name) || "worker"),
+        role: String((w && w.role) || "author"),
+        model: String((w && w.model) || ""),
+        dependsOn: Array.isArray(w && w.dependsOn) ? w.dependsOn.join(", ") : "",
+        verifyCommand: shellPerm.value ? sourceVerifyCommand : "",
+        task: String(
+          (w && w.task) ||
+            (w && w.lastSummary
+              ? "继续之前的工作：" + String(w.lastSummary).slice(0, 200)
+              : "继续 @" + String((w && w.name) || "worker") + " 的任务。")
+        ),
+      };
+    });
   }
 
   state.presetUndo = null;
@@ -3352,8 +3414,21 @@ function handleCloneSwarm(triggerEl) {
       : document.getElementById("btn-clone-swarm"));
   openLauncherDrawer(resolvedTrigger);
   if (writePerm.defaultedOff || shellPerm.defaultedOff) {
+    const clearedSuffix =
+      clearedVerifyCount > 0
+        ? "；已清空 " + clearedVerifyCount + " 个 Worker 的校验命令"
+        : "";
     showToast(
-      "已将蜂群配置克隆至新建草稿（原快照缺少权限字段或各成员权限不一致，已默认关闭相应开关，请按需手动勾选）。",
+      "已将蜂群配置克隆至新建草稿（原快照缺少权限字段或各成员权限不一致，已默认关闭相应开关，请按需手动勾选" +
+        clearedSuffix +
+        "）。",
+      "info"
+    );
+  } else if (clearedVerifyCount > 0) {
+    showToast(
+      "已将蜂群配置克隆至新建草稿（因未开启「允许执行命令」，已清空 " +
+        clearedVerifyCount +
+        " 个 Worker 的校验命令）。",
       "info"
     );
   } else {
@@ -3918,6 +3993,18 @@ function validateDraft(draft, scope) {
       byName.set(name, entry);
     }
 
+    const verifyCommand = String(w.verifyCommand || "").trim();
+    if (verifyCommand && !d.allowShell) {
+      errors.push({
+        fieldId: getLaunchFieldId(scope, "verifyCommand", i),
+        message:
+          "@" +
+          (name || "Worker " + (i + 1)) +
+          " 填写了校验命令，请先勾选「允许执行命令」或清空校验命令。",
+      });
+      workerValid = false;
+    }
+
     const spec = {
       name,
       role: w.role || "author",
@@ -3925,8 +4012,8 @@ function validateDraft(draft, scope) {
     };
     if (w.model && String(w.model).trim()) spec.model = String(w.model).trim();
     if (deps.length > 0) spec.dependsOn = deps;
-    if (d.allowShell && w.verifyCommand && String(w.verifyCommand).trim()) {
-      spec.verifyCommand = String(w.verifyCommand).trim();
+    if (d.allowShell && verifyCommand) {
+      spec.verifyCommand = verifyCommand;
     }
     if (workerValid) {
       cleanedWorkers.push(spec);
@@ -4008,6 +4095,7 @@ function validateDraft(draft, scope) {
 
 async function handleLaunchSwarm(formRoot) {
   syncDraftFromForm(formRoot);
+  syncLaunchFormVerifyShellHints(formRoot, Boolean(state.draft.allowShell));
   const scope = (formRoot && formRoot.getAttribute("data-launch-scope")) || "idle";
   const d = state.draft;
   const validation = validateDraft(d, scope);
@@ -5737,6 +5825,7 @@ function renderFormField(opts) {
   const errId = escapeHtml(getLaunchErrorId(opts.id));
   const fieldCls = opts.className ? "field " + opts.className : "field";
   const labelCls = opts.labelClassName ? ' class="' + opts.labelClassName + '"' : "";
+  const afterControlHtml = opts.afterControlHtml ? String(opts.afterControlHtml) : "";
   return (
     '<div class="' +
     fieldCls +
@@ -5749,11 +5838,68 @@ function renderFormField(opts) {
     escapeHtml(opts.label) +
     "</label>" +
     opts.controlHtml +
+    afterControlHtml +
     '<div id="' +
     errId +
     '" class="field-error hidden"></div>' +
     "</div>"
   );
+}
+
+function getVerifyShellHintState(verifyCommand, allowShell) {
+  if (allowShell) return "enabled";
+  return String(verifyCommand || "").trim() ? "warn" : "note";
+}
+
+function renderVerifyShellHintHtml(verifyCommand, allowShell) {
+  const hintState = getVerifyShellHintState(verifyCommand, allowShell);
+  if (hintState === "enabled") return "";
+  if (hintState === "warn") {
+    return (
+      '<div class="verify-shell-warning" role="status">' +
+      '<span class="verify-shell-warning-text">' +
+      '<span class="verify-shell-warning-icon" aria-hidden="true">&#9888;</span>' +
+      "<span>未开启「允许执行命令」，提交时将无法执行校验命令。</span>" +
+      "</span>" +
+      '<button type="button" class="btn btn-sm verify-shell-enable-btn" data-action="enable-allow-shell">开启命令执行权限</button>' +
+      "</div>"
+    );
+  }
+  return '<div class="verify-shell-note">需勾选上方「允许执行命令」才能运行校验命令。</div>';
+}
+
+function syncVerifyShellHintInRow(rowEl, allowShell, verifyCommandOverride) {
+  if (!rowEl) return;
+  const verifyInput = rowEl.querySelector('[data-field="verifyCommand"]');
+  const cmdVal =
+    verifyCommandOverride !== undefined
+      ? verifyCommandOverride
+      : verifyInput
+      ? verifyInput.value
+      : "";
+  const nextState = getVerifyShellHintState(cmdVal, Boolean(allowShell));
+  if (verifyInput) {
+    verifyInput.classList.toggle("input-warning", nextState === "warn");
+  }
+  const slot = rowEl.querySelector("[data-verify-shell-slot]");
+  if (slot && slot.getAttribute("data-verify-shell-state") !== nextState) {
+    slot.setAttribute("data-verify-shell-state", nextState);
+    slot.innerHTML = renderVerifyShellHintHtml(cmdVal, Boolean(allowShell));
+  }
+}
+
+function syncLaunchFormVerifyShellHints(formRoot, allowShellOverride) {
+  if (!formRoot) return;
+  const shellEl = formRoot.querySelector('[data-top-check="allowShell"]');
+  const allowShell =
+    allowShellOverride !== undefined
+      ? Boolean(allowShellOverride)
+      : shellEl
+      ? Boolean(shellEl.checked)
+      : Boolean(state.draft.allowShell);
+  formRoot.querySelectorAll(".worker-draft-row").forEach((rowEl) => {
+    syncVerifyShellHintInRow(rowEl, allowShell);
+  });
 }
 
 function getWorkerTaskPlaceholder(w) {
@@ -5872,9 +6018,19 @@ function renderWorkerFieldset(scope, w, idx, totalWorkers, listId) {
       controlHtml:
         '<input id="' +
         escapeHtml(verifyId) +
-        '" class="input mono" data-field="verifyCommand" placeholder="校验命令（可选，如 npm test 或 node --check ...）" value="' +
+        '" class="input mono' +
+        (getVerifyShellHintState(w.verifyCommand, Boolean(state.draft.allowShell)) === "warn"
+          ? " input-warning"
+          : "") +
+        '" data-field="verifyCommand" placeholder="校验命令（可选，如 npm test 或 node --check ...）" value="' +
         escapeHtml(w.verifyCommand) +
         '" />',
+      afterControlHtml:
+        '<div class="verify-shell-hint-slot" data-verify-shell-slot data-verify-shell-state="' +
+        getVerifyShellHintState(w.verifyCommand, Boolean(state.draft.allowShell)) +
+        '">' +
+        renderVerifyShellHintHtml(w.verifyCommand, Boolean(state.draft.allowShell)) +
+        "</div>",
     }) +
     "</fieldset>"
   );
@@ -6081,6 +6237,8 @@ function patchWorkerRowElement(rowEl, scope, w, idx, totalWorkers, listId, force
     }
   }
 
+  syncVerifyShellHintInRow(rowEl, Boolean(state.draft.allowShell));
+
   const removeBtn = rowEl.querySelector('[data-action="remove-worker"]');
   if (removeBtn) {
     removeBtn.setAttribute("data-idx", String(idx));
@@ -6155,7 +6313,12 @@ function patchLaunchForm(formRoot, scope, opts) {
   const listEl = formRoot.querySelector(".worker-draft-list");
   if (!listEl) return;
   const existingRows = Array.from(listEl.querySelectorAll(":scope > .worker-draft-row"));
-  if (!o.syncWorkers && existingRows.length === d.workers.length) return;
+  if (!o.syncWorkers && existingRows.length === d.workers.length) {
+    if (o.syncTopFields) {
+      syncLaunchFormVerifyShellHints(formRoot, Boolean(d.allowShell));
+    }
+    return;
+  }
 
   const total = d.workers.length;
   const sharedCount = Math.min(existingRows.length, total);
@@ -7501,8 +7664,27 @@ function wireEvents() {
 
   const handleLaunchFieldEdit = (ev) => {
     const target = ev.target;
-    if (target && target.closest && target.closest(".launch-form") && target.getAttribute("aria-invalid") === "true") {
+    const formRoot = target && target.closest ? target.closest(".launch-form") : null;
+    if (!formRoot) return;
+    if (target.getAttribute("aria-invalid") === "true") {
       clearLaunchFieldError(target);
+    }
+    if (target.getAttribute("data-top-check") === "allowShell") {
+      const enabled = Boolean(target.checked);
+      state.draft.allowShell = enabled;
+      if (enabled) {
+        formRoot
+          .querySelectorAll('[data-field="verifyCommand"][aria-invalid="true"]')
+          .forEach((el) => {
+            clearLaunchFieldError(el);
+          });
+      }
+      syncLaunchFormVerifyShellHints(formRoot, enabled);
+    } else if (target.getAttribute("data-field") === "verifyCommand") {
+      const rowEl = target.closest(".worker-draft-row");
+      const shellEl = formRoot.querySelector('[data-top-check="allowShell"]');
+      const allowShell = shellEl ? Boolean(shellEl.checked) : Boolean(state.draft.allowShell);
+      syncVerifyShellHintInRow(rowEl, allowShell, target.value);
     }
   };
   document.addEventListener("input", handleLaunchFieldEdit);
@@ -7851,6 +8033,25 @@ function wireEvents() {
       if (action === "dismiss-preset-undo") {
         state.presetUndo = null;
         patchLaunchForm(formRoot, scope, { busyOnly: true });
+        return;
+      }
+      if (action === "enable-allow-shell") {
+        const rowEl = btn.closest(".worker-draft-row");
+        const verifyInput = rowEl && rowEl.querySelector('[data-field="verifyCommand"]');
+        state.draft.allowShell = true;
+        const shellEl = formRoot.querySelector('[data-top-check="allowShell"]');
+        if (shellEl) shellEl.checked = true;
+        formRoot
+          .querySelectorAll('[data-field="verifyCommand"][aria-invalid="true"]')
+          .forEach((el) => {
+            clearLaunchFieldError(el);
+          });
+        syncLaunchFormVerifyShellHints(formRoot, true);
+        if (verifyInput && typeof verifyInput.focus === "function") {
+          verifyInput.focus();
+        } else if (shellEl && typeof shellEl.focus === "function") {
+          shellEl.focus();
+        }
         return;
       }
       if (action === "submit-launch") {

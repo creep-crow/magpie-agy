@@ -9,6 +9,13 @@ const GIT_MAX_BUFFER = 10 * 1024 * 1024;
 const DEFAULT_WORKTREE_CONCURRENCY = 6;
 const GIT_ADD_BATCH_SIZE = 100;
 const SNAPSHOT_GIT_AUTHOR_ARGS = ["-c", "user.name=Magpie Swarm", "-c", "user.email=magpie-swarm@local"];
+const DEFAULT_PREVIEW_MAX_BYTES = 48 * 1024;
+const MIN_PREVIEW_MAX_BYTES = 1024;
+const MAX_PREVIEW_MAX_BYTES = 128 * 1024;
+const DEFAULT_PREVIEW_MAX_LINES = 500;
+const MIN_PREVIEW_MAX_LINES = 20;
+const MAX_PREVIEW_MAX_LINES = 2000;
+const BINARY_PROBE_BYTES = 8192;
 
 function createWorktreeAbortError(message = "Worktree operation aborted.") {
   const err = new Error(message);
@@ -993,19 +1000,239 @@ export async function getWorktreeSummary(worktreePath, baseCommit = null) {
   return { modifiedFiles, diffStat };
 }
 
+function clampPreviewLimit(value, fallback, min, max) {
+  const num = Number(value);
+  if (!Number.isFinite(num) || num <= 0) return fallback;
+  return Math.max(min, Math.min(max, Math.floor(num)));
+}
+
+function isBinaryBuffer(buf) {
+  const len = Math.min(buf.length, BINARY_PROBE_BYTES);
+  for (let i = 0; i < len; i++) {
+    if (buf[i] === 0) return true;
+  }
+  return false;
+}
+
+function truncateDiffText(rawText, maxBytes, maxLines) {
+  const text = String(rawText || "");
+  const totalBytes = Buffer.byteLength(text, "utf8");
+  const lines = text ? text.split("\n") : [];
+  const totalLines = lines.length;
+
+  if (totalBytes <= maxBytes && totalLines <= maxLines) {
+    return {
+      patch: text,
+      truncated: false,
+      truncationReason: null,
+      totalBytes,
+      totalLines,
+      patchBytes: totalBytes,
+    };
+  }
+
+  const kept = [];
+  let usedBytes = 0;
+  let reason = null;
+  for (let i = 0; i < lines.length; i++) {
+    if (kept.length >= maxLines) {
+      reason = "max-lines";
+      break;
+    }
+    const line = lines[i];
+    const lineBytes = Buffer.byteLength(kept.length > 0 ? `\n${line}` : line, "utf8");
+    if (usedBytes + lineBytes > maxBytes) {
+      if (kept.length === 0) {
+        // Keep at least a bounded prefix of the first line
+        const prefix = Buffer.from(line, "utf8")
+          .subarray(0, Math.max(64, maxBytes - 64))
+          .toString("utf8");
+        kept.push(prefix);
+        usedBytes = Buffer.byteLength(prefix, "utf8");
+      }
+      reason = "max-bytes";
+      break;
+    }
+    kept.push(line);
+    usedBytes += lineBytes;
+  }
+
+  const notice = `\n... [diff truncated (${reason || "limit"}): showing ${kept.length}/${totalLines} lines, ${usedBytes}/${totalBytes} bytes]`;
+  const patch = kept.join("\n") + notice;
+  return {
+    patch,
+    truncated: true,
+    truncationReason: reason || "limit",
+    totalBytes,
+    totalLines,
+    patchBytes: Buffer.byteLength(patch, "utf8"),
+  };
+}
+
+async function buildUntrackedFileDiff(absWorktree, rel, maxBytes, maxLines) {
+  const check = await validateConfinedWorktreePath(absWorktree, rel, { requireRegularFile: true });
+  if (!check.ok) {
+    return {
+      binary: false,
+      patch: `Unable to preview untracked file "${rel}" (${check.reason}).`,
+      truncated: false,
+      truncationReason: null,
+      totalBytes: 0,
+      totalLines: 0,
+      patchBytes: 0,
+    };
+  }
+
+  let st;
+  try {
+    st = await fsp.stat(check.absPath);
+  } catch {
+    return {
+      binary: false,
+      patch: `Unable to stat untracked file "${rel}".`,
+      truncated: false,
+      truncationReason: null,
+      totalBytes: 0,
+      totalLines: 0,
+      patchBytes: 0,
+    };
+  }
+
+  const totalFileBytes = st.size || 0;
+  // Read slightly more than maxBytes so we can detect binary + accurately mark truncation without reading huge files
+  const readCap = Math.min(totalFileBytes, Math.max(maxBytes + 4096, BINARY_PROBE_BYTES));
+  let buf = Buffer.alloc(0);
+  if (readCap > 0) {
+    const fh = await fsp.open(check.absPath, "r");
+    try {
+      buf = Buffer.alloc(readCap);
+      const { bytesRead } = await fh.read(buf, 0, readCap, 0);
+      buf = buf.subarray(0, bytesRead);
+    } finally {
+      await fh.close();
+    }
+  }
+
+  if (isBinaryBuffer(buf)) {
+    const notice = `Binary file ${rel} added (${totalFileBytes} bytes; preview omitted).`;
+    return {
+      binary: true,
+      patch: notice,
+      truncated: false,
+      truncationReason: null,
+      totalBytes: totalFileBytes,
+      totalLines: 0,
+      patchBytes: Buffer.byteLength(notice, "utf8"),
+    };
+  }
+
+  if (totalFileBytes === 0) {
+    const emptyPatch = `--- /dev/null\n+++ b/${rel}\n@@ -0,0 +0,0 @@\n(empty file added)`;
+    return {
+      binary: false,
+      patch: emptyPatch,
+      truncated: false,
+      truncationReason: null,
+      totalBytes: 0,
+      totalLines: 0,
+      patchBytes: Buffer.byteLength(emptyPatch, "utf8"),
+    };
+  }
+
+  const content = buf.toString("utf8");
+  const rawLines = content.split("\n");
+  if (rawLines.length > 0 && rawLines[rawLines.length - 1] === "") {
+    rawLines.pop();
+  }
+  const header = `--- /dev/null\n+++ b/${rel}\n@@ -0,0 +1,${rawLines.length} @@`;
+  const body = rawLines.map((l) => `+${l}`).join("\n");
+  const fullPatch = `${header}\n${body}`;
+  const res = truncateDiffText(fullPatch, maxBytes, maxLines);
+  if (totalFileBytes > readCap && !res.truncated) {
+    const notice = `\n... [diff truncated (max-bytes): file size ${totalFileBytes} bytes exceeds preview read limit]`;
+    res.patch += notice;
+    res.truncated = true;
+    res.truncationReason = "max-bytes";
+    res.totalBytes = totalFileBytes;
+    res.patchBytes = Buffer.byteLength(res.patch, "utf8");
+  } else if (totalFileBytes > readCap) {
+    res.totalBytes = totalFileBytes;
+  }
+  return {
+    binary: false,
+    ...res,
+  };
+}
+
+async function buildWorkerFileDiff(entry, rel, action, maxBytes, maxLines) {
+  const diffRef = entry.baseCommit || "HEAD";
+  let stdout = "";
+  try {
+    const res = await runGit(
+      ["-c", "core.quotepath=false", "diff", "--no-ext-diff", "--no-color", diffRef, "--", rel],
+      entry.worktreePath,
+    );
+    stdout = res.stdout || "";
+  } catch {
+    stdout = "";
+  }
+
+  if (!stdout.trim()) {
+    if (action === "added") {
+      return buildUntrackedFileDiff(entry.worktreePath, rel, maxBytes, maxLines);
+    }
+    if (action === "deleted") {
+      const notice = `--- a/${rel}\n+++ /dev/null\n(file deleted)`;
+      return {
+        binary: false,
+        patch: notice,
+        truncated: false,
+        truncationReason: null,
+        totalBytes: Buffer.byteLength(notice, "utf8"),
+        totalLines: 3,
+        patchBytes: Buffer.byteLength(notice, "utf8"),
+      };
+    }
+    return {
+      binary: false,
+      patch: "",
+      truncated: false,
+      truncationReason: null,
+      totalBytes: 0,
+      totalLines: 0,
+      patchBytes: 0,
+    };
+  }
+
+  if (/^Binary files .+ differ$/m.test(stdout) || /^GIT binary patch$/m.test(stdout)) {
+    const notice = `Binary file ${rel} ${action === "added" ? "added" : action === "deleted" ? "deleted" : "modified"} (preview omitted).`;
+    return {
+      binary: true,
+      patch: notice,
+      truncated: false,
+      truncationReason: null,
+      totalBytes: Buffer.byteLength(stdout, "utf8"),
+      totalLines: 0,
+      patchBytes: Buffer.byteLength(notice, "utf8"),
+    };
+  }
+
+  const trimmed = truncateDiffText(stdout.trimEnd(), maxBytes, maxLines);
+  return {
+    binary: false,
+    ...trimmed,
+  };
+}
+
 /**
- * Inspects all worker worktrees for modified/added/deleted/untracked files, checks for
- * cross-worker overlaps, dirty main working tree conflicts, HEAD drift since each worker's
- * resolved baseCommit, and path/symlink confinement BEFORE modifying workspaceRoot.
- * Applies changes atomically (all-or-nothing): when any preflight conflict exists, zero files
- * are written to repoRoot and `{ ok: false, mergedWorkers: [], conflicts, filesApplied: [] }`
- * is returned; if an I/O error occurs mid-apply, all previously written/deleted files and
- * newly created directories are rolled back before rethrowing.
+ * Runs read-only preflight analysis across worker worktrees: collects changes, resolves
+ * DAG ancestor-descendant edits, and checks for worker-overlap, dirty-main, main-advanced,
+ * symlink/path confinement, and unresolved-base-commit conflicts without mutating repoRoot.
  */
-export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
+async function analyzeSwarmWorktrees({ workspaceRoot, workers = [] }) {
   const gitInfo = await detectGitRepo(workspaceRoot);
   if (!gitInfo.isGitRepo || !gitInfo.repoRoot) {
-    throw new Error(`Cannot merge worktrees: "${workspaceRoot}" is not inside a Git repository.`);
+    throw new Error(`Cannot inspect worktrees: "${workspaceRoot}" is not inside a Git repository.`);
   }
   const repoRoot = gitInfo.repoRoot;
 
@@ -1273,6 +1500,171 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
   }
 
   const conflicts = [...overlapConflicts, ...dirtyMainConflicts, ...mainAdvancedConflicts, ...confinementConflicts];
+  return {
+    repoRoot,
+    mainHead,
+    workerEntries,
+    conflicts,
+    plannedOperations,
+  };
+}
+
+/**
+ * Read-only dry-run preview of isolated worker worktrees. Reuses all merge preflight checks
+ * and returns per-worker `diffStat`, preflight `conflicts`, file lists, and bounded unified diffs
+ * against each worker's `baseCommit` (including untracked files) without mutating `repoRoot`.
+ */
+export async function previewSwarmWorktrees({
+  workspaceRoot,
+  workers = [],
+  file = null,
+  maxBytes = DEFAULT_PREVIEW_MAX_BYTES,
+  maxLines = DEFAULT_PREVIEW_MAX_LINES,
+}) {
+  const effectiveMaxBytes = clampPreviewLimit(
+    maxBytes,
+    DEFAULT_PREVIEW_MAX_BYTES,
+    MIN_PREVIEW_MAX_BYTES,
+    MAX_PREVIEW_MAX_BYTES,
+  );
+  const effectiveMaxLines = clampPreviewLimit(
+    maxLines,
+    DEFAULT_PREVIEW_MAX_LINES,
+    MIN_PREVIEW_MAX_LINES,
+    MAX_PREVIEW_MAX_LINES,
+  );
+  const targetFile = typeof file === "string" && file.trim() ? normalizePosixRel(file.trim()) : null;
+
+  const { repoRoot, mainHead, workerEntries, conflicts } = await analyzeSwarmWorktrees({
+    workspaceRoot,
+    workers,
+  });
+
+  // Compute diffStat per worker in parallel (read-only)
+  const summaries = await mapWithConcurrency(workerEntries, DEFAULT_WORKTREE_CONCURRENCY, async (entry) => {
+    try {
+      const sum = await getWorktreeSummary(entry.worktreePath, entry.baseCommit);
+      return sum.diffStat || "";
+    } catch {
+      return "";
+    }
+  });
+
+  let remainingBytes = effectiveMaxBytes;
+  let totalFiles = 0;
+  let anyTruncated = false;
+  const previewWorkers = [];
+
+  for (let i = 0; i < workerEntries.length; i++) {
+    const entry = workerEntries[i];
+    const diffStat = summaries[i] || "";
+    const workerConflicts = conflicts.filter((c) => Array.isArray(c.workers) && c.workers.includes(entry.name));
+    const sortedPaths = Array.from(entry.changes.keys()).sort((a, b) => a.localeCompare(b));
+    totalFiles += sortedPaths.length;
+
+    const files = [];
+    let workerTruncated = false;
+
+    for (const rel of sortedPaths) {
+      const status = entry.changes.get(rel) || "modified";
+      const fileConflicts = workerConflicts.filter((c) => c.file === rel || c.file === "*");
+      const matchesFilter = !targetFile || rel === targetFile;
+
+      if (!matchesFilter) {
+        files.push({
+          path: rel,
+          status,
+          binary: false,
+          patch: null,
+          truncated: false,
+          omitted: true,
+          totalBytes: 0,
+          totalLines: 0,
+          conflicts: fileConflicts,
+        });
+        continue;
+      }
+
+      if (remainingBytes < 256) {
+        workerTruncated = true;
+        anyTruncated = true;
+        files.push({
+          path: rel,
+          status,
+          binary: false,
+          patch: null,
+          truncated: true,
+          omitted: true,
+          truncationReason: "budget-exhausted",
+          totalBytes: 0,
+          totalLines: 0,
+          conflicts: fileConflicts,
+        });
+        continue;
+      }
+
+      const diffRes = await buildWorkerFileDiff(entry, rel, status, remainingBytes, effectiveMaxLines);
+      remainingBytes = Math.max(0, remainingBytes - (diffRes.patchBytes || 0));
+      if (diffRes.truncated) {
+        workerTruncated = true;
+        anyTruncated = true;
+      }
+      files.push({
+        path: rel,
+        status,
+        binary: Boolean(diffRes.binary),
+        patch: diffRes.patch,
+        truncated: Boolean(diffRes.truncated),
+        omitted: false,
+        ...(diffRes.truncationReason ? { truncationReason: diffRes.truncationReason } : {}),
+        totalBytes: diffRes.totalBytes || 0,
+        totalLines: diffRes.totalLines || 0,
+        conflicts: fileConflicts,
+      });
+    }
+
+    previewWorkers.push({
+      name: entry.name,
+      branch: entry.branch,
+      worktreePath: entry.worktreePath,
+      baseCommit: entry.baseCommit,
+      mainBaseCommit: entry.mainBaseCommit,
+      dependsOn: [...(entry.dependsOn || [])],
+      diffStat,
+      conflicts: workerConflicts,
+      files,
+      truncated: workerTruncated,
+    });
+  }
+
+  return {
+    ok: conflicts.length === 0,
+    repoRoot,
+    mainHead,
+    conflicts,
+    workers: previewWorkers,
+    totalFiles,
+    truncated: anyTruncated,
+    maxBytes: effectiveMaxBytes,
+    maxLines: effectiveMaxLines,
+    ...(targetFile ? { file: targetFile } : {}),
+  };
+}
+
+/**
+ * Inspects all worker worktrees for modified/added/deleted/untracked files, checks for
+ * cross-worker overlaps, dirty main working tree conflicts, HEAD drift since each worker's
+ * resolved baseCommit, and path/symlink confinement BEFORE modifying workspaceRoot.
+ * Applies changes atomically (all-or-nothing): when any preflight conflict exists, zero files
+ * are written to repoRoot and `{ ok: false, mergedWorkers: [], conflicts, filesApplied: [] }`
+ * is returned; if an I/O error occurs mid-apply, all previously written/deleted files and
+ * newly created directories are rolled back before rethrowing.
+ */
+export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
+  const { repoRoot, workerEntries, conflicts, plannedOperations } = await analyzeSwarmWorktrees({
+    workspaceRoot,
+    workers,
+  });
 
   // 4. Atomic all-or-nothing gate: abort without mutating repoRoot if any preflight conflict exists
   if (conflicts.length > 0) {

@@ -16,12 +16,14 @@ import {
   warmupMagpieGateway,
 } from "./magpie-client.mjs";
 import {
+  discardMagpieSwarmWorktrees,
   getMagpieSwarmDeltaSnapshot,
   getMagpieSwarmLiveMeta,
   getMagpieSwarmSnapshot,
   listMagpieSwarms,
   mergeMagpieSwarmWorktrees,
   postToMagpieSwarm,
+  previewMagpieSwarmWorktrees,
   retryFailedWorkers,
   startMagpieSwarm,
   stopAllActiveMagpieSwarms,
@@ -73,6 +75,56 @@ function normalizeStringArrayArg(val) {
       .filter(Boolean);
   }
   return [];
+}
+
+function normalizeOptionalWorkerFilterArg(rawWorkers) {
+  if (rawWorkers === undefined) return undefined;
+  if (rawWorkers === null) {
+    throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
+  }
+  const validateArray = (items) => {
+    if (items.length === 0) {
+      throw new Error("'workers' cannot be empty; omit 'workers' to target all workers.");
+    }
+    const seen = new Set();
+    const cleanedNames = [];
+    for (const item of items) {
+      if (typeof item !== "string") {
+        throw new Error("'workers' must contain only non-empty worker name strings.");
+      }
+      const cleaned = item.trim().replace(/^@/, "").trim();
+      if (!cleaned) {
+        throw new Error("'workers' must contain only non-empty worker name strings.");
+      }
+      if (seen.has(cleaned)) continue;
+      seen.add(cleaned);
+      cleanedNames.push(cleaned);
+    }
+    return cleanedNames;
+  };
+  if (Array.isArray(rawWorkers)) {
+    return validateArray(rawWorkers);
+  }
+  if (typeof rawWorkers === "string") {
+    const trimmed = rawWorkers.trim();
+    if (!trimmed) {
+      throw new Error("'workers' cannot be empty; omit 'workers' to target all workers.");
+    }
+    if (trimmed.startsWith("[")) {
+      let parsed;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
+      }
+      if (!Array.isArray(parsed)) {
+        throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
+      }
+      return validateArray(parsed);
+    }
+    return validateArray(trimmed.split(/[\r\n,]+/));
+  }
+  throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
 }
 
 function normalizeObjectArrayArg(val, fieldName) {
@@ -222,6 +274,7 @@ function trimStructuredPayload(payload, boardKey, maxBytes = MAX_STRUCTURED_SNAP
         ...w,
         task: typeof w?.task === "string" ? truncateText(w.task, s.summaryChars) : w?.task,
         filesRead: Array.isArray(w?.filesRead) ? w.filesRead.slice(0, s.maxFilesRead) : [],
+        diffStat: typeof w?.diffStat === "string" ? truncateText(w.diffStat, s.summaryChars) : w?.diffStat,
         verifyResult: trimVerifyResult(w?.verifyResult, s.verifyChars),
         lastSummary: typeof w?.lastSummary === "string" ? truncateText(w.lastSummary, s.summaryChars) : w?.lastSummary,
         error: typeof w?.error === "string" ? truncateText(w.error, s.summaryChars) : w?.error,
@@ -851,6 +904,73 @@ function formatWorktreeMergeMarkdown(snapshot, mergeResult) {
   return lines.join("\n");
 }
 
+function formatWorktreeDiffMarkdown(snapshot, diffPreview) {
+  const workers = Array.isArray(diffPreview?.workers) ? diffPreview.workers : [];
+  const conflicts = Array.isArray(diffPreview?.conflicts) ? diffPreview.conflicts : [];
+  const lines = [
+    `# Magpie Swarm Worktree Diff Preview (\`${snapshot?.swarmId || "unknown"}\`)`,
+    `- **Preflight**: ${diffPreview?.ok ? "✅ Clean (no conflicts)" : `⚠️ ${conflicts.length} conflict(s) detected`}`,
+    `- **Workers**: ${workers.length} | **Files**: ${diffPreview?.totalFiles || 0}${diffPreview?.truncated ? " (truncated)" : ""}`,
+  ];
+  if (diffPreview?.file) {
+    lines.push(`- **File Filter**: \`${diffPreview.file}\``);
+  }
+  if (conflicts.length > 0) {
+    lines.push("", "### Preflight Conflicts");
+    for (const c of conflicts) {
+      const involved =
+        Array.isArray(c.workers) && c.workers.length ? ` (${c.workers.map((n) => `@${n}`).join(", ")})` : "";
+      const missing =
+        Array.isArray(c.missingDependencies) && c.missingDependencies.length
+          ? ` — missing: ${c.missingDependencies.map((d) => `@${d}`).join(", ")}`
+          : "";
+      lines.push(`- \`${c.file || "*"}\`: ${c.reason || "conflict"}${involved}${missing}`);
+    }
+  }
+  if (workers.length === 0) {
+    lines.push("", "_No preserved isolated worktrees found._");
+    return lines.join("\n");
+  }
+  for (const w of workers) {
+    lines.push("", `## @${w.name} (${w.status || "unknown"}) — ${w.files?.length || 0} file(s)`);
+    if (w.diffStat) {
+      lines.push("```text", w.diffStat, "```");
+    }
+    for (const f of w.files || []) {
+      const tag = f.binary ? " [binary]" : f.omitted ? " [omitted]" : f.truncated ? " [truncated]" : "";
+      lines.push(`- \`${f.path}\` (${f.status})${tag}`);
+      if (typeof f.patch === "string" && f.patch) {
+        lines.push("```diff", f.patch, "```");
+      }
+    }
+  }
+  return lines.join("\n");
+}
+
+function formatWorktreeDiscardMarkdown(snapshot, discardResult) {
+  const ok = Boolean(discardResult?.ok);
+  const discarded = Array.isArray(discardResult?.discardedWorkers) ? discardResult.discardedWorkers : [];
+  const remaining = Array.isArray(discardResult?.remainingWorkers) ? discardResult.remainingWorkers : [];
+  const errors = Array.isArray(discardResult?.errors) ? discardResult.errors : [];
+  const lines = [
+    `# Magpie Swarm Worktree Discard (\`${snapshot?.swarmId || "unknown"}\`)`,
+    `- **Result**: ${ok ? "✅ Discarded cleanly" : "⚠️ Discard incomplete"}`,
+    discarded.length > 0
+      ? `- **Discarded Workers**: ${discarded.map((w) => `\`@${w}\``).join(", ")}`
+      : "- **Discarded Workers**: none",
+    remaining.length > 0
+      ? `- **Remaining Preserved Worktrees**: ${remaining.map((w) => `\`@${w}\``).join(", ")}`
+      : "- **Remaining Preserved Worktrees**: 0",
+  ];
+  if (errors.length > 0) {
+    lines.push("", "### Errors");
+    for (const err of errors) {
+      lines.push(`- ${err}`);
+    }
+  }
+  return lines.join("\n");
+}
+
 async function runDoctorCheck(cfg, { cliMode: _cliMode = false } = {}) {
   const started = Date.now();
   try {
@@ -1065,14 +1185,14 @@ const TOOL_DEFINITIONS = [
     name: "magpie_swarm_control",
     title: "Magpie Swarm Control",
     description:
-      "Inspect status, read the message board, send @mention messages to wake workers, retry failed workers, list persistent swarms, stop a running swarm, or merge isolated git worktrees.",
+      "Inspect status, read the message board, send @mention messages to wake workers, retry failed workers, list persistent swarms, stop a running swarm, preview isolated worktree diffs, selectively merge completed worktrees, or discard preserved worktrees.",
     _meta: SWARM_UI_META,
     inputSchema: {
       type: "object",
       properties: {
         action: {
           type: "string",
-          enum: ["status", "board", "send", "retry", "list", "stop", "merge"],
+          enum: ["status", "board", "send", "retry", "list", "stop", "merge", "diff", "discard"],
           description: "Control action to execute.",
         },
         swarmId: { type: "string", description: "Target swarm ID (defaults to the most recent swarm if omitted)." },
@@ -1093,7 +1213,16 @@ const TOOL_DEFINITIONS = [
           type: "array",
           items: { type: "string" },
           description:
-            "Optional list of failed worker names to retry for action='retry' (defaults to all failed workers).",
+            "Optional list of worker names to filter for action='retry', action='diff', action='merge', or action='discard'.",
+        },
+        file: {
+          type: "string",
+          description:
+            "Optional relative file path filter for action='diff' to load a single file's bounded unified diff.",
+        },
+        maxBytes: {
+          type: "integer",
+          description: "Optional maximum diff byte budget for action='diff' (clamped between 1024 and 131072).",
         },
         cleanupWorktrees: {
           type: "boolean",
@@ -1379,12 +1508,60 @@ const TOOL_DEFINITIONS = [
   },
   {
     name: "magpie_ui_merge_worktrees",
-    description: "App-only: merge completed isolated git worktrees into workspaceRoot from the Swarm UI.",
+    description:
+      "App-only: merge selected (or all) completed isolated git worktrees into workspaceRoot from the Swarm UI.",
     _meta: APP_ONLY_META,
     inputSchema: {
       type: "object",
       properties: {
         swarmId: { type: "string" },
+        workers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of completed worker names to merge selectively.",
+        },
+      },
+      required: ["swarmId"],
+    },
+  },
+  {
+    name: "magpie_ui_preview_worktree_diff",
+    description: "App-only: read-only preview of preserved isolated worktree diffs, diffStat, and preflight conflicts.",
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarmId: { type: "string" },
+        workers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of worker names to preview.",
+        },
+        file: {
+          type: "string",
+          description: "Optional relative file path to load its bounded unified diff.",
+        },
+        maxBytes: {
+          type: "integer",
+          description: "Optional maximum byte budget for returned unified diffs.",
+        },
+      },
+      required: ["swarmId"],
+    },
+  },
+  {
+    name: "magpie_ui_discard_worktrees",
+    description: "App-only: discard selected (or all remaining) preserved isolated worktrees from the Swarm UI.",
+    _meta: APP_ONLY_META,
+    inputSchema: {
+      type: "object",
+      properties: {
+        swarmId: { type: "string" },
+        workers: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of worker names whose preserved worktrees should be discarded.",
+        },
       },
       required: ["swarmId"],
     },
@@ -1657,13 +1834,52 @@ class MagpieMcpServer {
     return { snapshot, cleanupStatus, cleanupErrors, remainingCount };
   }
 
-  async #mergeSwarmWorktrees(swarmId) {
-    const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, process.env);
+  async #mergeSwarmWorktrees(swarmId, args = {}) {
+    const workers = normalizeOptionalWorkerFilterArg(args.workers);
+    const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(
+      swarmId,
+      process.env,
+      workers !== undefined ? { workers } : {},
+    );
     return {
       text: formatWorktreeMergeMarkdown(snapshot, mergeResult),
       structuredContent: {
         swarm: trimSnapshotForPayload(snapshot),
         mergeResult,
+      },
+    };
+  }
+
+  async #previewSwarmWorktrees(swarmId, args = {}) {
+    const workers = normalizeOptionalWorkerFilterArg(args.workers);
+    const file = typeof args.file === "string" && args.file.trim() ? args.file.trim() : undefined;
+    const maxBytes = Number.isFinite(Number(args.maxBytes)) ? Number(args.maxBytes) : undefined;
+    const { snapshot, diffPreview } = await previewMagpieSwarmWorktrees(swarmId, process.env, {
+      ...(workers !== undefined ? { workers } : {}),
+      ...(file ? { file } : {}),
+      ...(maxBytes !== undefined ? { maxBytes } : {}),
+    });
+    return {
+      text: formatWorktreeDiffMarkdown(snapshot, diffPreview),
+      structuredContent: {
+        swarm: trimSnapshotForPayload(snapshot),
+        diffPreview,
+      },
+    };
+  }
+
+  async #discardSwarmWorktrees(swarmId, args = {}) {
+    const workers = normalizeOptionalWorkerFilterArg(args.workers);
+    const { snapshot, discardResult } = await discardMagpieSwarmWorktrees(
+      swarmId,
+      process.env,
+      workers !== undefined ? { workers } : {},
+    );
+    return {
+      text: formatWorktreeDiscardMarkdown(snapshot, discardResult),
+      structuredContent: {
+        swarm: trimSnapshotForPayload(snapshot),
+        discardResult,
       },
     };
   }
@@ -1772,7 +1988,15 @@ class MagpieMcpServer {
       }
       if (action === "merge") {
         const swarmId = await this.resolveSwarmId(args.swarmId);
-        return this.#mergeSwarmWorktrees(swarmId);
+        return this.#mergeSwarmWorktrees(swarmId, args);
+      }
+      if (action === "diff") {
+        const swarmId = await this.resolveSwarmId(args.swarmId);
+        return this.#previewSwarmWorktrees(swarmId, args);
+      }
+      if (action === "discard") {
+        const swarmId = await this.resolveSwarmId(args.swarmId);
+        return this.#discardSwarmWorktrees(swarmId, args);
       }
       throw new Error(`Unknown magpie_swarm_control action "${action}".`);
     }
@@ -1950,7 +2174,17 @@ class MagpieMcpServer {
 
     if (name === "magpie_ui_merge_worktrees") {
       const swarmId = this.#requireSwarmId(args.swarmId);
-      return this.#mergeSwarmWorktrees(swarmId);
+      return this.#mergeSwarmWorktrees(swarmId, args);
+    }
+
+    if (name === "magpie_ui_preview_worktree_diff") {
+      const swarmId = this.#requireSwarmId(args.swarmId);
+      return this.#previewSwarmWorktrees(swarmId, args);
+    }
+
+    if (name === "magpie_ui_discard_worktrees") {
+      const swarmId = this.#requireSwarmId(args.swarmId);
+      return this.#discardSwarmWorktrees(swarmId, args);
     }
 
     if (name === "magpie_ui_start_swarm") {

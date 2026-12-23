@@ -80,6 +80,7 @@ node scripts/mcp-server.mjs --cli swarm-status --id SWARM_ID --board --since 0
 - 在 Git 项目中启用 `isolatedWorktree` 并保持 `autoMergeWorktrees` 关闭，即可先审阅再手动合并。使用独立工作树的后续成员可以在合并前检查前置成员的改动。
 - 合并前先核对看板上的文件和验证结果。只有已完成的成员可以参与合并。若目标文件的基线已变、多人修改同一路径或本地改动产生冲突，先检查提示中的路径。写入中断后会尝试回滚，如有恢复失败，请保留提示中的备份。
 - 停止蜂群时可能清理临时工作树。请先检查或备份尚未合并的文件。
+- 可在终端 `agent` 命令传入 `--max-budget-usd <usd>`，或在 `magpie_agent_task` 与 `magpie_swarm`（顶层及单个成员）中设置 `maxBudgetUsd` 以启用硬性 USD 预算上限。触发预算上限停止时，隔离工作树会自动保留以便检查或合并。由于费用按每次 API 响应结算，并发执行中的成员最多可能超出蜂群总上限一个在途请求的费用。
 
 ## 终端命令
 

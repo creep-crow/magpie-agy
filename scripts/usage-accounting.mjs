@@ -44,6 +44,52 @@ function addUsd(a, b) {
 }
 
 /**
+ * Validates an optional USD budget cap parameter.
+ * Returns `undefined` when omitted, returns the finite positive number when valid,
+ * and throws a clear Error for zero, negative, non-numeric, or non-finite values.
+ */
+export function assertOptionalMaxBudgetUsd(value, fieldName = "maxBudgetUsd", contextLabel = "") {
+  if (value === undefined) return undefined;
+  const prefix = contextLabel ? `${contextLabel}: ` : "";
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    const received =
+      value === null
+        ? "null"
+        : Array.isArray(value)
+          ? "array"
+          : typeof value === "number"
+            ? String(value)
+            : typeof value === "string"
+              ? JSON.stringify(value)
+              : typeof value;
+    throw new Error(`${prefix}'${fieldName}' must be a finite positive number (USD > 0), received ${received}.`);
+  }
+  return value;
+}
+
+/**
+ * Formats a finite USD amount into a compact, readable dollar string (e.g. "$0.00", "$0.0042", "$1.50").
+ * Returns null if value is not a finite number.
+ */
+export function formatUsd(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  if (value === 0) return "$0.00";
+  const abs = Math.abs(value);
+  const sign = value < 0 ? "-" : "";
+  if (abs < 0.0001) return `${sign}$${abs.toFixed(6).replace(/0+$/, "").replace(/\.$/, "")}`;
+  if (abs < 0.01) return `${sign}$${abs.toFixed(4).replace(/0+$/, "").replace(/\.$/, "")}`;
+  if (abs < 10) {
+    const fixed4 = abs.toFixed(4);
+    const trimmed = fixed4.replace(/0+$/, "");
+    const parts = trimmed.split(".");
+    const decimals = parts[1] || "";
+    if (decimals.length <= 2) return `${sign}$${abs.toFixed(2)}`;
+    return `${sign}$${trimmed}`;
+  }
+  return `${sign}$${abs.toFixed(2)}`;
+}
+
+/**
  * Extracts canonical numeric token counts from any protocol or proxy usage payload.
  * Returns `null` when `rawUsage` is absent or contains no recognized numeric token fields
  * (never fabricates zero usage for missing provider reports).
@@ -321,6 +367,7 @@ export function createEmptyFailedAttemptUsage() {
     reasoningTokens: 0,
     estimatedCostUsd: null,
     missingUsageCalls: 0,
+    unpricedCalls: 0,
   };
 }
 
@@ -335,6 +382,7 @@ export function createEmptyUsageSummary() {
     estimatedCostUsd: null,
     reportedUsageCalls: 0,
     missingUsageCalls: 0,
+    unpricedCalls: 0,
     failedAttemptUsage: createEmptyFailedAttemptUsage(),
   };
 }
@@ -354,6 +402,7 @@ function hydrateFailedAttemptUsage(initial) {
       ? roundUsd(initial.estimatedCostUsd)
       : null;
   base.missingUsageCalls = Number(initial.missingUsageCalls || 0);
+  base.unpricedCalls = Number(initial.unpricedCalls || 0);
   return base;
 }
 
@@ -377,6 +426,7 @@ export function createUsageAccumulator(initialSummary = null) {
         : null;
     state.reportedUsageCalls = Number(initialSummary.reportedUsageCalls || 0);
     state.missingUsageCalls = Number(initialSummary.missingUsageCalls || 0);
+    state.unpricedCalls = Number(initialSummary.unpricedCalls || 0);
     state.failedAttemptUsage = hydrateFailedAttemptUsage(initialSummary.failedAttemptUsage);
   }
 
@@ -395,6 +445,7 @@ export function createUsageAccumulator(initialSummary = null) {
     state.failedAttemptUsage.reasoningTokens += f.reasoningTokens;
     state.failedAttemptUsage.estimatedCostUsd = addUsd(state.failedAttemptUsage.estimatedCostUsd, f.estimatedCostUsd);
     state.failedAttemptUsage.missingUsageCalls += f.missingUsageCalls;
+    state.failedAttemptUsage.unpricedCalls += f.unpricedCalls;
     state.estimatedCostUsd = addUsd(state.estimatedCostUsd, f.estimatedCostUsd);
   }
 
@@ -420,6 +471,8 @@ export function createUsageAccumulator(initialSummary = null) {
     if (cost !== null) {
       state.failedAttemptUsage.estimatedCostUsd = addUsd(state.failedAttemptUsage.estimatedCostUsd, cost);
       state.estimatedCostUsd = addUsd(state.estimatedCostUsd, cost);
+    } else if (counts) {
+      state.failedAttemptUsage.unpricedCalls += 1;
     }
   }
 
@@ -452,6 +505,8 @@ export function createUsageAccumulator(initialSummary = null) {
 
     if (typeof turnResult.estimatedCostUsd === "number" && Number.isFinite(turnResult.estimatedCostUsd)) {
       state.estimatedCostUsd = addUsd(state.estimatedCostUsd, turnResult.estimatedCostUsd);
+    } else if (counts) {
+      state.unpricedCalls += 1;
     }
   }
 
@@ -466,6 +521,7 @@ export function createUsageAccumulator(initialSummary = null) {
       estimatedCostUsd: state.estimatedCostUsd,
       reportedUsageCalls: state.reportedUsageCalls,
       missingUsageCalls: state.missingUsageCalls,
+      unpricedCalls: state.unpricedCalls,
       failedAttemptUsage: { ...state.failedAttemptUsage },
     };
   }
@@ -507,6 +563,7 @@ export function buildWorkerTokensFromUsage(usageSummary = null, fallback = {}) {
       : null;
   const reportedUsageCalls = Number(usageSummary?.reportedUsageCalls || 0);
   const missingUsageCalls = Number(usageSummary?.missingUsageCalls || 0);
+  const unpricedCalls = Number(usageSummary?.unpricedCalls || 0);
   const failedAttemptUsage = hydrateFailedAttemptUsage(usageSummary?.failedAttemptUsage);
 
   return {
@@ -519,6 +576,7 @@ export function buildWorkerTokensFromUsage(usageSummary = null, fallback = {}) {
     estimatedCostUsd,
     reportedUsageCalls,
     missingUsageCalls,
+    unpricedCalls,
     failedAttemptUsage,
   };
 }
@@ -543,6 +601,7 @@ export function aggregateUsageSummaries(items = []) {
     }
     total.reportedUsageCalls += Number(item.reportedUsageCalls || 0);
     total.missingUsageCalls += Number(item.missingUsageCalls || 0);
+    total.unpricedCalls += Number(item.unpricedCalls || 0);
 
     if (item.failedAttemptUsage && typeof item.failedAttemptUsage === "object") {
       const f = hydrateFailedAttemptUsage(item.failedAttemptUsage);
@@ -555,6 +614,7 @@ export function aggregateUsageSummaries(items = []) {
       total.failedAttemptUsage.reasoningTokens += f.reasoningTokens;
       total.failedAttemptUsage.estimatedCostUsd = addUsd(total.failedAttemptUsage.estimatedCostUsd, f.estimatedCostUsd);
       total.failedAttemptUsage.missingUsageCalls += f.missingUsageCalls;
+      total.failedAttemptUsage.unpricedCalls += f.unpricedCalls;
     }
   }
   return total;

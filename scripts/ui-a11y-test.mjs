@@ -3074,6 +3074,103 @@ export async function runSwarmUiMergeStateRegressionTest(htmlPath = DEFAULT_HTML
       toastEl.textContent.includes("已丢弃并清理临时隔离工作树"),
       "Discard toast on failed swarm must report worktree discard rather than stopping swarm",
     );
+
+    // Mixed pricing (one priced worker + one unpriced worker with token counts, numeric partial total, missingUsageCalls=0)
+    // must still flag missing pricing in telemetry, budget warning banner, and worker metrics even if budgetWarning is omitted.
+    pushSwarmSnapshot({
+      swarmId: "sw_mixed_pricing",
+      title: "Mixed Pricing UI Check",
+      status: "completed",
+      revision: 1,
+      workspaceRoot: "/tmp/magpie-mixed-pricing",
+      createdAt: "2026-03-01T00:00:00.000Z",
+      updatedAt: "2026-03-01T00:01:00.000Z",
+      wallTimeMs: 60000,
+      maxBudgetUsd: 1.0,
+      estimatedCostUsd: 0.5,
+      budgetExceeded: false,
+      budgetStopReason: null,
+      budgetWarning: null,
+      usage: {
+        promptTokens: 70000,
+        completionTokens: 5000,
+        totalTokens: 75000,
+        estimatedCostUsd: 0.5,
+        reportedUsageCalls: 2,
+        missingUsageCalls: 0,
+        unpricedCalls: 1,
+      },
+      board: [],
+      workers: [
+        {
+          name: "priced",
+          role: "researcher",
+          model: "codex/gpt-6.2-priced",
+          phase: 0,
+          status: "done",
+          stepsExecuted: 1,
+          wakeups: 1,
+          tokens: {
+            prompt: 50000,
+            completion: 0,
+            total: 50000,
+            estimatedCostUsd: 0.5,
+            reportedUsageCalls: 1,
+            missingUsageCalls: 0,
+            unpricedCalls: 0,
+          },
+          lastSummary: "Priced worker done",
+          filesRead: [],
+          filesModified: [],
+        },
+        {
+          name: "unpriced",
+          role: "researcher",
+          model: "codex/gpt-6.2-unpriced",
+          phase: 0,
+          status: "done",
+          stepsExecuted: 1,
+          wakeups: 1,
+          tokens: {
+            prompt: 20000,
+            completion: 5000,
+            total: 25000,
+            estimatedCostUsd: null,
+            reportedUsageCalls: 1,
+            missingUsageCalls: 0,
+            unpricedCalls: 1,
+          },
+          lastSummary: "Unpriced worker done",
+          filesRead: [],
+          filesModified: [],
+        },
+      ],
+    });
+    await flushMicrotasks();
+
+    const mixedCostTelemetry = telemetryEl.querySelector('[data-telemetry="cost"]');
+    assert.ok(mixedCostTelemetry, "Expected cost telemetry item for mixed-pricing swarm");
+    assert.ok(
+      mixedCostTelemetry.textContent.includes("$0.50+（部分计价）") && mixedCostTelemetry.textContent.includes("$1.00"),
+      `Expected partial-pricing telemetry text, got: ${mixedCostTelemetry.textContent}`,
+    );
+    const politeAlertsEl = document.getElementById("alerts-polite");
+    assert.ok(
+      politeAlertsEl?.textContent.includes("预算提示") && politeAlertsEl.textContent.includes("@unpriced"),
+      `Expected budget warning banner flagging @unpriced, got: ${politeAlertsEl?.textContent}`,
+    );
+    const unpricedCard = document
+      .querySelectorAll(".worker-card")
+      .find((c) => c.getAttribute("data-worker") === "unpriced");
+    assert.ok(unpricedCard, "Expected worker card for @unpriced");
+    const unpricedMetric = unpricedCard
+      .querySelectorAll("span")
+      .find((el) => el.getAttribute("data-metric") === "cost");
+    assert.equal(
+      unpricedMetric?.textContent,
+      "费用:未计价",
+      `Expected unpriced worker card to show 费用:未计价, got: ${unpricedMetric?.textContent}`,
+    );
   } finally {
     for (const id of timers) clearTimeout(id);
     for (const id of intervals) clearInterval(id);

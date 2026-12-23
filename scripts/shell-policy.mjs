@@ -24,9 +24,7 @@ export function assertOptionalCommandList(value, fieldName, contextLabel = "") {
   for (let i = 0; i < value.length; i++) {
     const item = value[i];
     if (typeof item !== "string") {
-      throw new Error(
-        `${prefix}'${fieldName}[${i}]' must be a string (received ${describeReceivedType(item)}).`,
-      );
+      throw new Error(`${prefix}'${fieldName}[${i}]' must be a string (received ${describeReceivedType(item)}).`);
     }
     const trimmed = item.trim();
     if (!trimmed) continue;
@@ -172,11 +170,7 @@ export function resolveShellPolicy({
           : [...DEFAULT_DENIED_COMMANDS];
 
   const canRunCommand = effectiveAllowShell || resolvedAllowed.length > 0;
-  const mode = !canRunCommand
-    ? "disabled"
-    : resolvedAllowed.length > 0
-      ? "scoped"
-      : "allow_with_denylist";
+  const mode = !canRunCommand ? "disabled" : resolvedAllowed.length > 0 ? "scoped" : "allow_with_denylist";
 
   return {
     allowShell: effectiveAllowShell,
@@ -398,8 +392,7 @@ export function parseShellCommand(command, { platform = process.platform, scoped
     }
     if (ch === "{" || ch === "}") {
       const prevChar = i > 0 ? trimmed[i - 1] : "";
-      const isStandaloneBrace =
-        (!prevChar || /\s|;|&|\|/.test(prevChar)) && (!next || /\s|;|&|\|/.test(next));
+      const isStandaloneBrace = (!prevChar || /\s|;|&|\|/.test(prevChar)) && (!next || /\s|;|&|\|/.test(next));
       if (scoped && isStandaloneBrace) {
         return {
           ok: false,
@@ -414,10 +407,7 @@ export function parseShellCommand(command, { platform = process.platform, scoped
     if (ch === ">") {
       if (scoped) {
         const isFdDup =
-          next === "&" &&
-          next2 >= "0" &&
-          next2 <= "9" &&
-          (i + 3 >= trimmed.length || /\s|;|&|\|/.test(trimmed[i + 3]));
+          next === "&" && next2 >= "0" && next2 <= "9" && (i + 3 >= trimmed.length || /\s|;|&|\|/.test(trimmed[i + 3]));
         if (isFdDup) {
           buf += `${ch}${next}${next2}`;
           i += 2;
@@ -589,9 +579,7 @@ function findMatchingPipelineRule(pipeline, rules, { platform, isDeny }) {
         }
       }
       if (allMatch) {
-        const normalizedLen = stages
-          .map((s) => normalizeCommandForMatching(s, { platform }))
-          .join(" | ").length;
+        const normalizedLen = stages.map((s) => normalizeCommandForMatching(s, { platform })).join(" | ").length;
         if (!best || normalizedLen > best.length) {
           best = {
             rule,
@@ -622,10 +610,7 @@ function findBestSegmentRule(segment, rules, { platform, isDeny }) {
  * Returns `{ allowed, reason, detail, segment, matchedRule, mode }`.
  */
 export function evaluateShellPolicy(command, policy, { purpose = "run_command", platform } = {}) {
-  const effectivePolicy =
-    policy && typeof policy === "object"
-      ? policy
-      : resolveShellPolicy({ allowShell: false });
+  const effectivePolicy = policy && typeof policy === "object" ? policy : resolveShellPolicy({ allowShell: false });
   const targetPlatform = platform || effectivePolicy.platform || process.platform;
   const cmdStr = String(command ?? "").trim();
 

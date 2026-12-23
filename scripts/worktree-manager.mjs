@@ -805,8 +805,23 @@ export async function createWorkerWorktree({
         }
       }
 
+      for (const entry of collected) {
+        for (const blockedItem of entry.blocked || []) {
+          conflicts.push({
+            file: blockedItem.file,
+            reason: blockedItem.reason,
+            workers: [entry.name],
+          });
+        }
+      }
+
       if (conflicts.length > 0) {
-        conflicts.sort((a, b) => a.file.localeCompare(b.file));
+        conflicts.sort(
+          (a, b) =>
+            a.file.localeCompare(b.file) ||
+            String(a.reason || "").localeCompare(String(b.reason || "")) ||
+            (a.workers || []).join(",").localeCompare((b.workers || []).join(",")),
+        );
         throw createStagingConflictError(workerName, conflicts);
       }
 

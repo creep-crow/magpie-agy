@@ -1973,6 +1973,27 @@ async function snapshotIsolatedWorker(runtime, worker) {
   if (isSwarmStopped(runtime)) {
     return null;
   }
+  if (Array.isArray(snap.blocked) && snap.blocked.length > 0) {
+    const conflicts = snap.blocked
+      .map((item) => ({
+        file: item.file,
+        reason: item.reason,
+        workers: [worker.name],
+      }))
+      .sort(
+        (a, b) =>
+          a.file.localeCompare(b.file) ||
+          String(a.reason || "").localeCompare(String(b.reason || "")) ||
+          a.workers.join(",").localeCompare(b.workers.join(",")),
+      );
+    const summary = conflicts
+      .map((c) => `${c.file} (${c.reason}${c.workers?.length ? `: ${c.workers.join(", ")}` : ""})`)
+      .join("; ");
+    const err = new Error(`Cannot snapshot worktree for worker "${worker.name}": blocked changes on ${summary}`);
+    err.code = "WORKTREE_STAGING_CONFLICT";
+    err.conflicts = conflicts;
+    throw err;
+  }
   worker.snapshotCommit = snap.snapshotCommit;
   const mergedSet = new Set([...(worker.filesModified || []), ...(snap.modifiedFiles || [])]);
   worker.filesModified = Array.from(mergedSet).sort((a, b) => a.localeCompare(b));

@@ -150,16 +150,37 @@ function truncateText(text, maxChars) {
   return `${text.slice(0, Math.max(0, maxChars - 20))}... [truncated]`;
 }
 
+const VERIFY_OUTPUT_TAIL_MARKER = "... [truncated; showing tail]\n";
+
+function truncateTailText(text, maxChars) {
+  if (typeof text !== "string") return text;
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  if (maxChars <= VERIFY_OUTPUT_TAIL_MARKER.length) {
+    const shortMarker = "... ";
+    return maxChars > shortMarker.length
+      ? `${shortMarker}${text.slice(-(maxChars - shortMarker.length))}`
+      : text.slice(-maxChars);
+  }
+  return `${VERIFY_OUTPUT_TAIL_MARKER}${text.slice(-(maxChars - VERIFY_OUTPUT_TAIL_MARKER.length))}`;
+}
+
 function trimVerifyResult(verifyResult, maxOutputChars) {
   if (!verifyResult || typeof verifyResult !== "object") return verifyResult;
   return {
     ...verifyResult,
     stdout:
-      typeof verifyResult.stdout === "string" ? truncateText(verifyResult.stdout, maxOutputChars) : verifyResult.stdout,
+      typeof verifyResult.stdout === "string"
+        ? truncateTailText(verifyResult.stdout, maxOutputChars)
+        : verifyResult.stdout,
     stderr:
-      typeof verifyResult.stderr === "string" ? truncateText(verifyResult.stderr, maxOutputChars) : verifyResult.stderr,
+      typeof verifyResult.stderr === "string"
+        ? truncateTailText(verifyResult.stderr, maxOutputChars)
+        : verifyResult.stderr,
     output:
-      typeof verifyResult.output === "string" ? truncateText(verifyResult.output, maxOutputChars) : verifyResult.output,
+      typeof verifyResult.output === "string"
+        ? truncateTailText(verifyResult.output, maxOutputChars)
+        : verifyResult.output,
   };
 }
 

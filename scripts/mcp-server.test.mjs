@@ -207,10 +207,12 @@ test("payload trimming truncates fields across stages with snapshot and delta pa
   assert.ok(worker.task.length <= 700);
   assert.equal(worker.filesRead.length, 25);
   assert.equal(worker.verifyResult.exitCode, 1);
-  assert.ok(worker.verifyResult.stdout.endsWith("... [truncated]"));
+  assert.ok(worker.verifyResult.stdout.startsWith("... [truncated; showing tail]\n"));
   assert.ok(worker.verifyResult.stdout.length <= 250);
-  assert.ok(worker.verifyResult.stderr.endsWith("... [truncated]"));
-  assert.ok(worker.verifyResult.output.endsWith("... [truncated]"));
+  assert.ok(worker.verifyResult.stderr.startsWith("... [truncated; showing tail]\n"));
+  assert.ok(worker.verifyResult.stderr.length <= 250);
+  assert.ok(worker.verifyResult.output.startsWith("... [truncated; showing tail]\n"));
+  assert.ok(worker.verifyResult.output.length <= 250);
   assert.ok(worker.lastSummary.endsWith("... [truncated]"));
   assert.ok(worker.error.endsWith("... [truncated]"));
   assert.ok(snapRes.trimmed.worktreeCleanupErrors[0].endsWith("... [truncated]"));
@@ -733,4 +735,100 @@ test("formatSwarmSnapshotMarkdown includes timeout indicator and bounded stderr/
   assert.ok(md.includes("| verify: ❌ EXIT -1 (TIMEOUT)"));
   assert.ok(md.includes("- **Verify stdout**:"));
   assert.ok(md.includes("Timed out waiting for /health"));
+});
+
+test("transport trimVerifyResult preserves marked final error tail across stages including stdout fallback", () => {
+  const uniqueStderrError = "AssertionError: UNIQUE_TRANSPORT_STDERR_4401";
+  const uniqueStdoutError = "AssertionError: UNIQUE_TRANSPORT_STDOUT_4402";
+  const hugeProgress = `${"progress-line-".padEnd(100, "p")}\n`.repeat(220); // > 22,000 chars
+
+  const buildPayload = (boardKey) => ({
+    swarmId: "sw_transport_tail",
+    title: "Transport Tail Preservation Test",
+    status: "failed",
+    revision: 5,
+    [boardKey]: Array.from({ length: 30 }, (_, idx) => ({
+      seq: idx + 1,
+      from: "system",
+      text: `msg-${idx + 1}-${"M".repeat(2000)}`,
+    })),
+    workers: [
+      {
+        name: "stderr-tail-worker",
+        role: "author",
+        phase: 0,
+        status: "failed",
+        model: "codex/gpt-6.2-astra",
+        task: `task-${"T".repeat(1500)}`,
+        filesRead: [],
+        verifyResult: {
+          command: "npm test",
+          exitCode: 1,
+          timedOut: false,
+          durationMs: 3200,
+          stdout: "running suite...\n",
+          stderr: `${hugeProgress}${uniqueStderrError}\n`,
+        },
+        error: `Verification failed: ${uniqueStderrError}`,
+      },
+      {
+        name: "stdout-tail-worker",
+        role: "verifier",
+        phase: 0,
+        status: "failed",
+        model: "codex/gpt-6.2-astra",
+        task: `task-${"T".repeat(1500)}`,
+        filesRead: [],
+        verifyResult: {
+          command: "npm run check",
+          exitCode: 2,
+          timedOut: false,
+          durationMs: 4100,
+          stdout: `${hugeProgress}${uniqueStdoutError}\n`,
+          stderr: "",
+        },
+        error: `Verification failed: ${uniqueStdoutError}`,
+      },
+    ],
+  });
+
+  // Force stage 3 trimming (verifyChars = 250) on both snapshot and delta
+  const stage3Budget = 24 * 1024;
+  const snapRes = trimSnapshotForPayloadWithMeta(buildPayload("board"), stage3Budget);
+  const deltaRes = trimDeltaForPayload(buildPayload("boardDelta"), stage3Budget);
+
+  assert.equal(snapRes.fitsBudget, true);
+  assert.equal(deltaRes.fitsBudget, true);
+
+  for (const trimmed of [snapRes.trimmed, deltaRes.trimmed]) {
+    const stderrWorker = trimmed.workers.find((w) => w.name === "stderr-tail-worker");
+    const stdoutWorker = trimmed.workers.find((w) => w.name === "stdout-tail-worker");
+
+    assert.ok(stderrWorker.verifyResult.stderr.length <= 250);
+    assert.ok(stderrWorker.verifyResult.stderr.startsWith("... [truncated; showing tail]\n"));
+    assert.ok(stderrWorker.verifyResult.stderr.includes(uniqueStderrError));
+
+    assert.equal(stdoutWorker.verifyResult.stderr, "");
+    assert.ok(stdoutWorker.verifyResult.stdout.length <= 250);
+    assert.ok(stdoutWorker.verifyResult.stdout.startsWith("... [truncated; showing tail]\n"));
+    assert.ok(stdoutWorker.verifyResult.stdout.includes(uniqueStdoutError));
+  }
+
+  // Markdown formatting of the trimmed snapshot still surfaces both unique final errors
+  const md = formatSwarmSnapshotMarkdown(snapRes.trimmed);
+  assert.ok(md.includes("- **Verify stderr**:"));
+  assert.ok(md.includes(uniqueStderrError));
+  assert.ok(md.includes("- **Verify stdout**:"));
+  assert.ok(md.includes(uniqueStdoutError));
+
+  // Even at stage 4 (verifyChars = 120), final error tokens remain intact within budget
+  const stage4Res = trimSnapshotForPayloadWithMeta(buildPayload("board"), 512);
+  const stage4Stderr = stage4Res.trimmed.workers.find((w) => w.name === "stderr-tail-worker").verifyResult.stderr;
+  const stage4Stdout = stage4Res.trimmed.workers.find((w) => w.name === "stdout-tail-worker").verifyResult.stdout;
+  assert.ok(stage4Stderr.length <= 120);
+  assert.ok(stage4Stderr.startsWith("... [truncated; showing tail]\n"));
+  assert.ok(stage4Stderr.includes(uniqueStderrError));
+  assert.ok(stage4Stdout.length <= 120);
+  assert.ok(stage4Stdout.startsWith("... [truncated; showing tail]\n"));
+  assert.ok(stage4Stdout.includes(uniqueStdoutError));
 });

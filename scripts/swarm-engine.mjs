@@ -858,6 +858,22 @@ function normalizeRecipients(rawTo, text = "", knownNames = null) {
   return deduped.length > 0 ? deduped : ["@all"];
 }
 
+const MAX_SNAPSHOT_VERIFY_OUTPUT_CHARS = 4000;
+const VERIFY_OUTPUT_TAIL_MARKER = "... [truncated; showing tail]\n";
+
+function truncateTailText(text, maxChars) {
+  if (typeof text !== "string") return "";
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  if (maxChars <= VERIFY_OUTPUT_TAIL_MARKER.length) {
+    const shortMarker = "... ";
+    return maxChars > shortMarker.length
+      ? `${shortMarker}${text.slice(-(maxChars - shortMarker.length))}`
+      : text.slice(-maxChars);
+  }
+  return `${VERIFY_OUTPUT_TAIL_MARKER}${text.slice(-(maxChars - VERIFY_OUTPUT_TAIL_MARKER.length))}`;
+}
+
 function trimVerifyResult(vr) {
   if (!vr || typeof vr !== "object") return null;
   return {
@@ -865,8 +881,8 @@ function trimVerifyResult(vr) {
     exitCode: Number(vr.exitCode ?? -1),
     timedOut: Boolean(vr.timedOut),
     durationMs: Number(vr.durationMs || 0),
-    stdout: String(vr.stdout || "").slice(0, 4000),
-    stderr: String(vr.stderr || "").slice(0, 4000),
+    stdout: truncateTailText(String(vr.stdout || ""), MAX_SNAPSHOT_VERIFY_OUTPUT_CHARS),
+    stderr: truncateTailText(String(vr.stderr || ""), MAX_SNAPSHOT_VERIFY_OUTPUT_CHARS),
   };
 }
 

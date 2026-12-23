@@ -1015,3 +1015,376 @@ test("evicted failed swarm remains recoverable via retryFailedWorkers and re-evi
     await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("post-merge wakeup clears stale worktree metadata, promotes swarm to running before dispatch, and recreates worktree without ENOENT", async () => {
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-post-merge-wakeup-"));
+  let modelCallCount = 0;
+  let readFileToolOutput = null;
+  let worktreeCreateCount = 0;
+  let firstWorktreePath = null;
+  let secondWorktreePath = null;
+  let statusAtSecondWorktreeCreate = null;
+  let ownerPidAtSecondWorktreeCreate = null;
+  let activeAtSecondWorktreeCreate = false;
+  let swarmIdRef = null;
+  let envRef = null;
+
+  const server = http.createServer((req, res) => {
+    if (req.url?.includes("/v1/models")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "codex/gpt-6.2-astra",
+              owned_by: "codex",
+              display_name: "GPT-6.2 Astra",
+              tool_call: true,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk.toString("utf8");
+    });
+    req.on("end", () => {
+      modelCallCount++;
+      const parsed = body ? JSON.parse(body) : {};
+      const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+      const toolMsgs = messages.filter((m) => m.role === "tool");
+
+      let message;
+      if (modelCallCount === 1) {
+        message = {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_write_1",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({ path: "merged-note.txt", content: "merged content ok\n" }),
+              },
+            },
+          ],
+        };
+      } else if (modelCallCount === 2) {
+        message = {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_finish_1",
+              type: "function",
+              function: {
+                name: "finish_task",
+                arguments: JSON.stringify({ summary: "Wrote merged-note.txt" }),
+              },
+            },
+          ],
+        };
+      } else if (modelCallCount === 3) {
+        message = {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_read_2",
+              type: "function",
+              function: {
+                name: "read_file",
+                arguments: JSON.stringify({ path: "README.md" }),
+              },
+            },
+          ],
+        };
+      } else {
+        const lastTool = toolMsgs[toolMsgs.length - 1];
+        readFileToolOutput = typeof lastTool?.content === "string" ? lastTool.content : JSON.stringify(lastTool);
+        message = {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_finish_2",
+              type: "function",
+              function: {
+                name: "finish_task",
+                arguments: JSON.stringify({ summary: "Verified README.md after wakeup" }),
+              },
+            },
+          ],
+        };
+      }
+
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message,
+              finish_reason: message.tool_calls ? "tool_calls" : "stop",
+            },
+          ],
+          usage: { prompt_tokens: 20, completion_tokens: 10 },
+        }),
+      );
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const { repoDir, dataDir } = await initTempGitRepo(tmpRoot);
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: baseUrl,
+      MAGPIE_API_KEY: "test-key",
+    };
+    envRef = env;
+
+    const { swarmId, snapshot: completed } = await startMagpieSwarm(
+      {
+        title: "Post-Merge Wakeup Recovery Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        endpoint: "chat",
+        allowWrite: true,
+        isolatedWorktree: true,
+        autoMergeWorktrees: true,
+        inheritWorkspaceRules: false,
+        background: false,
+        workers: [{ name: "author", task: "Create merged-note.txt", allowWrite: true, isolatedWorktree: true }],
+        _createWorkerWorktree: async (args) => {
+          worktreeCreateCount++;
+          if (worktreeCreateCount === 2 && swarmIdRef) {
+            activeAtSecondWorktreeCreate = getActiveSwarmIds().includes(swarmIdRef);
+            const liveSnap = await getMagpieSwarmSnapshot(swarmIdRef, envRef);
+            statusAtSecondWorktreeCreate = liveSnap?.status ?? null;
+            ownerPidAtSecondWorktreeCreate = liveSnap?.ownerPid ?? null;
+          }
+          const wt = await createWorkerWorktree(args);
+          if (worktreeCreateCount === 1) firstWorktreePath = wt.worktreePath;
+          if (worktreeCreateCount === 2) secondWorktreePath = wt.worktreePath;
+          return wt;
+        },
+      },
+      env,
+    );
+    swarmIdRef = swarmId;
+
+    assert.equal(completed.status, "completed");
+    assert.equal(completed.worktreeMergeSummary?.ok, true);
+    assert.equal(worktreeCreateCount, 1);
+    assert.ok(firstWorktreePath && !fs.existsSync(firstWorktreePath), "Merged worktree should be deleted on disk");
+    assert.equal(await fsp.readFile(path.join(repoDir, "merged-note.txt"), "utf8"), "merged content ok\n");
+
+    const mergedWorker = completed.workers.find((w) => w.name === "author");
+    assert.equal(mergedWorker.worktreePath, null);
+    assert.equal(mergedWorker.branch, null);
+    assert.equal(mergedWorker.worktreeMerged, true);
+
+    // Posting to @coordinator wakes zero workers and must NOT promote completed swarm to running
+    const coordPost = await postToMagpieSwarm(
+      swarmId,
+      { from: "coordinator", to: ["@coordinator"], text: "Status note only" },
+      env,
+    );
+    assert.equal(coordPost.status, "completed");
+    assert.equal(getActiveSwarmIds().includes(swarmId), false);
+
+    // Waking @author must promote swarm to running before dispatch and recreate the deleted worktree
+    await postToMagpieSwarm(
+      swarmId,
+      { from: "coordinator", to: ["@author"], text: "Read merged-note.txt and confirm its contents." },
+      env,
+    );
+
+    const reopenedFinal = await waitForCondition(
+      async () => {
+        const snap = await getMagpieSwarmSnapshot(swarmId, env);
+        return snap?.status === "completed" && !getActiveSwarmIds().includes(swarmId) && modelCallCount >= 4
+          ? snap
+          : null;
+      },
+      10_000,
+      "post-merge wakeup turn completion",
+    );
+
+    assert.equal(worktreeCreateCount, 2, "Expected isolated worktree to be recreated on post-merge wakeup");
+    assert.equal(activeAtSecondWorktreeCreate, true, "Swarm must be restored to activeSwarms before worker dispatch");
+    assert.equal(statusAtSecondWorktreeCreate, "running", "Swarm status must be promoted to running before dispatch");
+    assert.equal(ownerPidAtSecondWorktreeCreate, process.pid, "Swarm ownerPid must be restored before dispatch");
+    assert.ok(readFileToolOutput, "Expected read_file tool output on wakeup turn");
+    assert.doesNotMatch(readFileToolOutput, /ENOENT/i);
+    assert.match(readFileToolOutput, /# recovery test/);
+    assert.equal(reopenedFinal.status, "completed");
+    assert.ok(secondWorktreePath && fs.existsSync(secondWorktreePath));
+    assert.equal(reopenedFinal.workers[0].status, "done");
+  } finally {
+    await new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections?.();
+    }).catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("postToMagpieSwarm preserves @all broadcast guard on failed swarms and promotes before dispatch on explicit wakeup", async () => {
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-failed-broadcast-guard-"));
+  const repoDir = path.join(tmpRoot, "repo");
+  const dataDir = path.join(tmpRoot, "data");
+  await fsp.mkdir(repoDir, { recursive: true });
+  await fsp.mkdir(dataDir, { recursive: true });
+  await fsp.writeFile(path.join(repoDir, "README.md"), "# broadcast guard test\n", "utf8");
+
+  let okWorkerCalls = 0;
+  let swarmIdRef = null;
+  let envRef = null;
+  let statusAtWakeupRequest = null;
+  let ownerPidAtWakeupRequest = null;
+  let activeAtWakeupRequest = false;
+  const wakeupRequestStarted = createDeferred();
+  const releaseWakeupResponse = createDeferred();
+
+  const server = http.createServer((req, res) => {
+    if (req.url?.includes("/v1/models")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "codex/gpt-6.2-astra",
+              owned_by: "codex",
+              display_name: "GPT-6.2 Astra",
+              tool_call: true,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk.toString("utf8");
+    });
+    req.on("end", async () => {
+      const parsed = body ? JSON.parse(body) : {};
+      const systemText = (parsed.messages || [])
+        .filter((m) => m.role === "system")
+        .map((m) => String(m.content || ""))
+        .join("\n");
+      if (systemText.includes("You are worker @bad_worker")) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { message: "Simulated worker failure" } }));
+        return;
+      }
+
+      okWorkerCalls++;
+      if (okWorkerCalls === 2 && swarmIdRef && envRef) {
+        activeAtWakeupRequest = getActiveSwarmIds().includes(swarmIdRef);
+        const liveSnap = await getMagpieSwarmSnapshot(swarmIdRef, envRef);
+        statusAtWakeupRequest = liveSnap?.status ?? null;
+        ownerPidAtWakeupRequest = liveSnap?.ownerPid ?? null;
+        wakeupRequestStarted.resolve();
+        await releaseWakeupResponse.promise;
+      }
+
+      if (!res.writableEnded) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({
+            choices: [{ message: { role: "assistant", content: "ok_worker done" }, finish_reason: "stop" }],
+            usage: { prompt_tokens: 10, completion_tokens: 5 },
+          }),
+        );
+      }
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: baseUrl,
+      MAGPIE_API_KEY: "test-key",
+    };
+    envRef = env;
+
+    const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
+      {
+        title: "Failed Swarm Broadcast Guard Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        endpoint: "chat",
+        inheritWorkspaceRules: false,
+        background: false,
+        workers: [
+          { name: "ok_worker", task: "Complete successfully" },
+          { name: "bad_worker", task: "FAIL_THIS_WORKER" },
+        ],
+      },
+      env,
+    );
+    swarmIdRef = swarmId;
+
+    assert.equal(failedSnap.status, "failed");
+    assert.equal(failedSnap.workers.find((w) => w.name === "ok_worker")?.status, "done");
+    assert.equal(failedSnap.workers.find((w) => w.name === "bad_worker")?.status, "failed");
+    assert.equal(okWorkerCalls, 1);
+
+    // @all on a failed swarm must NOT wake done workers or promote the swarm to running
+    const broadcastSnap = await postToMagpieSwarm(
+      swarmId,
+      { from: "coordinator", to: ["@all"], text: "Broadcast check on failed swarm" },
+      env,
+    );
+    assert.equal(broadcastSnap.status, "failed");
+    assert.equal(getActiveSwarmIds().includes(swarmId), false);
+    assert.equal(okWorkerCalls, 1);
+
+    // Explicit mention of @ok_worker MUST promote to running before dispatch and wake @ok_worker
+    const explicitSnap = await postToMagpieSwarm(
+      swarmId,
+      { from: "coordinator", to: ["@ok_worker"], text: "Explicit follow-up for ok_worker" },
+      env,
+    );
+    await wakeupRequestStarted.promise;
+    assert.equal(explicitSnap.status, "running");
+    assert.equal(activeAtWakeupRequest, true);
+    assert.equal(statusAtWakeupRequest, "running");
+    assert.equal(ownerPidAtWakeupRequest, process.pid);
+
+    releaseWakeupResponse.resolve();
+    const settled = await waitForCondition(
+      async () => {
+        const snap = await getMagpieSwarmSnapshot(swarmId, env);
+        return snap?.status === "failed" && !getActiveSwarmIds().includes(swarmId) ? snap : null;
+      },
+      10_000,
+      "failed swarm settlement after explicit ok_worker wakeup",
+    );
+    assert.equal(settled.status, "failed");
+    assert.equal(okWorkerCalls, 2);
+  } finally {
+    releaseWakeupResponse.resolve();
+    await new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections?.();
+    }).catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});

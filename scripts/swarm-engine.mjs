@@ -1595,10 +1595,12 @@ function routeBoardMessageToTargets(runtime, message, options = {}) {
       skippedMaxWakeups: [],
       skippedPending: [],
       skippedFailedBroadcastDone: [],
+      targetsToEnqueue: [],
     };
   }
   const fromName = message.from;
   const allowExtraWakeup = Boolean(options.allowExtraWakeup);
+  const deferEnqueue = Boolean(options.deferEnqueue);
   const targetNames = new Set();
   const explicitTargetNames = new Set();
 
@@ -1621,6 +1623,7 @@ function routeBoardMessageToTargets(runtime, message, options = {}) {
   const skippedMaxWakeups = [];
   const skippedPending = [];
   const skippedFailedBroadcastDone = [];
+  const targetsToEnqueue = [];
 
   for (const targetName of targetNames) {
     const target = runtime.workerMap.get(targetName);
@@ -1655,12 +1658,16 @@ function routeBoardMessageToTargets(runtime, message, options = {}) {
     }
 
     if (!target.isRunningTurn) {
-      enqueueWorkerExecution(runtime, target, "wakeup");
+      if (deferEnqueue) {
+        targetsToEnqueue.push(target);
+      } else {
+        enqueueWorkerExecution(runtime, target, "wakeup");
+      }
     }
     awakened.push(target.name);
   }
 
-  return { awakened, skippedMaxWakeups, skippedPending, skippedFailedBroadcastDone };
+  return { awakened, skippedMaxWakeups, skippedPending, skippedFailedBroadcastDone, targetsToEnqueue };
 }
 
 function isCascadeFailedWorker(worker) {
@@ -2215,7 +2222,10 @@ async function executeWorkerJob(runtime, worker, reason) {
   if (
     worker.isolatedWorktree &&
     worker.actor !== null &&
-    (!worker.worktreePath || !fs.existsSync(worker.worktreePath))
+    (!worker.worktreePath ||
+      !fs.existsSync(worker.worktreePath) ||
+      !worker.actor.workspaceRoot ||
+      !fs.existsSync(worker.actor.workspaceRoot))
   ) {
     invalidateWorkerWorktreeRuntime(worker, { discarded: false, clearHistory: true });
   }
@@ -2977,6 +2987,7 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, option
       const absWt = w.worktreePath ? path.resolve(w.worktreePath) : "";
       if (!absWt || removedSet.has(absWt) || !fs.existsSync(absWt)) {
         w.worktreePath = null;
+        w.branch = null;
         if ("actor" in w) {
           w.actor = null;
         }
@@ -3739,7 +3750,10 @@ export async function postToMagpieSwarm(
     if (live.status !== "stopped") {
       // Allow re-opening a completed/failed live swarm when coordinator/UI sends a follow-up wakeup
       const wasTerminal = live.status === "completed" || live.status === "failed";
-      const routed = routeBoardMessageToTargets(live, entry, { allowExtraWakeup: true });
+      const routed = routeBoardMessageToTargets(live, entry, {
+        allowExtraWakeup: true,
+        deferEnqueue: wasTerminal,
+      });
       if (wasTerminal && routed.awakened.length > 0) {
         deleteRecentRecoverableRuntime(dataDir, safeId);
         recentTerminalSnapshots.delete(getTerminalCacheKey(dataDir, safeId));
@@ -3749,6 +3763,9 @@ export async function postToMagpieSwarm(
         live.ownerStartedAt = new Date().toISOString();
         live.finalWallTimeMs = null;
         ensureCompletionDeferred(live);
+        for (const target of routed.targetsToEnqueue) {
+          enqueueWorkerExecution(live, target, "wakeup");
+        }
         pumpScheduler(live);
       }
     }

@@ -1722,6 +1722,10 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
         }
       }
 
+      if (op.action !== "deleted") {
+        await fsp.access(op.srcPath);
+      }
+
       if (!prior.skipRestore) {
         rollbackEntries.push(prior);
       }

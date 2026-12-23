@@ -45,6 +45,7 @@ export { canonicalizeExistingPath };
 
 const ALLOWED_IMAGE_EXTS = new Set([".png", ".jpg", ".jpeg", ".webp", ".gif"]);
 const MAX_SHELL_OUTPUT_CHARS = 16_000;
+const SHELL_OUTPUT_TAIL_MARKER = "... [truncated; showing tail]\n";
 const SHELL_KILL_ESCALATION_MS = 250;
 const SHELL_FORCE_SETTLE_MS = 1_000;
 const DEFAULT_MAX_STEPS = 16;
@@ -123,6 +124,45 @@ export async function walkWorkspaceFiles(rootDir, currentDir, out, maxEntries = 
   }
 }
 
+function createBoundedOutputBuffer(maxChars = MAX_SHELL_OUTPUT_CHARS) {
+  const tailBudget = Math.max(0, maxChars - SHELL_OUTPUT_TAIL_MARKER.length);
+  let text = "";
+  let truncated = false;
+  let hasNonWhitespace = false;
+
+  return {
+    append(chunk) {
+      const str = typeof chunk === "string" ? chunk : chunk.toString("utf8");
+      if (!str) return;
+      if (!hasNonWhitespace && /\S/.test(str)) {
+        hasNonWhitespace = true;
+      }
+      if (!truncated) {
+        const next = text + str;
+        if (next.length <= maxChars) {
+          text = next;
+          return;
+        }
+        truncated = true;
+        text = tailBudget > 0 ? next.slice(-tailBudget) : "";
+        return;
+      }
+      if (tailBudget <= 0) return;
+      if (str.length >= tailBudget) {
+        text = str.slice(-tailBudget);
+      } else {
+        const combined = text + str;
+        text = combined.length > tailBudget ? combined.slice(-tailBudget) : combined;
+      }
+    },
+    toString() {
+      if (!truncated) return text;
+      if (!hasNonWhitespace) return "";
+      return `${SHELL_OUTPUT_TAIL_MARKER}${text}`;
+    },
+  };
+}
+
 export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = null, options = {}) {
   const effectiveTimeoutMs = Math.max(2, Math.min(180, Number(timeoutSec) || 60)) * 1000;
   return new Promise((resolve) => {
@@ -171,8 +211,8 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
           detached: true,
         });
 
-    let stdout = "";
-    let stderr = "";
+    const stdoutBuf = createBoundedOutputBuffer(MAX_SHELL_OUTPUT_CHARS);
+    const stderrBuf = createBoundedOutputBuffer(MAX_SHELL_OUTPUT_CHARS);
     let timedOut = false;
     let aborted = false;
     let settled = false;
@@ -180,19 +220,11 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
     let escalationTimer = null;
     let fallbackTimer = null;
 
-    const appendBounded = (prev, chunk) => {
-      if (prev.length >= MAX_SHELL_OUTPUT_CHARS) return prev;
-      const next = prev + chunk.toString("utf8");
-      return next.length > MAX_SHELL_OUTPUT_CHARS
-        ? `${next.slice(0, MAX_SHELL_OUTPUT_CHARS)}\n... [output truncated]`
-        : next;
-    };
-
     child.stdout.on("data", (c) => {
-      stdout = appendBounded(stdout, c);
+      stdoutBuf.append(c);
     });
     child.stderr.on("data", (c) => {
-      stderr = appendBounded(stderr, c);
+      stderrBuf.append(c);
     });
 
     const destroyStreams = () => {
@@ -316,8 +348,8 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
           timedOut,
           aborted,
           durationMs: Date.now() - startedAt,
-          stdout: stdout.trim(),
-          stderr: stderr.trim(),
+          stdout: stdoutBuf.toString().trim(),
+          stderr: stderrBuf.toString().trim(),
         });
       }, SHELL_FORCE_SETTLE_MS);
       fallbackTimer.unref?.();
@@ -365,8 +397,8 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
         timedOut: false,
         aborted,
         durationMs: Date.now() - startedAt,
-        stdout,
-        stderr: `${stderr}\nSpawn error: ${err.message}`.trim(),
+        stdout: stdoutBuf.toString(),
+        stderr: `${stderrBuf.toString()}\nSpawn error: ${err.message}`.trim(),
       });
     });
 
@@ -379,8 +411,8 @@ export function runBoundedShellCommand(command, cwd, timeoutSec = 60, signal = n
         timedOut,
         aborted,
         durationMs: Date.now() - startedAt,
-        stdout: stdout.trim(),
-        stderr: stderr.trim(),
+        stdout: stdoutBuf.toString().trim(),
+        stderr: stderrBuf.toString().trim(),
       });
     });
   });

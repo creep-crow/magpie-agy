@@ -859,6 +859,22 @@ function normalizeRecipients(rawTo, text = "", knownNames = null) {
   return deduped.length > 0 ? deduped : ["@all"];
 }
 
+const MAX_SNAPSHOT_VERIFY_OUTPUT_CHARS = 4000;
+const VERIFY_OUTPUT_TAIL_MARKER = "... [truncated; showing tail]\n";
+
+function truncateTailText(text, maxChars) {
+  if (typeof text !== "string") return "";
+  if (maxChars <= 0) return "";
+  if (text.length <= maxChars) return text;
+  if (maxChars <= VERIFY_OUTPUT_TAIL_MARKER.length) {
+    const shortMarker = "... ";
+    return maxChars > shortMarker.length
+      ? `${shortMarker}${text.slice(-(maxChars - shortMarker.length))}`
+      : text.slice(-maxChars);
+  }
+  return `${VERIFY_OUTPUT_TAIL_MARKER}${text.slice(-(maxChars - VERIFY_OUTPUT_TAIL_MARKER.length))}`;
+}
+
 function trimVerifyResult(vr) {
   if (!vr || typeof vr !== "object") return null;
   return {
@@ -866,9 +882,26 @@ function trimVerifyResult(vr) {
     exitCode: Number(vr.exitCode ?? -1),
     timedOut: Boolean(vr.timedOut),
     durationMs: Number(vr.durationMs || 0),
-    stdout: String(vr.stdout || "").slice(0, 4000),
-    stderr: String(vr.stderr || "").slice(0, 4000),
+    stdout: truncateTailText(String(vr.stdout || ""), MAX_SNAPSHOT_VERIFY_OUTPUT_CHARS),
+    stderr: truncateTailText(String(vr.stderr || ""), MAX_SNAPSHOT_VERIFY_OUTPUT_CHARS),
   };
+}
+
+function extractVerifyOutputExcerpt(vr, maxLines = 3, maxChars = 300) {
+  if (!vr || typeof vr !== "object") return null;
+  const stderrTrimmed = typeof vr.stderr === "string" ? vr.stderr.trim() : "";
+  const stdoutTrimmed = typeof vr.stdout === "string" ? vr.stdout.trim() : "";
+  const stream = stderrTrimmed ? "stderr" : stdoutTrimmed ? "stdout" : null;
+  if (!stream) return null;
+  const raw = stream === "stderr" ? stderrTrimmed : stdoutTrimmed;
+  const nonEmptyLines = raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter(Boolean);
+  if (nonEmptyLines.length === 0) return null;
+  const joined = nonEmptyLines.slice(-maxLines).join(" | ");
+  const bounded = joined.length <= maxChars ? joined : `...${joined.slice(-Math.max(1, maxChars - 3))}`;
+  return { stream, text: bounded };
 }
 
 function computeOverlappingFiles(workerStates) {
@@ -2240,11 +2273,14 @@ async function executeWorkerJob(runtime, worker, reason) {
 
       if (worker.verifyResult?.exitCode !== 0) {
         const exitCode = worker.verifyResult?.exitCode;
+        const timedOut = Boolean(worker.verifyResult?.timedOut);
+        const excerpt = extractVerifyOutputExcerpt(worker.verifyResult);
         worker.status = "failed";
-        worker.error =
+        const baseError =
           exitCode !== undefined && exitCode !== null
-            ? `Verification failed (exit code ${exitCode}) for \`${worker.verifyCommand}\`.`
+            ? `Verification failed (exit code ${exitCode}${timedOut ? ", timed out" : ""}) for \`${worker.verifyCommand}\`.`
             : `Verification failed (no result) for \`${worker.verifyCommand}\`.`;
+        worker.error = excerpt ? `${baseError} ${excerpt.stream}: ${excerpt.text}` : baseError;
         if (turnRes.finalAnswer) {
           worker.lastSummary = turnRes.finalAnswer;
         }

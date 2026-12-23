@@ -505,7 +505,11 @@ test("mergeSwarmWorktrees preserves existing destPath on disk when op.srcPath is
     // `a-first.txt` was written by this failing merge call and must be rolled back
     assert.equal(fs.existsSync(firstDest), false, "expected earlier file written by failing merge to be rolled back");
     // `b-raced.txt` was never written by this call and must be preserved on disk
-    assert.equal(fs.existsSync(secondDest), true, "expected existing destPath to be preserved when op.srcPath is missing");
+    assert.equal(
+      fs.existsSync(secondDest),
+      true,
+      "expected existing destPath to be preserved when op.srcPath is missing",
+    );
     assert.equal(await fsp.readFile(secondDest, "utf8"), "written by winning merge\n");
   } finally {
     fsp.lstat = origLstat;

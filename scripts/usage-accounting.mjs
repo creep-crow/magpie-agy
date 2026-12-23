@@ -44,6 +44,52 @@ function addUsd(a, b) {
 }
 
 /**
+ * Validates an optional USD budget cap parameter.
+ * Returns `undefined` when omitted, returns the finite positive number when valid,
+ * and throws a clear Error for zero, negative, non-numeric, or non-finite values.
+ */
+export function assertOptionalMaxBudgetUsd(value, fieldName = "maxBudgetUsd", contextLabel = "") {
+  if (value === undefined) return undefined;
+  const prefix = contextLabel ? `${contextLabel}: ` : "";
+  if (typeof value !== "number" || !Number.isFinite(value) || value <= 0) {
+    const received =
+      value === null
+        ? "null"
+        : Array.isArray(value)
+          ? "array"
+          : typeof value === "number"
+            ? String(value)
+            : typeof value === "string"
+              ? JSON.stringify(value)
+              : typeof value;
+    throw new Error(`${prefix}'${fieldName}' must be a finite positive number (USD > 0), received ${received}.`);
+  }
+  return value;
+}
+
+/**
+ * Formats a finite USD amount into a compact, readable dollar string (e.g. "$0.00", "$0.0042", "$1.50").
+ * Returns null if value is not a finite number.
+ */
+export function formatUsd(value) {
+  if (typeof value !== "number" || !Number.isFinite(value)) return null;
+  if (value === 0) return "$0.00";
+  const abs = Math.abs(value);
+  const sign = value < 0 ? "-" : "";
+  if (abs < 0.0001) return `${sign}$${abs.toFixed(6).replace(/0+$/, "").replace(/\.$/, "")}`;
+  if (abs < 0.01) return `${sign}$${abs.toFixed(4).replace(/0+$/, "").replace(/\.$/, "")}`;
+  if (abs < 10) {
+    const fixed4 = abs.toFixed(4);
+    const trimmed = fixed4.replace(/0+$/, "");
+    const parts = trimmed.split(".");
+    const decimals = parts[1] || "";
+    if (decimals.length <= 2) return `${sign}$${abs.toFixed(2)}`;
+    return `${sign}$${trimmed}`;
+  }
+  return `${sign}$${abs.toFixed(2)}`;
+}
+
+/**
  * Extracts canonical numeric token counts from any protocol or proxy usage payload.
  * Returns `null` when `rawUsage` is absent or contains no recognized numeric token fields
  * (never fabricates zero usage for missing provider reports).

@@ -1869,6 +1869,7 @@ const state = {
     title: "",
     model: "",
     workspaceRoot: "",
+    maxBudgetUsd: "",
     allowWrite: true,
     allowShell: false,
     isolatedWorktree: false,
@@ -1994,6 +1995,24 @@ function formatTokens(n) {
   if (num >= 1000000) return (num / 1000000).toFixed(1) + "M";
   if (num >= 1000) return (num / 1000).toFixed(1) + "k";
   return String(num);
+}
+
+function formatUsd(val) {
+  if (typeof val !== "number" || !Number.isFinite(val)) return null;
+  if (val === 0) return "$0.00";
+  const abs = Math.abs(val);
+  const sign = val < 0 ? "-" : "";
+  if (abs < 0.0001) return sign + "$" + abs.toFixed(6).replace(/0+$/, "").replace(/\.$/, "");
+  if (abs < 0.01) return sign + "$" + abs.toFixed(4).replace(/0+$/, "").replace(/\.$/, "");
+  if (abs < 10) {
+    const fixed4 = abs.toFixed(4);
+    const trimmed = fixed4.replace(/0+$/, "");
+    const parts = trimmed.split(".");
+    const decimals = parts[1] || "";
+    if (decimals.length <= 2) return sign + "$" + abs.toFixed(2);
+    return sign + "$" + trimmed;
+  }
+  return sign + "$" + abs.toFixed(2);
 }
 
 function formatClockTime(ts) {
@@ -3006,6 +3025,10 @@ function handleCloneSwarm(triggerEl) {
 
   state.draft.title = nextTitle;
   state.draft.workspaceRoot = sw.workspaceRoot || state.draft.workspaceRoot || "";
+  state.draft.maxBudgetUsd =
+    typeof sw.maxBudgetUsd === "number" && Number.isFinite(sw.maxBudgetUsd)
+      ? String(sw.maxBudgetUsd)
+      : "";
   state.draft.isolatedWorktree = hasIsolatedWorktrees(sw);
   state.draft.allowWrite = writePerm.value;
   state.draft.allowShell = shellPerm.value;
@@ -3293,6 +3316,7 @@ function cloneDraft(draft) {
     title: String(d.title || ""),
     model: String(d.model || ""),
     workspaceRoot: String(d.workspaceRoot || ""),
+    maxBudgetUsd: String(d.maxBudgetUsd || ""),
     allowWrite: Boolean(d.allowWrite),
     allowShell: Boolean(d.allowShell),
     isolatedWorktree: Boolean(d.isolatedWorktree),
@@ -3445,6 +3469,27 @@ function validateDraft(draft, scope) {
   const errors = [];
   const depErrorFields = new Set();
 
+  let parsedMaxBudgetUsd = null;
+  const rawBudget = String(d.maxBudgetUsd == null ? "" : d.maxBudgetUsd).trim();
+  if (rawBudget) {
+    if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(rawBudget)) {
+      errors.push({
+        fieldId: getLaunchFieldId(scope, "maxBudgetUsd"),
+        message: "预算上限 (USD) 必须是大于 0 的数字（例如 5.00）。",
+      });
+    } else {
+      const budgetNum = Number(rawBudget);
+      if (!Number.isFinite(budgetNum) || budgetNum <= 0) {
+        errors.push({
+          fieldId: getLaunchFieldId(scope, "maxBudgetUsd"),
+          message: "预算上限 (USD) 必须大于 0。",
+        });
+      } else {
+        parsedMaxBudgetUsd = budgetNum;
+      }
+    }
+  }
+
   if (workersList.length === 0) {
     errors.push({
       fieldId: null,
@@ -3588,6 +3633,7 @@ function validateDraft(draft, scope) {
     ok: errors.length === 0,
     errors,
     workers: errors.length === 0 ? cleanedWorkers : [],
+    maxBudgetUsd: errors.length === 0 ? parsedMaxBudgetUsd : null,
   };
 }
 
@@ -3615,6 +3661,9 @@ async function handleLaunchSwarm(formRoot) {
   if (d.model && d.model.trim()) payload.model = d.model.trim();
   if (d.workspaceRoot && d.workspaceRoot.trim()) {
     payload.workspaceRoot = d.workspaceRoot.trim();
+  }
+  if (validation.maxBudgetUsd !== null) {
+    payload.maxBudgetUsd = validation.maxBudgetUsd;
   }
 
   state.busyAction = "launch";
@@ -4251,6 +4300,20 @@ function renderAlertsAndTelemetry() {
     : [];
   const cleanupErrorsKey =
     sw && Array.isArray(sw.worktreeCleanupErrors) ? sw.worktreeCleanupErrors : [];
+  const swarmCostUsd =
+    sw && typeof sw.estimatedCostUsd === "number" && Number.isFinite(sw.estimatedCostUsd)
+      ? sw.estimatedCostUsd
+      : sw && sw.usage && typeof sw.usage.estimatedCostUsd === "number" && Number.isFinite(sw.usage.estimatedCostUsd)
+      ? sw.usage.estimatedCostUsd
+      : null;
+  const swarmBudgetCap =
+    sw && typeof sw.maxBudgetUsd === "number" && Number.isFinite(sw.maxBudgetUsd)
+      ? sw.maxBudgetUsd
+      : null;
+  const budgetExceeded = Boolean(sw && sw.budgetExceeded);
+  const budgetStopReason = (sw && sw.budgetStopReason) || "";
+  const budgetWarning = (sw && sw.budgetWarning) || "";
+
   const alertsKey = JSON.stringify([
     Boolean(state.loading && !sw),
     state.loading && !sw ? state.loadingNote || "" : "",
@@ -4266,6 +4329,11 @@ function renderAlertsAndTelemetry() {
     totalSteps,
     totalPrompt,
     totalComp,
+    swarmCostUsd,
+    swarmBudgetCap,
+    budgetExceeded,
+    budgetStopReason,
+    budgetWarning,
     boardLen,
     sw ? hasIsolatedWorktrees(sw) : false,
     sw ? isWorktreeMergedCleanly(sw) : false,
@@ -4321,6 +4389,26 @@ function renderAlertsAndTelemetry() {
         " 输入 / " +
         escapeHtml(formatTokens(totalComp)) +
         " 输出）</span>" +
+        (swarmCostUsd !== null || swarmBudgetCap !== null
+          ? '<span class="telemetry-item" data-telemetry="cost" title="' +
+            escapeHtml(
+              swarmBudgetCap !== null
+                ? "蜂群费用：" +
+                    (swarmCostUsd !== null ? formatUsd(swarmCostUsd) : "未计价") +
+                    " / 预算上限 " +
+                    formatUsd(swarmBudgetCap)
+                : "蜂群估算费用：" + formatUsd(swarmCostUsd)
+            ) +
+            '">' +
+            (swarmBudgetCap !== null
+              ? "预算：<strong>" +
+                escapeHtml(swarmCostUsd !== null ? formatUsd(swarmCostUsd) : "未计价") +
+                " / " +
+                escapeHtml(formatUsd(swarmBudgetCap)) +
+                "</strong>"
+              : "费用：<strong>" + escapeHtml(formatUsd(swarmCostUsd)) + "</strong>") +
+            "</span>"
+          : "") +
         '<span class="telemetry-item">留言板：<strong>' +
         boardLen +
         " 条</strong></span>" +
@@ -4341,6 +4429,21 @@ function renderAlertsAndTelemetry() {
           : "") +
         "</div>"
     );
+
+    if (budgetExceeded) {
+      assertiveParts.push(
+        renderBannerHtml(
+          "warning",
+          "<strong>已触发 USD 预算上限：</strong>" +
+            escapeHtml(budgetStopReason || "蜂群费用已达到预算上限并停止，已保留隔离工作树供检查或合并。")
+        )
+      );
+    }
+    if (budgetWarning) {
+      politeParts.push(
+        renderBannerHtml("warning", "<strong>预算提示：</strong>" + escapeHtml(budgetWarning))
+      );
+    }
 
     if (sw.status === "running" && state.pollFailCount > 0) {
       const retryingPoll = state.busyAction === "retry-poll";
@@ -4714,6 +4817,33 @@ function patchWorkerCard(card, w, statusByName, baseDir) {
     setTextIfChanged(tokensEl, "Token:" + formatTokens(tokIn + tokOut));
 
     const desiredMetrics = [stepsEl, wakeupsEl, tokensEl];
+    const wCostUsd =
+      w.tokens && typeof w.tokens.estimatedCostUsd === "number" && Number.isFinite(w.tokens.estimatedCostUsd)
+        ? w.tokens.estimatedCostUsd
+        : null;
+    const wBudgetCap =
+      typeof w.maxBudgetUsd === "number" && Number.isFinite(w.maxBudgetUsd)
+        ? w.maxBudgetUsd
+        : null;
+    if (wCostUsd !== null || wBudgetCap !== null) {
+      const costEl = metricMap.get("cost") || document.createElement("span");
+      setAttrIfChanged(costEl, "data-metric", "cost");
+      const costText =
+        wCostUsd !== null && wBudgetCap !== null
+          ? "费用:" + formatUsd(wCostUsd) + "/" + formatUsd(wBudgetCap)
+          : wCostUsd !== null
+          ? "费用:" + formatUsd(wCostUsd)
+          : "上限:" + formatUsd(wBudgetCap);
+      const costTitle =
+        wCostUsd !== null && wBudgetCap !== null
+          ? "估算费用：" + formatUsd(wCostUsd) + " / 成员预算上限：" + formatUsd(wBudgetCap) + (w.exhaustedBudget ? "（已达上限）" : "")
+          : wCostUsd !== null
+          ? "估算费用：" + formatUsd(wCostUsd)
+          : "成员预算上限：" + formatUsd(wBudgetCap);
+      setAttrIfChanged(costEl, "title", costTitle);
+      setTextIfChanged(costEl, costText);
+      desiredMetrics.push(costEl);
+    }
     if (reads.length > 0) {
       const readsEl = metricMap.get("reads") || document.createElement("span");
       setAttrIfChanged(readsEl, "data-metric", "reads");
@@ -5475,6 +5605,7 @@ function buildLaunchFormHtml(scope) {
   const titleId = getLaunchFieldId(scope, "title");
   const modelId = getLaunchFieldId(scope, "model");
   const wsId = getLaunchFieldId(scope, "workspaceRoot");
+  const budgetId = getLaunchFieldId(scope, "maxBudgetUsd");
   const allowWriteId = getLaunchFieldId(scope, "allowWrite");
   const allowShellId = getLaunchFieldId(scope, "allowShell");
   const isolatedId = getLaunchFieldId(scope, "isolatedWorktree");
@@ -5540,6 +5671,16 @@ function buildLaunchFormHtml(scope) {
         escapeHtml(d.workspaceRoot) +
         '" />',
     }) +
+    renderFormField({
+      id: budgetId,
+      label: "预算上限 (USD)",
+      controlHtml:
+        '<input id="' +
+        escapeHtml(budgetId) +
+        '" class="input mono" type="number" step="any" min="0" inputmode="decimal" data-top-field="maxBudgetUsd" placeholder="可选：例如 5.00（留空不限）" value="' +
+        escapeHtml(d.maxBudgetUsd == null ? "" : d.maxBudgetUsd) +
+        '" />',
+    }) +
     "</div>" +
     '<div class="checks-row">' +
     '<label class="check-label" for="' +
@@ -5586,6 +5727,7 @@ function syncDraftFromForm(formRoot) {
   const titleEl = formRoot.querySelector('[data-top-field="title"]');
   const modelEl = formRoot.querySelector('[data-top-field="model"]');
   const wsEl = formRoot.querySelector('[data-top-field="workspaceRoot"]');
+  const budgetEl = formRoot.querySelector('[data-top-field="maxBudgetUsd"]');
   const writeEl = formRoot.querySelector('[data-top-check="allowWrite"]');
   const shellEl = formRoot.querySelector('[data-top-check="allowShell"]');
   const wtEl = formRoot.querySelector('[data-top-check="isolatedWorktree"]');
@@ -5593,6 +5735,7 @@ function syncDraftFromForm(formRoot) {
   if (titleEl) state.draft.title = titleEl.value;
   if (modelEl) state.draft.model = modelEl.value;
   if (wsEl) state.draft.workspaceRoot = wsEl.value;
+  if (budgetEl) state.draft.maxBudgetUsd = budgetEl.value;
   if (writeEl) state.draft.allowWrite = writeEl.checked;
   if (shellEl) state.draft.allowShell = shellEl.checked;
   if (wtEl) state.draft.isolatedWorktree = wtEl.checked;
@@ -5705,6 +5848,7 @@ function patchLaunchForm(formRoot, scope, opts) {
       ["title", d.title],
       ["model", d.model],
       ["workspaceRoot", d.workspaceRoot],
+      ["maxBudgetUsd", d.maxBudgetUsd],
     ];
     for (const [key, val] of topFields) {
       const el = formRoot.querySelector('[data-top-field="' + key + '"]');

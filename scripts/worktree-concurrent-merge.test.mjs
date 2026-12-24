@@ -9,17 +9,54 @@ import test from "node:test";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { withJsonFileLock } from "./json-store.mjs";
 import {
+  getActiveSwarmIds,
   getMagpieSwarmSnapshot,
   mergeMagpieSwarmWorktrees,
   postToMagpieSwarm,
   retryFailedWorkers,
   startMagpieSwarm,
+  stopMagpieSwarm,
 } from "./swarm-engine.mjs";
 import { createWorkerWorktree, mergeSwarmWorktrees } from "./worktree-manager.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const SWARM_ENGINE_URL = pathToFileURL(path.join(__dirname, "swarm-engine.mjs")).href;
 const LIVE_TEST_MODEL_ID = "openai/mock-concurrent-merge";
+const TERMINAL_SWARM_STATUSES = new Set(["completed", "failed", "stopped"]);
+
+async function waitForSwarmStatus(swarmId, env, targetStatuses, timeoutMs = 10_000) {
+  const allowed = new Set(Array.isArray(targetStatuses) ? targetStatuses : [targetStatuses]);
+  const deadline = Date.now() + timeoutMs;
+  let lastSnap = null;
+  while (Date.now() < deadline) {
+    lastSnap = await getMagpieSwarmSnapshot(swarmId, env);
+    if (
+      lastSnap &&
+      allowed.has(lastSnap.status) &&
+      (!TERMINAL_SWARM_STATUSES.has(lastSnap.status) || !getActiveSwarmIds().includes(swarmId))
+    ) {
+      return lastSnap;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  throw new Error(
+    `Timed out waiting for swarm ${swarmId} to reach ${Array.from(allowed).join("|")} (last status: ${lastSnap?.status}, active: ${getActiveSwarmIds().includes(swarmId)})`,
+  );
+}
+
+async function waitForSwarmInactive(swarmId, env, timeoutMs = 10_000) {
+  if (!swarmId) return;
+  if (getActiveSwarmIds().includes(swarmId)) {
+    await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: true }).catch(() => {});
+  }
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (!getActiveSwarmIds().includes(swarmId)) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 20));
+  }
+}
 
 function runGit(args, cwd) {
   return execFileSync("git", args, {
@@ -683,6 +720,8 @@ test("manual merge revalidates running state under .worktree-merge lock when pos
   });
 
   const env = { ...process.env, MAGPIE_BRIDGE_DATA_DIR: dataDir };
+  let swarmId = null;
+  let releaseLock;
 
   try {
     const started = await startMagpieSwarm(
@@ -704,12 +743,12 @@ test("manual merge revalidates running state under .worktree-merge lock when pos
       },
       env,
     );
+    swarmId = started.swarmId;
 
     assert.equal(started.snapshot.status, "completed");
     assert.ok(started.snapshot.workers.every((w) => w.status === "done" && Boolean(w.worktreePath)));
 
     const lockTarget = path.join(dataDir, "swarms", `${started.swarmId}.json.worktree-merge`);
-    let releaseLock;
     const lockGate = new Promise((resolve) => {
       releaseLock = resolve;
     });
@@ -748,15 +787,11 @@ test("manual merge revalidates running state under .worktree-merge lock when pos
       assert.equal(fs.existsSync(path.join(repoDir, `w1-file-${i}.txt`)), false);
     }
 
-    // Let w2 finish its follow-up turn and wait for swarm to return to completed
+    // Let w2 finish its follow-up turn and wait for swarm to return to completed and finish eviction
     releaseW2Followup();
-    const deadline = Date.now() + 10_000;
-    let settled = await getMagpieSwarmSnapshot(started.swarmId, env);
-    while (settled.status === "running" && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 25));
-      settled = await getMagpieSwarmSnapshot(started.swarmId, env);
-    }
+    const settled = await waitForSwarmStatus(started.swarmId, env, "completed");
     assert.equal(settled.status, "completed");
+    assert.equal(getActiveSwarmIds().includes(started.swarmId), false);
 
     // Once settled, manual merge succeeds cleanly and applies all 30 files
     const merged = await mergeMagpieSwarmWorktrees(started.swarmId, env);
@@ -768,7 +803,9 @@ test("manual merge revalidates running state under .worktree-merge lock when pos
       }
     }
   } finally {
+    releaseLock?.();
     releaseW2Followup?.();
+    await waitForSwarmInactive(swarmId, env);
     await gateway.close();
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
@@ -815,6 +852,9 @@ test("manual merge revalidates retry-in-progress state under .worktree-merge loc
   });
 
   const env = { ...process.env, MAGPIE_BRIDGE_DATA_DIR: dataDir };
+  let swarmId = null;
+  let releaseLock;
+  let releaseRetryCleanup;
 
   try {
     const started = await startMagpieSwarm(
@@ -836,13 +876,13 @@ test("manual merge revalidates retry-in-progress state under .worktree-merge loc
       },
       env,
     );
+    swarmId = started.swarmId;
 
     // Swarm failed because w2 failed; autoMergeWorktrees did not run yet
     assert.equal(started.snapshot.status, "failed");
     assert.equal(fs.existsSync(path.join(repoDir, "w1-only.txt")), false);
 
     const lockTarget = path.join(dataDir, "swarms", `${started.swarmId}.json.worktree-merge`);
-    let releaseLock;
     const lockGate = new Promise((resolve) => {
       releaseLock = resolve;
     });
@@ -866,7 +906,6 @@ test("manual merge revalidates retry-in-progress state under .worktree-merge loc
     await fsp.rm(w2Snap.worktreePath, { recursive: true, force: true });
 
     // Start retryFailedWorkers and hold it inside _cleanupWorktrees while _retryInProgress is true
-    let releaseRetryCleanup;
     const retryCleanupGate = new Promise((resolve) => {
       releaseRetryCleanup = resolve;
     });
@@ -900,18 +939,17 @@ test("manual merge revalidates retry-in-progress state under .worktree-merge loc
     releaseRetryCleanup();
     await retryPromise;
 
-    // Wait for internal auto-finalization (autoMergeWorktrees: true) to finish while status === "running"
-    const deadline = Date.now() + 10_000;
-    let finalSnap = await getMagpieSwarmSnapshot(started.swarmId, env);
-    while (finalSnap.status === "running" && Date.now() < deadline) {
-      await new Promise((r) => setTimeout(r, 25));
-      finalSnap = await getMagpieSwarmSnapshot(started.swarmId, env);
-    }
+    // Wait for internal auto-finalization (autoMergeWorktrees: true) and runtime eviction to finish
+    const finalSnap = await waitForSwarmStatus(started.swarmId, env, "completed");
     assert.equal(finalSnap.status, "completed");
+    assert.equal(getActiveSwarmIds().includes(started.swarmId), false);
     assert.equal(finalSnap.worktreeMergeSummary?.ok, true);
     assert.equal(fs.existsSync(path.join(repoDir, "w1-only.txt")), true);
     assert.equal(fs.existsSync(path.join(repoDir, "w2-only.txt")), true);
   } finally {
+    releaseLock?.();
+    releaseRetryCleanup?.();
+    await waitForSwarmInactive(swarmId, env);
     await gateway.close();
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }

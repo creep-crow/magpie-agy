@@ -2456,6 +2456,52 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   gap: 4px;
 }
 
+.review-conflict-row,
+.review-error-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.review-conflict-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.review-conflict-link {
+  border: none;
+  background: transparent;
+  color: var(--tx-info);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  padding: 1px 4px;
+  border-radius: var(--r-sm);
+}
+
+.review-conflict-link:hover {
+  text-decoration: underline;
+  background: var(--bg-info);
+}
+
+.review-diff-notice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 12px;
+  font-size: 12px;
+  color: var(--tx-2);
+}
+
+.review-diff-notice.is-error {
+  color: var(--tx-danger);
+}
+
 @media (max-width: 720px) {
   .review-drawer-body {
     grid-template-columns: 1fr;
@@ -2534,13 +2580,34 @@ const state = {
     open: false,
     loading: false,
     fileLoadingKey: null,
+    fileErrorKey: null,
+    fileError: null,
     error: null,
+    previewNeedsRefresh: false,
     preview: null,
     selectedWorkers: new Set(),
     activeWorker: null,
     activeFile: null,
     confirmAction: null,
     initialMode: "merge",
+    preflight: {
+      status: "loading",
+      conflicts: [],
+      workerConflicts: {},
+      error: null,
+      needsRefresh: false,
+      checkedWorkers: [],
+      requestId: 0,
+      timerId: null,
+    },
+    slotSignatures: {
+      header: "",
+      alerts: "",
+      sidebar: "",
+      diff: "",
+      footer: "",
+    },
+    lastRenderedDiffFileKey: "",
   },
   filterWorker: "all",
   filterKind: "all",
@@ -4188,13 +4255,13 @@ async function handleMergeWorktrees(workerNames) {
               for (const mergedName of Array.isArray(mr.mergedWorkers) ? mr.mergedWorkers : []) {
                 state.reviewDrawer.selectedWorkers.delete(mergedName);
               }
-              await loadWorktreeDiffPreview();
+              await loadWorktreeDiffPreview({ refreshPreflight: true });
             }
           }
         } else if (conflicts.length > 0) {
           showToast("合并存在冲突，请查看提示详情。", "danger");
           if (state.reviewDrawer.open) {
-            await loadWorktreeDiffPreview();
+            await loadWorktreeDiffPreview({ refreshPreflight: true });
           }
         } else {
           const reason =
@@ -4278,7 +4345,7 @@ async function handleDiscardWorktrees(workerNames) {
           if (!hasPreservedWorktrees(state.activeSwarm) || getRemainingWorktreeWorkers(state.activeSwarm).length === 0) {
             closeWorktreeReviewDrawer({ restoreFocus: true });
           } else {
-            await loadWorktreeDiffPreview();
+            await loadWorktreeDiffPreview({ refreshPreflight: true });
           }
         }
       } else if (res.structuredContent.swarm) {
@@ -8000,17 +8067,47 @@ function closeStopConfirmPanel(opts) {
   renderStopConfirmPanel({ restoreFocus });
 }
 
+function clearReviewPreflightTimer() {
+  if (state.reviewDrawer.preflight.timerId != null) {
+    clearTimeout(state.reviewDrawer.preflight.timerId);
+    state.reviewDrawer.preflight.timerId = null;
+  }
+}
+
+function resetReviewSlotSignatures() {
+  state.reviewDrawer.slotSignatures = {
+    header: "",
+    alerts: "",
+    sidebar: "",
+    diff: "",
+    footer: "",
+  };
+  state.reviewDrawer.lastRenderedDiffFileKey = "";
+}
+
 function resetReviewDrawerState() {
+  clearReviewPreflightTimer();
   state.reviewDrawer.open = false;
   state.reviewDrawer.loading = false;
   state.reviewDrawer.fileLoadingKey = null;
+  state.reviewDrawer.fileErrorKey = null;
+  state.reviewDrawer.fileError = null;
   state.reviewDrawer.error = null;
+  state.reviewDrawer.previewNeedsRefresh = false;
   state.reviewDrawer.preview = null;
   state.reviewDrawer.selectedWorkers = new Set();
   state.reviewDrawer.activeWorker = null;
   state.reviewDrawer.activeFile = null;
   state.reviewDrawer.confirmAction = null;
   state.reviewDrawer.initialMode = "merge";
+  state.reviewDrawer.preflight.requestId += 1;
+  state.reviewDrawer.preflight.status = "loading";
+  state.reviewDrawer.preflight.conflicts = [];
+  state.reviewDrawer.preflight.workerConflicts = {};
+  state.reviewDrawer.preflight.error = null;
+  state.reviewDrawer.preflight.needsRefresh = false;
+  state.reviewDrawer.preflight.checkedWorkers = [];
+  resetReviewSlotSignatures();
 }
 
 function formatConflictReasonLabel(reason) {
@@ -8024,9 +8121,24 @@ function formatConflictReasonLabel(reason) {
   return String(reason || "合并冲突");
 }
 
-function renderUnifiedDiffHtml(fileObj) {
+function renderUnifiedDiffHtml(fileObj, workerName) {
   if (!fileObj) {
     return '<div class="empty-note">请从左侧选择要查看的文件。</div>';
+  }
+  const fileKey = workerName && fileObj.path ? workerName + "::" + fileObj.path : "";
+  if (fileKey && state.reviewDrawer.fileErrorKey === fileKey && state.reviewDrawer.fileError) {
+    return (
+      '<div class="review-diff-notice is-error" role="alert">' +
+      "<span>" +
+      escapeHtml(state.reviewDrawer.fileError) +
+      "</span>" +
+      '<button type="button" class="btn btn-sm" data-action="review-retry-file" data-worker="' +
+      escapeHtml(workerName) +
+      '" data-file-path="' +
+      escapeHtml(fileObj.path) +
+      '">重试加载差异</button>' +
+      "</div>"
+    );
   }
   if (fileObj.binary) {
     return (
@@ -8036,7 +8148,18 @@ function renderUnifiedDiffHtml(fileObj) {
     );
   }
   if (fileObj.omitted && fileObj.patch == null) {
-    return '<div class="empty-note">该文件差异因大小预算已延迟加载，正在按需获取或点击左侧文件重试...</div>';
+    return (
+      '<div class="review-diff-notice">' +
+      "<span>该文件差异因大小预算未随初始预览返回，可按需加载完整差异。</span>" +
+      (workerName && fileObj.path
+        ? '<button type="button" class="btn btn-sm" data-action="review-retry-file" data-worker="' +
+          escapeHtml(workerName) +
+          '" data-file-path="' +
+          escapeHtml(fileObj.path) +
+          '">加载完整差异</button>'
+        : "") +
+      "</div>"
+    );
   }
   const rawPatch = typeof fileObj.patch === "string" ? fileObj.patch : "";
   if (!rawPatch.trim()) {
@@ -8061,7 +8184,7 @@ function renderUnifiedDiffHtml(fileObj) {
 
 function getReviewDrawerWorkers(sw) {
   const preview = state.reviewDrawer.preview;
-  if (preview && Array.isArray(preview.workers) && preview.workers.length > 0) {
+  if (preview && Array.isArray(preview.workers)) {
     return preview.workers;
   }
   const workers = sw && Array.isArray(sw.workers) ? sw.workers : [];
@@ -8088,18 +8211,274 @@ function getReviewDrawerWorkers(sw) {
     }));
 }
 
+function validatePreviewWorkers(dp, expectedWorkers) {
+  const dpWorkers = dp && Array.isArray(dp.workers) ? dp.workers : [];
+  const returnedByName = new Map();
+  for (const w of dpWorkers) {
+    if (w && typeof w.name === "string" && w.name) {
+      returnedByName.set(w.name, w);
+    }
+  }
+  const missingWorkers = [];
+  const mismatchedStates = [];
+  for (const exp of expectedWorkers) {
+    if (!exp || !exp.name) continue;
+    const returned = returnedByName.get(exp.name);
+    if (!returned) {
+      missingWorkers.push(exp.name);
+      continue;
+    }
+    const actualStatus = typeof returned.status === "string" ? returned.status.trim() : "";
+    if (!actualStatus || (exp.status && actualStatus !== exp.status)) {
+      mismatchedStates.push({
+        name: exp.name,
+        expected: exp.status || "unknown",
+        actual: actualStatus || "unknown",
+      });
+    }
+  }
+  return {
+    ok: missingWorkers.length === 0 && mismatchedStates.length === 0,
+    missingWorkers,
+    mismatchedStates,
+    returnedByName,
+  };
+}
+
+function formatIncompletePreviewMessage(prefix, validation) {
+  const reasons = [];
+  if (validation.missingWorkers.length > 0) {
+    reasons.push("缺少工作树（" + validation.missingWorkers.map((n) => "@" + n).join("、") + "）");
+  }
+  if (validation.mismatchedStates.length > 0) {
+    reasons.push(
+      "状态已变更（" +
+        validation.mismatchedStates
+          .map((m) => "@" + m.name + ": " + m.expected + " -> " + m.actual)
+          .join("、") +
+        "）"
+    );
+  }
+  return prefix + "：" + reasons.join("；") + "，工作树目录可能已移除或快照已过期，请刷新差异后重试。";
+}
+
+function buildWorkerConflictsMap(dp) {
+  const map = {};
+  const addFor = (name, conflict) => {
+    if (!name || !conflict) return;
+    if (!map[name]) map[name] = [];
+    map[name].push(conflict);
+  };
+  const dpWorkers = dp && Array.isArray(dp.workers) ? dp.workers : [];
+  let populatedFromWorkers = false;
+  for (const w of dpWorkers) {
+    if (w && w.name && Array.isArray(w.conflicts) && w.conflicts.length > 0) {
+      map[w.name] = w.conflicts.slice();
+      populatedFromWorkers = true;
+    }
+  }
+  if (!populatedFromWorkers) {
+    const conflicts = dp && Array.isArray(dp.conflicts) ? dp.conflicts : [];
+    for (const c of conflicts) {
+      if (c && Array.isArray(c.workers)) {
+        for (const wName of c.workers) {
+          addFor(wName, c);
+        }
+      }
+    }
+  }
+  return map;
+}
+
+async function runSelectionPreflight(reqId, workerNames) {
+  if (!state.activeSwarm || !state.reviewDrawer.open) return;
+  if (state.reviewDrawer.preflight.requestId !== reqId) return;
+  const requestEpoch = swarmEpoch;
+  const targetSwarmId = state.activeSwarm.swarmId;
+  const cleanWorkers = Array.isArray(workerNames) ? workerNames.filter(Boolean) : [];
+  if (cleanWorkers.length === 0) {
+    state.reviewDrawer.preflight.status = "no-selection";
+    state.reviewDrawer.preflight.conflicts = [];
+    state.reviewDrawer.preflight.workerConflicts = {};
+    state.reviewDrawer.preflight.error = null;
+    state.reviewDrawer.preflight.needsRefresh = false;
+    state.reviewDrawer.preflight.checkedWorkers = [];
+    renderWorktreeReviewDrawer();
+    return;
+  }
+
+  const currentWorkers = getReviewDrawerWorkers(state.activeSwarm);
+  const currentByName = new Map(currentWorkers.map((w) => [w.name, w]));
+  const snapshotWorkers =
+    state.activeSwarm && Array.isArray(state.activeSwarm.workers) ? state.activeSwarm.workers : [];
+  const snapshotByName = new Map(snapshotWorkers.map((w) => [w.name, w]));
+  const expectedWorkers = cleanWorkers.map((name) => {
+    const w = currentByName.get(name) || snapshotByName.get(name);
+    return { name, status: w && typeof w.status === "string" ? w.status : "" };
+  });
+
+  try {
+    const res = await callServerToolSafe("magpie_ui_preview_worktree_diff", {
+      swarmId: targetSwarmId,
+      workers: cleanWorkers,
+      preflightOnly: true,
+    });
+    if (
+      requestEpoch !== swarmEpoch ||
+      !state.reviewDrawer.open ||
+      state.reviewDrawer.preflight.requestId !== reqId
+    ) {
+      return;
+    }
+    if (res && res.isError) {
+      state.reviewDrawer.preflight.status = "error";
+      state.reviewDrawer.preflight.error = extractTextFromResult(res) || "工作树预检失败";
+      state.reviewDrawer.preflight.needsRefresh = false;
+      state.reviewDrawer.preflight.conflicts = [];
+      state.reviewDrawer.preflight.workerConflicts = {};
+      renderWorktreeReviewDrawer();
+      return;
+    }
+    const sc = res && res.structuredContent ? res.structuredContent : null;
+    const dp = sc && sc.diffPreview ? sc.diffPreview : null;
+    if (!dp) {
+      state.reviewDrawer.preflight.status = "error";
+      state.reviewDrawer.preflight.error = "工作树预检响应缺少 diffPreview 数据";
+      state.reviewDrawer.preflight.needsRefresh = false;
+      state.reviewDrawer.preflight.conflicts = [];
+      state.reviewDrawer.preflight.workerConflicts = {};
+      renderWorktreeReviewDrawer();
+      return;
+    }
+    const validation = validatePreviewWorkers(dp, expectedWorkers);
+    if (!validation.ok) {
+      state.reviewDrawer.preflight.status = "error";
+      state.reviewDrawer.preflight.error = formatIncompletePreviewMessage("工作树预检结果不完整", validation);
+      state.reviewDrawer.preflight.needsRefresh = true;
+      state.reviewDrawer.preflight.conflicts = [];
+      state.reviewDrawer.preflight.workerConflicts = {};
+      renderWorktreeReviewDrawer();
+      return;
+    }
+    const conflicts = Array.isArray(dp.conflicts) ? dp.conflicts : [];
+    const workerConflicts = buildWorkerConflictsMap(dp);
+    const selectedDoneCount = cleanWorkers.filter((name) => {
+      const rw = validation.returnedByName.get(name);
+      return rw && rw.status === "done";
+    }).length;
+
+    state.reviewDrawer.preflight.conflicts = conflicts;
+    state.reviewDrawer.preflight.workerConflicts = workerConflicts;
+    state.reviewDrawer.preflight.error = null;
+    state.reviewDrawer.preflight.needsRefresh = false;
+    state.reviewDrawer.preflight.checkedWorkers = cleanWorkers.slice();
+    if (conflicts.length > 0) {
+      state.reviewDrawer.preflight.status = "conflicts";
+    } else if (dp.ok === false) {
+      state.reviewDrawer.preflight.status = "error";
+      state.reviewDrawer.preflight.error = "工作树预检未通过，请刷新差异后重试。";
+      state.reviewDrawer.preflight.needsRefresh = true;
+    } else if (selectedDoneCount === 0) {
+      state.reviewDrawer.preflight.status = "no-selection";
+    } else {
+      state.reviewDrawer.preflight.status = "passed";
+    }
+    renderWorktreeReviewDrawer();
+  } catch (err) {
+    if (
+      requestEpoch !== swarmEpoch ||
+      !state.reviewDrawer.open ||
+      state.reviewDrawer.preflight.requestId !== reqId
+    ) {
+      return;
+    }
+    state.reviewDrawer.preflight.status = "error";
+    state.reviewDrawer.preflight.error = "工作树预检失败：" + err.message;
+    state.reviewDrawer.preflight.needsRefresh = false;
+    state.reviewDrawer.preflight.conflicts = [];
+    state.reviewDrawer.preflight.workerConflicts = {};
+    renderWorktreeReviewDrawer();
+  }
+}
+
+function scheduleSelectionPreflight(opts) {
+  if (!state.activeSwarm || !state.reviewDrawer.open) return;
+  const o = opts || {};
+  clearReviewPreflightTimer();
+  const workers = getReviewDrawerWorkers(state.activeSwarm);
+  const selectedNames = workers
+    .filter((w) => state.reviewDrawer.selectedWorkers.has(w.name))
+    .map((w) => w.name);
+
+  state.reviewDrawer.preflight.requestId += 1;
+  const reqId = state.reviewDrawer.preflight.requestId;
+
+  if (selectedNames.length === 0) {
+    state.reviewDrawer.preflight.status = "no-selection";
+    state.reviewDrawer.preflight.conflicts = [];
+    state.reviewDrawer.preflight.workerConflicts = {};
+    state.reviewDrawer.preflight.error = null;
+    state.reviewDrawer.preflight.needsRefresh = false;
+    state.reviewDrawer.preflight.checkedWorkers = [];
+    renderWorktreeReviewDrawer();
+    return;
+  }
+
+  state.reviewDrawer.preflight.status = "loading";
+  state.reviewDrawer.preflight.error = null;
+  state.reviewDrawer.preflight.needsRefresh = false;
+  state.reviewDrawer.preflight.checkedWorkers = selectedNames.slice();
+  renderWorktreeReviewDrawer();
+
+  const delayMs = typeof o.delayMs === "number" ? o.delayMs : 120;
+  if (o.immediate || delayMs <= 0) {
+    void runSelectionPreflight(reqId, selectedNames);
+    return;
+  }
+  state.reviewDrawer.preflight.timerId = setTimeout(() => {
+    state.reviewDrawer.preflight.timerId = null;
+    void runSelectionPreflight(reqId, selectedNames);
+  }, delayMs);
+}
+
+function resolveEffectivePreflightState(selectedList, selectedDoneList) {
+  if (state.reviewDrawer.error) return "error";
+  if (state.reviewDrawer.loading) return "loading";
+  if (!state.reviewDrawer.preview) return "error";
+  if (selectedList.length === 0) return "no-selection";
+  const pf = state.reviewDrawer.preflight;
+  if (pf.status === "loading") return "loading";
+  if (pf.status === "error") return "error";
+  if (pf.status === "conflicts" || (Array.isArray(pf.conflicts) && pf.conflicts.length > 0)) {
+    return "conflicts";
+  }
+  if (selectedDoneList.length === 0) return "no-selection";
+  if (pf.status === "passed" && (!Array.isArray(pf.conflicts) || pf.conflicts.length === 0)) {
+    return "passed";
+  }
+  return "loading";
+}
+
 async function loadWorktreeDiffPreview(opts) {
   if (!state.activeSwarm) return;
   const o = opts || {};
   const requestEpoch = swarmEpoch;
   const targetSwarmId = state.activeSwarm.swarmId;
   const isSingleFile = Boolean(o.file && o.worker);
+  const singleFileKey = isSingleFile ? o.worker + "::" + o.file : null;
   if (isSingleFile) {
-    state.reviewDrawer.fileLoadingKey = o.worker + "::" + o.file;
+    state.reviewDrawer.fileLoadingKey = singleFileKey;
+    if (state.reviewDrawer.fileErrorKey === singleFileKey) {
+      state.reviewDrawer.fileErrorKey = null;
+      state.reviewDrawer.fileError = null;
+    }
   } else {
     state.reviewDrawer.loading = true;
+    state.reviewDrawer.error = null;
+    state.reviewDrawer.previewNeedsRefresh = false;
+    state.reviewDrawer.fileErrorKey = null;
+    state.reviewDrawer.fileError = null;
   }
-  state.reviewDrawer.error = null;
   renderWorktreeReviewDrawer();
 
   const payload = { swarmId: targetSwarmId };
@@ -8113,20 +8492,46 @@ async function loadWorktreeDiffPreview(opts) {
     payload.file = o.file;
   }
 
+  const snapshotWorkersForPreview =
+    state.activeSwarm && Array.isArray(state.activeSwarm.workers) ? state.activeSwarm.workers : [];
+  const snapshotByNameForPreview = new Map(snapshotWorkersForPreview.map((w) => [w.name, w]));
+  const expectedPreviewWorkers = !isSingleFile
+    ? Array.isArray(o.workers) && o.workers.length > 0
+      ? o.workers.filter(Boolean).map((name) => {
+          const swW = snapshotByNameForPreview.get(name);
+          return { name, status: swW && typeof swW.status === "string" ? swW.status : "" };
+        })
+      : getRemainingWorktreeWorkers(state.activeSwarm)
+          .filter((w) => w && w.isolatedWorktree && w.worktreePath)
+          .map((w) => ({ name: w.name, status: typeof w.status === "string" ? w.status : "" }))
+    : [];
+
+  let autoFetchTarget = null;
+  let selectionPruned = false;
+
   try {
     const res = await callServerToolSafe("magpie_ui_preview_worktree_diff", payload);
     if (requestEpoch !== swarmEpoch || !state.reviewDrawer.open) return;
     if (res && res.isError) {
-      state.reviewDrawer.error = extractTextFromResult(res) || "获取工作树差异预览失败";
+      const errMsg = extractTextFromResult(res) || "获取工作树差异预览失败";
+      if (isSingleFile) {
+        state.reviewDrawer.fileErrorKey = singleFileKey;
+        state.reviewDrawer.fileError = "加载文件差异失败：" + errMsg;
+      } else {
+        state.reviewDrawer.error = errMsg;
+        state.reviewDrawer.previewNeedsRefresh = false;
+      }
       return;
     }
     const sc = res && res.structuredContent ? res.structuredContent : null;
     if (sc && sc.diffPreview) {
+      let previewIncomplete = false;
       if (isSingleFile && state.reviewDrawer.preview && Array.isArray(state.reviewDrawer.preview.workers)) {
         const incomingW = (sc.diffPreview.workers || []).find((w) => w && w.name === o.worker);
-        const incomingF = incomingW && Array.isArray(incomingW.files)
-          ? incomingW.files.find((f) => f && f.path === o.file)
-          : null;
+        const incomingF =
+          incomingW && Array.isArray(incomingW.files)
+            ? incomingW.files.find((f) => f && f.path === o.file)
+            : null;
         const existingW = state.reviewDrawer.preview.workers.find((w) => w && w.name === o.worker);
         if (existingW && incomingF && Array.isArray(existingW.files)) {
           const idx = existingW.files.findIndex((f) => f && f.path === o.file);
@@ -8135,16 +8540,29 @@ async function loadWorktreeDiffPreview(opts) {
           } else {
             existingW.files.push(incomingF);
           }
+        } else {
+          state.reviewDrawer.fileErrorKey = singleFileKey;
+          state.reviewDrawer.fileError = "加载文件差异失败：未返回该文件的差异数据，请刷新差异后重试。";
         }
       } else {
         state.reviewDrawer.preview = sc.diffPreview;
+        const previewValidation = validatePreviewWorkers(sc.diffPreview, expectedPreviewWorkers);
+        if (!previewValidation.ok) {
+          previewIncomplete = true;
+          state.reviewDrawer.error = formatIncompletePreviewMessage("工作树差异预览不完整", previewValidation);
+          state.reviewDrawer.previewNeedsRefresh = true;
+        }
       }
 
       const workers = getReviewDrawerWorkers(state.activeSwarm);
       const workerNames = new Set(workers.map((w) => w.name));
-      // Prune any selected worker no longer present
-      for (const sel of Array.from(state.reviewDrawer.selectedWorkers)) {
-        if (!workerNames.has(sel)) state.reviewDrawer.selectedWorkers.delete(sel);
+      if (!previewIncomplete) {
+        for (const sel of Array.from(state.reviewDrawer.selectedWorkers)) {
+          if (!workerNames.has(sel)) {
+            state.reviewDrawer.selectedWorkers.delete(sel);
+            selectionPruned = true;
+          }
+        }
       }
       if (!state.reviewDrawer.activeWorker || !workerNames.has(state.reviewDrawer.activeWorker)) {
         const firstWithFiles = workers.find((w) => Array.isArray(w.files) && w.files.length > 0) || workers[0] || null;
@@ -8164,19 +8582,51 @@ async function loadWorktreeDiffPreview(opts) {
             activeW && Array.isArray(activeW.files) && activeW.files[0] ? activeW.files[0].path : null;
         }
       }
+
+      if (!isSingleFile && state.reviewDrawer.activeWorker && state.reviewDrawer.activeFile) {
+        const resolvedW = workers.find((w) => w.name === state.reviewDrawer.activeWorker);
+        const resolvedF =
+          resolvedW && Array.isArray(resolvedW.files)
+            ? resolvedW.files.find((f) => f && f.path === state.reviewDrawer.activeFile)
+            : null;
+        if (resolvedF && resolvedF.omitted && resolvedF.patch == null) {
+          autoFetchTarget = { worker: resolvedW.name, file: resolvedF.path };
+        }
+      }
+    } else if (!isSingleFile) {
+      state.reviewDrawer.error = "获取工作树差异预览失败：响应缺少 diffPreview 数据";
+    } else {
+      state.reviewDrawer.fileErrorKey = singleFileKey;
+      state.reviewDrawer.fileError = "加载文件差异失败：响应缺少 diffPreview 数据";
     }
   } catch (err) {
     if (requestEpoch === swarmEpoch) {
-      state.reviewDrawer.error = "加载工作树差异失败：" + err.message;
+      if (isSingleFile) {
+        state.reviewDrawer.fileErrorKey = singleFileKey;
+        state.reviewDrawer.fileError = "加载文件差异失败：" + err.message;
+      } else {
+        state.reviewDrawer.error = "加载工作树差异失败：" + err.message;
+      }
     }
   } finally {
     if (requestEpoch === swarmEpoch) {
       if (isSingleFile) {
-        state.reviewDrawer.fileLoadingKey = null;
+        if (state.reviewDrawer.fileLoadingKey === singleFileKey) {
+          state.reviewDrawer.fileLoadingKey = null;
+        }
       } else {
         state.reviewDrawer.loading = false;
       }
       renderWorktreeReviewDrawer();
+    }
+  }
+
+  if (requestEpoch === swarmEpoch && state.reviewDrawer.open) {
+    if (!isSingleFile && !state.reviewDrawer.error && (o.refreshPreflight || selectionPruned)) {
+      scheduleSelectionPreflight({ immediate: Boolean(o.refreshPreflight) });
+    }
+    if (autoFetchTarget && state.reviewDrawer.fileLoadingKey !== autoFetchTarget.worker + "::" + autoFetchTarget.file) {
+      void loadWorktreeDiffPreview(autoFetchTarget);
     }
   }
 }
@@ -8215,26 +8665,105 @@ function openWorktreeReviewDrawer(opts) {
     }
   }
 
+  clearReviewPreflightTimer();
   state.reviewDrawer.open = true;
   state.reviewDrawer.initialMode = mode;
+  state.reviewDrawer.preview = null;
+  state.reviewDrawer.previewNeedsRefresh = false;
   state.reviewDrawer.selectedWorkers = selected;
   state.reviewDrawer.confirmAction = null;
   state.reviewDrawer.error = null;
+  state.reviewDrawer.fileErrorKey = null;
+  state.reviewDrawer.fileError = null;
   state.reviewDrawer.activeWorker = o.worker || (remainingWorkers[0] ? remainingWorkers[0].name : null);
   state.reviewDrawer.activeFile = o.file || null;
+  state.reviewDrawer.preflight.status = selected.size > 0 ? "loading" : "no-selection";
+  state.reviewDrawer.preflight.conflicts = [];
+  state.reviewDrawer.preflight.workerConflicts = {};
+  state.reviewDrawer.preflight.error = null;
+  state.reviewDrawer.preflight.needsRefresh = false;
+  state.reviewDrawer.preflight.checkedWorkers = Array.from(selected);
 
   renderHeader();
   renderWorktreeReviewDrawer({ triggerEl: resolvedTrigger });
   void loadWorktreeDiffPreview();
+  scheduleSelectionPreflight({ delayMs: 120 });
 }
 
 function closeWorktreeReviewDrawer(opts) {
   const restoreFocus = opts ? opts.restoreFocus !== false : true;
+  clearReviewPreflightTimer();
+  state.reviewDrawer.preflight.requestId += 1;
   state.reviewDrawer.open = false;
   state.reviewDrawer.confirmAction = null;
   state.reviewDrawer.error = null;
+  state.reviewDrawer.fileErrorKey = null;
+  state.reviewDrawer.fileError = null;
   renderHeader();
   renderWorktreeReviewDrawer({ restoreFocus });
+}
+
+function captureSlotFocusDescriptor(slotEl) {
+  if (!slotEl || !document.activeElement || !slotEl.contains(document.activeElement)) return null;
+  const el = document.activeElement;
+  return {
+    action: el.getAttribute("data-action"),
+    worker: el.getAttribute("data-worker"),
+    filePath: el.getAttribute("data-file-path"),
+    isDiffCode: el.classList && el.classList.contains("review-diff-code"),
+  };
+}
+
+function restoreSlotFocusDescriptor(slotEl, desc) {
+  if (!slotEl || !desc) return false;
+  if (desc.action) {
+    let selector = '[data-action="' + desc.action + '"]';
+    if (desc.worker) selector += '[data-worker="' + desc.worker.replace(/"/g, '\\"') + '"]';
+    if (desc.filePath) {
+      selector += '[data-file-path="' + desc.filePath.replace(/"/g, '\\"') + '"]';
+    }
+    const target = slotEl.querySelector(selector);
+    if (target && !target.disabled) {
+      target.focus({ preventScroll: true });
+      return true;
+    }
+  }
+  if (desc.isDiffCode) {
+    const codeEl = slotEl.querySelector(".review-diff-code");
+    if (codeEl) {
+      codeEl.focus({ preventScroll: true });
+      return true;
+    }
+  }
+  return false;
+}
+
+function ensureReviewDrawerShell(drawer) {
+  if (drawer.querySelector('[data-review-slot="header-status"]')) {
+    return false;
+  }
+  drawer.innerHTML =
+    '<div class="drawer-backdrop" data-action="close-review-drawer"></div>' +
+    '<div class="drawer-sheet review-drawer-sheet">' +
+    '<div class="review-drawer-head">' +
+    '<div class="review-drawer-title-group">' +
+    '<h2 id="worktree-review-title" class="review-drawer-title">工作树差异审查与选择性操作</h2>' +
+    '<span data-review-slot="header-status"></span>' +
+    "</div>" +
+    '<div class="review-foot-actions">' +
+    '<button type="button" class="btn btn-sm" data-action="review-refresh">刷新差异</button>' +
+    '<button type="button" class="btn btn-sm btn-ghost" data-action="close-review-drawer" aria-label="关闭差异审查抽屉">关闭</button>' +
+    "</div>" +
+    "</div>" +
+    '<div data-review-slot="alerts" class="hidden"></div>' +
+    '<div class="review-drawer-body">' +
+    '<div class="review-sidebar" data-review-slot="sidebar"></div>' +
+    '<div class="review-diff-pane" data-review-slot="diff"></div>' +
+    "</div>" +
+    '<div class="review-drawer-foot" data-review-slot="footer"></div>' +
+    "</div>";
+  resetReviewSlotSignatures();
+  return true;
 }
 
 function renderWorktreeReviewDrawer(opts) {
@@ -8248,6 +8777,7 @@ function renderWorktreeReviewDrawer(opts) {
     const focusWasInside = Boolean(document.activeElement && drawer.contains(document.activeElement));
     drawer.classList.add("hidden");
     drawer.innerHTML = "";
+    resetReviewSlotSignatures();
     if (overlayState.activeId === "worktree-review-drawer") {
       deactivateOverlay("worktree-review-drawer", {
         restoreFocus: o.restoreFocus !== undefined ? Boolean(o.restoreFocus) : focusWasInside,
@@ -8257,64 +8787,171 @@ function renderWorktreeReviewDrawer(opts) {
   }
 
   const wasActive = overlayState.activeId === "worktree-review-drawer";
-  const prevFocusedAttr =
-    wasActive && document.activeElement && drawer.contains(document.activeElement)
-      ? {
-          action: document.activeElement.getAttribute("data-action"),
-          worker: document.activeElement.getAttribute("data-worker"),
-          filePath: document.activeElement.getAttribute("data-file-path"),
-        }
-      : null;
+  drawer.classList.remove("hidden");
+  ensureReviewDrawerShell(drawer);
 
   const workers = getReviewDrawerWorkers(sw);
-  const preview = state.reviewDrawer.preview;
-  const conflicts = preview && Array.isArray(preview.conflicts) ? preview.conflicts : [];
+  const workerNameSet = new Set(workers.map((w) => w.name));
   const busy = state.busyAction === "merge" || state.busyAction === "discard";
 
   const selectedList = workers.filter((w) => state.reviewDrawer.selectedWorkers.has(w.name));
   const selectedDoneList = selectedList.filter((w) => w.status === "done");
 
-  const activeW =
-    workers.find((w) => w.name === state.reviewDrawer.activeWorker) || workers[0] || null;
+  const activeW = workers.find((w) => w.name === state.reviewDrawer.activeWorker) || workers[0] || null;
   const activeF =
     activeW && Array.isArray(activeW.files)
       ? activeW.files.find((f) => f && f.path === state.reviewDrawer.activeFile) || activeW.files[0] || null
       : null;
 
-  const preflightBadge = state.reviewDrawer.loading
-    ? '<span class="badge">正在加载差异...</span>'
-    : conflicts.length > 0
-    ? '<span class="badge badge-fail">' + conflicts.length + " 项预检冲突</span>"
-    : '<span class="badge badge-pass">预检通过</span>';
+  const preflightState = resolveEffectivePreflightState(selectedList, selectedDoneList);
+  const preflightConflicts =
+    preflightState === "conflicts" && Array.isArray(state.reviewDrawer.preflight.conflicts)
+      ? state.reviewDrawer.preflight.conflicts
+      : [];
+  const workerConflictsMap =
+    preflightState === "conflicts" && state.reviewDrawer.preflight.workerConflicts
+      ? state.reviewDrawer.preflight.workerConflicts
+      : {};
 
-  const conflictsHtml =
-    conflicts.length > 0
-      ? '<div class="review-conflicts-box" role="alert">' +
+  // 1. Header status slot
+  let preflightBadge = "";
+  if (preflightState === "loading") {
+    preflightBadge =
+      '<span class="badge">' + (state.reviewDrawer.loading ? "正在加载差异..." : "正在预检...") + "</span>";
+  } else if (preflightState === "error") {
+    preflightBadge = '<span class="badge badge-fail">预检失败</span>';
+  } else if (preflightState === "no-selection") {
+    preflightBadge =
+      '<span class="badge">' + (selectedList.length === 0 ? "未选择 Worker" : "未选择可合并项") + "</span>";
+  } else if (preflightState === "conflicts") {
+    preflightBadge =
+      '<span class="badge badge-fail">' +
+      preflightConflicts.length +
+      " 项预检冲突（针对当前所选 " +
+      selectedList.length +
+      " 项）</span>";
+  } else {
+    preflightBadge = '<span class="badge badge-pass">预检通过</span>';
+  }
+
+  const refreshDisabled = Boolean(busy || state.reviewDrawer.loading);
+  const headerSig = preflightState + "|" + preflightBadge + "|" + (refreshDisabled ? "1" : "0");
+  if (headerSig !== state.reviewDrawer.slotSignatures.header) {
+    const headerSlot = drawer.querySelector('[data-review-slot="header-status"]');
+    if (headerSlot) headerSlot.innerHTML = preflightBadge;
+    const refreshBtn = drawer.querySelector('[data-action="review-refresh"]');
+    if (refreshBtn) refreshBtn.disabled = refreshDisabled;
+    state.reviewDrawer.slotSignatures.header = headerSig;
+  }
+
+  // 2. Alerts slot (errors + selection-scoped conflicts)
+  const previewErrMsg = state.reviewDrawer.error || "";
+  const preflightErrMsg =
+    !previewErrMsg && preflightState === "error"
+      ? state.reviewDrawer.preflight.error || "加载工作树差异预览失败，请重试。"
+      : "";
+  const alertsParts = [];
+  if (previewErrMsg) {
+    alertsParts.push(
+      '<div class="review-conflicts-box" role="alert">' +
+        '<div class="review-error-row">' +
+        "<span>" +
+        escapeHtml(previewErrMsg) +
+        "</span>" +
+        '<button type="button" class="btn btn-sm" data-action="review-retry-preview"' +
+        (busy || state.reviewDrawer.loading ? " disabled" : "") +
+        ">" +
+        (state.reviewDrawer.previewNeedsRefresh ? "刷新差异" : "重试") +
+        "</button>" +
+        "</div></div>"
+    );
+  } else if (preflightErrMsg) {
+    const needsRefresh = Boolean(state.reviewDrawer.preflight.needsRefresh);
+    alertsParts.push(
+      '<div class="review-conflicts-box" role="alert">' +
+        '<div class="review-error-row">' +
+        "<span>" +
+        escapeHtml(preflightErrMsg) +
+        "</span>" +
+        (needsRefresh
+          ? '<button type="button" class="btn btn-sm" data-action="review-refresh"' +
+            (busy || state.reviewDrawer.loading ? " disabled" : "") +
+            ">刷新差异</button>"
+          : '<button type="button" class="btn btn-sm" data-action="review-retry-preflight"' +
+            (busy ? " disabled" : "") +
+            ">重试预检</button>") +
+        "</div></div>"
+    );
+  }
+  if (preflightConflicts.length > 0) {
+    alertsParts.push(
+      '<div class="review-conflicts-box" role="alert">' +
         "<strong>预检冲突提示（合并前需处理或调整所选 Worker）：</strong>" +
-        conflicts
+        preflightConflicts
           .map((c) => {
-            const ws = Array.isArray(c.workers) && c.workers.length ? "（" + c.workers.map((n) => "@" + n).join("、") + "）" : "";
-            const missing =
-              Array.isArray(c.missingDependencies) && c.missingDependencies.length
-                ? " — 缺少未合并依赖：" + c.missingDependencies.map((d) => "@" + d).join("、")
+            const ws =
+              Array.isArray(c.workers) && c.workers.length
+                ? "（" + c.workers.map((n) => "@" + n).join("、") + "）"
                 : "";
+            const missingList = Array.isArray(c.missingDependencies) ? c.missingDependencies : [];
+            const missing =
+              missingList.length > 0 ? " — 缺少未合并依赖：" + missingList.map((d) => "@" + d).join("、") : "";
+            const actions = [];
+            if (c.file && c.file !== "*" && Array.isArray(c.workers) && c.workers.length > 0) {
+              const targetWorker = c.workers.find((n) => workerNameSet.has(n)) || c.workers[0];
+              if (targetWorker && workerNameSet.has(targetWorker)) {
+                actions.push(
+                  '<button type="button" class="review-conflict-link" data-action="review-select-file" data-worker="' +
+                    escapeHtml(targetWorker) +
+                    '" data-file-path="' +
+                    escapeHtml(c.file) +
+                    '">定位文件</button>'
+                );
+              }
+            }
+            if (c.reason === "unmerged-dependency" && missingList.length > 0) {
+              for (const dep of missingList) {
+                if (workerNameSet.has(dep) && !state.reviewDrawer.selectedWorkers.has(dep)) {
+                  actions.push(
+                    '<button type="button" class="review-conflict-link" data-action="review-check-worker" data-worker="' +
+                      escapeHtml(dep) +
+                      '">勾选 @' +
+                      escapeHtml(dep) +
+                      "</button>"
+                  );
+                }
+              }
+            }
             return (
+              '<div class="review-conflict-row">' +
               "<div><code>" +
               escapeHtml(c.file || "*") +
               "</code>：" +
               escapeHtml(formatConflictReasonLabel(c.reason)) +
               escapeHtml(ws + missing) +
+              "</div>" +
+              (actions.length > 0 ? '<div class="review-conflict-actions">' + actions.join("") + "</div>" : "") +
               "</div>"
             );
           })
           .join("") +
         "</div>"
-      : "";
+    );
+  }
+  const alertsHtml = alertsParts.join("");
+  const alertsSig = alertsHtml;
+  if (alertsSig !== state.reviewDrawer.slotSignatures.alerts) {
+    const alertsSlot = drawer.querySelector('[data-review-slot="alerts"]');
+    if (alertsSlot) {
+      const focusDesc = captureSlotFocusDescriptor(alertsSlot);
+      alertsSlot.innerHTML = alertsHtml;
+      alertsSlot.classList.toggle("hidden", !alertsHtml);
+      if (focusDesc) restoreSlotFocusDescriptor(alertsSlot, focusDesc);
+    }
+    state.reviewDrawer.slotSignatures.alerts = alertsSig;
+  }
 
-  const errorHtml = state.reviewDrawer.error
-    ? '<div class="review-conflicts-box" role="alert">' + escapeHtml(state.reviewDrawer.error) + "</div>"
-    : "";
-
+  // 3. Sidebar slot
   const sidebarHtml =
     workers.length === 0
       ? '<div class="empty-note">当前没有保留的隔离工作树。</div>'
@@ -8322,7 +8959,7 @@ function renderWorktreeReviewDrawer(opts) {
           .map((w) => {
             const checked = state.reviewDrawer.selectedWorkers.has(w.name);
             const isActiveW = activeW && activeW.name === w.name;
-            const wConflicts = Array.isArray(w.conflicts) ? w.conflicts : [];
+            const wConflicts = Array.isArray(workerConflictsMap[w.name]) ? workerConflictsMap[w.name] : [];
             const files = Array.isArray(w.files) ? w.files : [];
             const filesHtml =
               files.length === 0
@@ -8338,7 +8975,7 @@ function renderWorktreeReviewDrawer(opts) {
                           : f.status === "deleted"
                           ? "st-deleted"
                           : "st-modified";
-                      const fConf = Array.isArray(f.conflicts) && f.conflicts.length > 0;
+                      const fConf = wConflicts.some((c) => c && (c.file === f.path || c.file === "*"));
                       return (
                         '<button type="button" class="review-file-btn' +
                         (isActiveF ? " active" : "") +
@@ -8392,41 +9029,91 @@ function renderWorktreeReviewDrawer(opts) {
                 : "") +
               "</div>" +
               "</div>" +
-              (w.diffStat
-                ? '<pre class="review-diffstat">' + escapeHtml(w.diffStat) + "</pre>"
-                : "") +
+              (w.diffStat ? '<pre class="review-diffstat">' + escapeHtml(w.diffStat) + "</pre>" : "") +
               filesHtml +
               "</div>"
             );
           })
           .join("");
 
-  const activeFileLoading =
-    activeW &&
-    activeF &&
-    state.reviewDrawer.fileLoadingKey === activeW.name + "::" + activeF.path;
+  const sidebarSig = sidebarHtml;
+  if (sidebarSig !== state.reviewDrawer.slotSignatures.sidebar) {
+    const sidebarSlot = drawer.querySelector('[data-review-slot="sidebar"]');
+    if (sidebarSlot) {
+      const prevScrollTop = sidebarSlot.scrollTop || 0;
+      const focusDesc = captureSlotFocusDescriptor(sidebarSlot);
+      sidebarSlot.innerHTML = sidebarHtml;
+      sidebarSlot.scrollTop = prevScrollTop;
+      if (focusDesc) restoreSlotFocusDescriptor(sidebarSlot, focusDesc);
+    }
+    state.reviewDrawer.slotSignatures.sidebar = sidebarSig;
+  }
 
-  const diffPaneHtml = activeF
-    ? '<div class="review-diff-head">' +
-      '<span class="review-diff-path">@' +
-      escapeHtml(activeW.name) +
-      " / " +
-      escapeHtml(activeF.path) +
-      "</span>" +
-      '<div style="display:inline-flex;align-items:center;gap:6px;">' +
-      '<span class="badge">' +
-      escapeHtml(activeF.status || "modified") +
-      "</span>" +
-      (activeF.truncated ? '<span class="badge badge-warn">已截断</span>' : "") +
-      "</div>" +
-      "</div>" +
-      (activeFileLoading
-        ? '<div class="empty-note">正在加载该文件差异...</div>'
-        : renderUnifiedDiffHtml(activeF))
-    : '<div class="empty-note">' +
-      (state.reviewDrawer.loading ? "正在加载工作树统一差异..." : "请从左侧选择一个文件查看统一差异。") +
-      "</div>";
+  // 4. Diff pane slot
+  const activeFileKey = activeW && activeF ? activeW.name + "::" + activeF.path : "";
+  const activeFileLoading = Boolean(activeFileKey && state.reviewDrawer.fileLoadingKey === activeFileKey);
+  const activeFileError =
+    activeFileKey && state.reviewDrawer.fileErrorKey === activeFileKey ? state.reviewDrawer.fileError || "" : "";
 
+  const diffSig = [
+    activeFileKey,
+    activeF ? activeF.status || "" : "",
+    activeF && activeF.truncated ? "1" : "0",
+    activeF && activeF.binary ? "1" : "0",
+    activeF && activeF.omitted ? "1" : "0",
+    activeF && typeof activeF.patch === "string"
+      ? activeF.patch.length + ":" + activeF.patch.slice(0, 64) + ":" + activeF.patch.slice(-64)
+      : "null",
+    activeFileLoading ? "1" : "0",
+    activeFileError,
+    state.reviewDrawer.loading ? "1" : "0",
+  ].join("|");
+
+  if (diffSig !== state.reviewDrawer.slotSignatures.diff) {
+    const diffSlot = drawer.querySelector('[data-review-slot="diff"]');
+    if (diffSlot) {
+      const sameFile = Boolean(activeFileKey && activeFileKey === state.reviewDrawer.lastRenderedDiffFileKey);
+      const prevCodeEl = sameFile ? diffSlot.querySelector(".review-diff-code") : null;
+      const prevCodeScrollTop = prevCodeEl ? prevCodeEl.scrollTop || 0 : 0;
+      const prevCodeScrollLeft = prevCodeEl ? prevCodeEl.scrollLeft || 0 : 0;
+      const focusDesc = captureSlotFocusDescriptor(diffSlot);
+
+      const diffPaneHtml = activeF
+        ? '<div class="review-diff-head">' +
+          '<span class="review-diff-path">@' +
+          escapeHtml(activeW.name) +
+          " / " +
+          escapeHtml(activeF.path) +
+          "</span>" +
+          '<div style="display:inline-flex;align-items:center;gap:6px;">' +
+          '<span class="badge">' +
+          escapeHtml(activeF.status || "modified") +
+          "</span>" +
+          (activeF.truncated ? '<span class="badge badge-warn">已截断</span>' : "") +
+          "</div>" +
+          "</div>" +
+          (activeFileLoading
+            ? '<div class="empty-note">正在加载该文件差异...</div>'
+            : renderUnifiedDiffHtml(activeF, activeW ? activeW.name : ""))
+        : '<div class="empty-note">' +
+          (state.reviewDrawer.loading ? "正在加载工作树统一差异..." : "请从左侧选择一个文件查看统一差异。") +
+          "</div>";
+
+      diffSlot.innerHTML = diffPaneHtml;
+      if (sameFile) {
+        const nextCodeEl = diffSlot.querySelector(".review-diff-code");
+        if (nextCodeEl) {
+          nextCodeEl.scrollTop = prevCodeScrollTop;
+          if ("scrollLeft" in nextCodeEl) nextCodeEl.scrollLeft = prevCodeScrollLeft;
+        }
+      }
+      if (focusDesc) restoreSlotFocusDescriptor(diffSlot, focusDesc);
+    }
+    state.reviewDrawer.slotSignatures.diff = diffSig;
+    state.reviewDrawer.lastRenderedDiffFileKey = activeFileKey;
+  }
+
+  // 5. Footer slot
   let confirmBarHtml = "";
   if (state.reviewDrawer.confirmAction === "merge") {
     const names = selectedDoneList.map((w) => "@" + w.name).join("、");
@@ -8464,33 +9151,7 @@ function renderWorktreeReviewDrawer(opts) {
       "</div></div>";
   }
 
-  drawer.classList.remove("hidden");
-  drawer.innerHTML =
-    '<div class="drawer-backdrop" data-action="close-review-drawer"></div>' +
-    '<div class="drawer-sheet review-drawer-sheet">' +
-    '<div class="review-drawer-head">' +
-    '<div class="review-drawer-title-group">' +
-    '<h2 id="worktree-review-title" class="review-drawer-title">工作树差异审查与选择性操作</h2>' +
-    preflightBadge +
-    "</div>" +
-    '<div class="review-foot-actions">' +
-    '<button type="button" class="btn btn-sm" data-action="review-refresh"' +
-    (busy || state.reviewDrawer.loading ? " disabled" : "") +
-    ">刷新差异</button>" +
-    '<button type="button" class="btn btn-sm btn-ghost" data-action="close-review-drawer" aria-label="关闭差异审查抽屉">关闭</button>' +
-    "</div>" +
-    "</div>" +
-    errorHtml +
-    conflictsHtml +
-    '<div class="review-drawer-body">' +
-    '<div class="review-sidebar">' +
-    sidebarHtml +
-    "</div>" +
-    '<div class="review-diff-pane">' +
-    diffPaneHtml +
-    "</div>" +
-    "</div>" +
-    '<div class="review-drawer-foot">' +
+  const footerHtml =
     confirmBarHtml +
     '<div class="review-foot-row">' +
     '<span class="review-selection-note">已选 ' +
@@ -8502,7 +9163,7 @@ function renderWorktreeReviewDrawer(opts) {
     " 个已完成可合并）</span>" +
     '<div class="review-foot-actions">' +
     '<button type="button" class="btn btn-sm btn-success" data-action="review-request-merge"' +
-    (busy || selectedDoneList.length === 0 ? " disabled" : "") +
+    (busy || selectedDoneList.length === 0 || preflightState === "error" ? " disabled" : "") +
     ">合并所选 (" +
     selectedDoneList.length +
     ")</button>" +
@@ -8512,24 +9173,21 @@ function renderWorktreeReviewDrawer(opts) {
     selectedList.length +
     ")</button>" +
     "</div>" +
-    "</div>" +
-    "</div>" +
     "</div>";
+
+  const footerSig = footerHtml;
+  if (footerSig !== state.reviewDrawer.slotSignatures.footer) {
+    const footerSlot = drawer.querySelector('[data-review-slot="footer"]');
+    if (footerSlot) {
+      const focusDesc = captureSlotFocusDescriptor(footerSlot);
+      footerSlot.innerHTML = footerHtml;
+      if (focusDesc) restoreSlotFocusDescriptor(footerSlot, focusDesc);
+    }
+    state.reviewDrawer.slotSignatures.footer = footerSig;
+  }
 
   if (wasActive) {
     overlayState.dialogEl = drawer;
-    if (prevFocusedAttr && prevFocusedAttr.action) {
-      let selector = '[data-action="' + prevFocusedAttr.action + '"]';
-      if (prevFocusedAttr.worker) selector += '[data-worker="' + prevFocusedAttr.worker.replace(/"/g, '\\"') + '"]';
-      if (prevFocusedAttr.filePath) {
-        selector += '[data-file-path="' + prevFocusedAttr.filePath.replace(/"/g, '\\"') + '"]';
-      }
-      const sameEl = drawer.querySelector(selector);
-      if (sameEl && !sameEl.disabled) {
-        sameEl.focus({ preventScroll: true });
-        return;
-      }
-    }
     if (!drawer.contains(document.activeElement)) {
       focusOverlayInitialControl(drawer, drawer, null);
     }
@@ -9130,8 +9788,23 @@ function wireEvents() {
       return;
     }
 
-    if (action === "review-refresh") {
-      void loadWorktreeDiffPreview();
+    if (action === "review-refresh" || action === "review-retry-preview") {
+      void loadWorktreeDiffPreview({ refreshPreflight: true });
+      return;
+    }
+
+    if (action === "review-retry-preflight") {
+      scheduleSelectionPreflight({ immediate: true });
+      return;
+    }
+
+    if (action === "review-retry-file") {
+      const workerName = btn.getAttribute("data-worker") || "";
+      const fp = btn.getAttribute("data-file-path") || "";
+      if (!workerName || !fp) return;
+      state.reviewDrawer.fileErrorKey = null;
+      state.reviewDrawer.fileError = null;
+      void loadWorktreeDiffPreview({ worker: workerName, file: fp });
       return;
     }
 
@@ -9141,7 +9814,16 @@ function wireEvents() {
       if (btn.checked) state.reviewDrawer.selectedWorkers.add(workerName);
       else state.reviewDrawer.selectedWorkers.delete(workerName);
       state.reviewDrawer.confirmAction = null;
-      renderWorktreeReviewDrawer();
+      scheduleSelectionPreflight({ delayMs: 120 });
+      return;
+    }
+
+    if (action === "review-check-worker") {
+      const workerName = btn.getAttribute("data-worker") || "";
+      if (!workerName) return;
+      state.reviewDrawer.selectedWorkers.add(workerName);
+      state.reviewDrawer.confirmAction = null;
+      scheduleSelectionPreflight({ delayMs: 120 });
       return;
     }
 
@@ -9151,6 +9833,8 @@ function wireEvents() {
       if (!workerName || !fp) return;
       state.reviewDrawer.activeWorker = workerName;
       state.reviewDrawer.activeFile = fp;
+      state.reviewDrawer.fileErrorKey = null;
+      state.reviewDrawer.fileError = null;
       renderWorktreeReviewDrawer();
       const workers = getReviewDrawerWorkers(state.activeSwarm);
       const wObj = workers.find((w) => w.name === workerName);

@@ -4674,6 +4674,7 @@ export async function previewMagpieSwarmWorktrees(swarmId, env = process.env, op
     return fs.existsSync(w.worktreePath);
   });
 
+  const preflightOnly = Boolean(options?.preflightOnly);
   const snapshot = live ? buildSnapshot(live) : target;
 
   if (candidateWorkers.length === 0) {
@@ -4681,6 +4682,7 @@ export async function previewMagpieSwarmWorktrees(swarmId, env = process.env, op
       snapshot,
       diffPreview: {
         ok: true,
+        ...(preflightOnly ? { preflightOnly: true } : {}),
         repoRoot: target.workspaceRoot || null,
         mainHead: null,
         conflicts: [],
@@ -4710,6 +4712,7 @@ export async function previewMagpieSwarmWorktrees(swarmId, env = process.env, op
     file: options?.file || null,
     maxBytes: options?.maxBytes,
     maxLines: options?.maxLines,
+    preflightOnly,
   });
 
   // Attach worker status metadata and any DAG unmerged-dependency conflicts (for both filtered and unfiltered previews)

@@ -1353,3 +1353,146 @@ test("live swarm: follow-up board wakeup after discarding a done isolated worker
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("preflightOnly computes overlap and DAG dependency conflicts without generating file patches", async () => {
+  const { tmpRoot, repoDir, dataDir, baseCommit } = await initTempGitRepo("magpie-preflight-only-");
+  const env = { ...process.env, MAGPIE_BRIDGE_DATA_DIR: dataDir };
+  const prevDataDir = process.env.MAGPIE_BRIDGE_DATA_DIR;
+  process.env.MAGPIE_BRIDGE_DATA_DIR = dataDir;
+  try {
+    const swarmId = "swarm-preflight-only";
+    const wtCore = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId,
+      workerName: "core",
+      dataDir,
+      baseCommit,
+    });
+    const wtAuth = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId,
+      workerName: "auth",
+      dataDir,
+      baseCommit,
+    });
+    const wtApi = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId,
+      workerName: "api",
+      dataDir,
+      baseCommit,
+    });
+
+    await fsp.writeFile(path.join(wtCore.worktreePath, "core.js"), "export const core = true;\n", "utf8");
+    await fsp.writeFile(path.join(wtAuth.worktreePath, "auth.js"), "export const auth = true;\n", "utf8");
+    await fsp.writeFile(path.join(wtAuth.worktreePath, "routes.js"), "export const routes = 'auth';\n", "utf8");
+    await fsp.writeFile(path.join(wtApi.worktreePath, "routes.js"), "export const routes = 'api';\n", "utf8");
+
+    await seedPersistedSwarm({
+      dataDir,
+      swarmId,
+      repoDir,
+      baseCommit,
+      status: "completed",
+      workers: [
+        {
+          name: "core",
+          status: "done",
+          dependsOn: [],
+          isolatedWorktree: true,
+          worktreePath: wtCore.worktreePath,
+          branch: wtCore.branch,
+          baseCommit,
+        },
+        {
+          name: "auth",
+          status: "done",
+          dependsOn: ["core"],
+          isolatedWorktree: true,
+          worktreePath: wtAuth.worktreePath,
+          branch: wtAuth.branch,
+          baseCommit,
+        },
+        {
+          name: "api",
+          status: "done",
+          dependsOn: [],
+          isolatedWorktree: true,
+          worktreePath: wtApi.worktreePath,
+          branch: wtApi.branch,
+          baseCommit,
+        },
+      ],
+    });
+
+    // 1. Direct worktree-manager preflightOnly skips diffStat and file patches while detecting worker-overlap
+    const mgrPf = await previewSwarmWorktrees({
+      workspaceRoot: repoDir,
+      workers: [
+        { name: "auth", worktreePath: wtAuth.worktreePath, baseCommit },
+        { name: "api", worktreePath: wtApi.worktreePath, baseCommit },
+      ],
+      preflightOnly: true,
+    });
+    assert.equal(mgrPf.preflightOnly, true);
+    assert.equal(mgrPf.ok, false);
+    assert.equal(mgrPf.truncated, false);
+    assert.ok(mgrPf.conflicts.some((c) => c.reason === "worker-overlap" && c.file === "routes.js"));
+    for (const w of mgrPf.workers) {
+      assert.equal(w.diffStat, "");
+      assert.deepEqual(w.files, []);
+    }
+
+    // 2. Engine previewMagpieSwarmWorktrees with preflightOnly detects both overlap and unmerged-dependency
+    const { diffPreview: pfBothConflicts } = await previewMagpieSwarmWorktrees(swarmId, env, {
+      workers: ["auth", "api"],
+      preflightOnly: true,
+    });
+    assert.equal(pfBothConflicts.preflightOnly, true);
+    assert.equal(pfBothConflicts.ok, false);
+    assert.ok(pfBothConflicts.conflicts.some((c) => c.reason === "worker-overlap" && c.file === "routes.js"));
+    assert.ok(
+      pfBothConflicts.conflicts.some(
+        (c) =>
+          c.reason === "unmerged-dependency" && c.workers.includes("auth") && c.missingDependencies.includes("core"),
+      ),
+    );
+    for (const w of pfBothConflicts.workers) {
+      assert.deepEqual(w.files, []);
+    }
+
+    // 3. MCP tool magpie_ui_preview_worktree_diff with preflightOnly clears conflicts for clean subset ["core", "auth"]
+    const server = new MagpieMcpServer({ workspaceDir: repoDir, env });
+    const pfClean = await server.handleToolCall("magpie_ui_preview_worktree_diff", {
+      swarmId,
+      workers: ["core", "auth"],
+      preflightOnly: true,
+    });
+    assert.equal(pfClean.isError, undefined);
+    assert.equal(pfClean.structuredContent.diffPreview.preflightOnly, true);
+    assert.equal(pfClean.structuredContent.diffPreview.ok, true);
+    assert.deepEqual(pfClean.structuredContent.diffPreview.conflicts, []);
+    assert.equal(pfClean.structuredContent.diffPreview.workers.length, 2);
+    for (const w of pfClean.structuredContent.diffPreview.workers) {
+      assert.deepEqual(w.files, []);
+      assert.equal(w.diffStat, "");
+    }
+
+    // 4. Full preview without preflightOnly still returns patches and diffStat
+    const fullPreview = await server.handleToolCall("magpie_ui_preview_worktree_diff", {
+      swarmId,
+      workers: ["core"],
+    });
+    assert.equal(fullPreview.isError, undefined);
+    assert.equal(fullPreview.structuredContent.diffPreview.preflightOnly, undefined);
+    assert.equal(fullPreview.structuredContent.diffPreview.workers[0].files.length, 1);
+    assert.match(fullPreview.structuredContent.diffPreview.workers[0].files[0].patch, /\+export const core = true;/);
+  } finally {
+    if (prevDataDir === undefined) {
+      delete process.env.MAGPIE_BRIDGE_DATA_DIR;
+    } else {
+      process.env.MAGPIE_BRIDGE_DATA_DIR = prevDataDir;
+    }
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

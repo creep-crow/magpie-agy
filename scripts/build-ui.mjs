@@ -3878,7 +3878,7 @@ function buildDraftShellPolicy(draft) {
   };
 }
 
-function extractSuggestedAllowPrefixes(verifyCommand, policy, decision) {
+function extractSuggestedAllowPrefixes(verifyCommand, policy, decision, draftMode) {
   const parsed = parseShellCommand(verifyCommand, { scoped: true });
   if (!parsed.ok || !Array.isArray(parsed.segments) || parsed.segments.length === 0) {
     return [];
@@ -3894,9 +3894,16 @@ function extractSuggestedAllowPrefixes(verifyCommand, policy, decision) {
     candidates = normalizeCmdList(uncovered.length > 0 ? uncovered : decision.segment ? [decision.segment] : []);
   }
   if (candidates.length === 0) return [];
+  if (candidates.some((c) => /[\r\n,]/.test(c))) {
+    return [];
+  }
+  const baseAllowed = draftMode === "scoped" ? policy.allowedCommands || [] : [];
+  const roundTrippedAllowed = parseCmdPrefixes(
+    normalizeCmdList([...baseAllowed, ...candidates]).join(", ")
+  );
   const simulatedPolicy = resolveShellPolicy({
     allowShell: false,
-    allowedCommands: normalizeCmdList([...(policy.allowedCommands || []), ...candidates]),
+    allowedCommands: roundTrippedAllowed,
     deniedCommands: policy.deniedCommands || [],
   });
   const simulatedDecision = evaluateShellPolicy(verifyCommand, simulatedPolicy, { purpose: "verify" });
@@ -3951,7 +3958,7 @@ function evaluateVerifyCommandForDraft(verifyCommand, policyCtx) {
   const canSuggestPrefix =
     decision.reason === "shell_disabled" || decision.reason === "not_in_allowlist";
   const suggestedPrefixes = canSuggestPrefix
-    ? extractSuggestedAllowPrefixes(cmd, policy, decision)
+    ? extractSuggestedAllowPrefixes(cmd, policy, decision, draftMode)
     : [];
   const key =
     "warn:" +
@@ -9409,14 +9416,23 @@ function wireEvents() {
         const rowEl = btn.closest(".worker-draft-row");
         const verifyInput = rowEl && rowEl.querySelector('[data-field="verifyCommand"]');
         const prefixToAdd = String(btn.getAttribute("data-prefix") || "").trim();
-        const mergedAllowed = normalizeCmdList([
-          ...parseCmdPrefixes(state.draft.allowedCommands),
-          ...parseCmdPrefixes(prefixToAdd),
-        ]);
+        const prefixesToAdd = parseCmdPrefixes(prefixToAdd);
+        if (prefixesToAdd.length === 0) return;
+        const allowedEl = formRoot.querySelector('[data-top-field="allowedCommands"]');
+        const activeModeBtn = formRoot.querySelector('[data-action="set-shell-mode"].is-active');
+        const currentMode = normalizeShellMode(
+          activeModeBtn ? activeModeBtn.getAttribute("data-shell-mode") : state.draft.shellMode,
+          state.draft.allowShell,
+          allowedEl ? allowedEl.value : state.draft.allowedCommands
+        );
+        const existingAllowed =
+          currentMode === "scoped"
+            ? parseCmdPrefixes(allowedEl ? allowedEl.value : state.draft.allowedCommands)
+            : [];
+        const mergedAllowed = normalizeCmdList([...existingAllowed, ...prefixesToAdd]);
         state.draft.shellMode = "scoped";
         state.draft.allowShell = false;
         state.draft.allowedCommands = mergedAllowed.join(", ");
-        const allowedEl = formRoot.querySelector('[data-top-field="allowedCommands"]');
         if (allowedEl) allowedEl.value = state.draft.allowedCommands;
         syncShellPolicyControls(formRoot);
         syncLaunchFormVerifyShellHints(formRoot, buildDraftShellPolicy(state.draft));

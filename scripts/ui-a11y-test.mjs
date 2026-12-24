@@ -2585,6 +2585,62 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       "Uncovered verifyCommand must report localized Chinese prefix mismatch error",
     );
 
+    // Regression 1: Unrepresentable verifyCommand containing a comma ("npm test -- --tags alpha,beta")
+    // must NOT offer a prefix shortcut that would split into "npm test -- --tags alpha" and "beta"
+    restoredVerifyInputs[0].value = "npm test -- --tags alpha,beta";
+    restoredVerifyInputs[0].dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    assert.ok(
+      restoredRows[0].querySelector(".verify-shell-warning"),
+      "Comma-containing verifyCommand must still display inline warning",
+    );
+    assert.equal(
+      restoredRows[0].querySelector('[data-action="allow-verify-prefix"]'),
+      null,
+      "Comma-containing verifyCommand must disable/omit the prefix shortcut to avoid splitting prefix boundaries",
+    );
+    assert.ok(
+      restoredRows[0].querySelector('[data-action="enable-allow-shell"]'),
+      "Comma-containing verifyCommand must still offer the full-shell fallback button",
+    );
+    restoredVerifyInputs[0].value = "npm test";
+    restoredVerifyInputs[0].dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    assert.ok(
+      restoredRows[0].querySelector('[data-action="allow-verify-prefix"]'),
+      "Restoring representable verifyCommand must restore the prefix shortcut",
+    );
+
+    // Regression 2: Entering "git status" in prefix mode, switching to disabled, then clicking
+    // the shortcut to allow "npm test" must NOT resurrect the hidden "git status" grant
+    modeDisabledBtn.click();
+    assert.equal(
+      policyPanel.classList.contains("hidden"),
+      true,
+      "Switching back to disabled mode must hide policy panel",
+    );
+    const fixFromDisabledBtn = restoredRows[0].querySelector('[data-action="allow-verify-prefix"]');
+    assert.ok(fixFromDisabledBtn, "Expected allow-verify-prefix button on worker 1 in disabled mode");
+    fixFromDisabledBtn.click();
+    await flushMicrotasks();
+    assert.equal(
+      modeScopedBtn.classList.contains("is-active"),
+      true,
+      "Clicking prefix shortcut from disabled mode must activate scoped mode",
+    );
+    assert.equal(
+      manualAllowedInput.value,
+      "npm test",
+      "Leaving disabled mode via prefix shortcut must grant only the shown prefix and not resurrect hidden git status",
+    );
+    assert.equal(
+      restoredRows[0].querySelector(".verify-shell-warning"),
+      null,
+      "Worker 1 warning must clear after granting npm test from disabled mode",
+    );
+
+    // Restore visible "git status" prefix in scoped mode to test additive prefix quick-fix
+    manualAllowedInput.value = "git status";
+    manualAllowedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
+
     // Clicking least-privilege prefix quick-fix on worker 1 adds "npm test" and clears only worker 1's warning
     const fixBtn1 = restoredRows[0].querySelector('[data-action="allow-verify-prefix"]');
     assert.ok(fixBtn1, "Expected allow-verify-prefix button on worker 1");

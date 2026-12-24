@@ -11,6 +11,7 @@ import {
 } from "./agent-loop.mjs";
 import { mapWithConcurrency } from "./concurrency.mjs";
 import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
+import { withJsonFileLock } from "./json-store.mjs";
 import { fetchMagpieModels, resolveModelSelection } from "./magpie-client.mjs";
 import { createMetadataIndex, writeJsonAtomic } from "./metadata-index.mjs";
 import { assertOptionalCommandList, assertVerifyCommandAllowed, resolveShellPolicy } from "./shell-policy.mjs";
@@ -57,6 +58,9 @@ const recentRecoverableRuntimes = new Map();
 
 // Per-file in-flight deduplication for dead-owner disk reconciliation
 const reconcileInFlight = new Map();
+
+// Per-swarm in-flight serialization for worktree merges
+const worktreeMergeInFlight = new Map();
 
 /**
  * Checks whether an OS process with the given PID is still alive using standard
@@ -1177,6 +1181,8 @@ function buildWorkerSnapshots(runtimeOrSnapshot) {
     worktreePath: w.worktreePath || null,
     worktreeMerged: Boolean(w.worktreeMerged),
     worktreeDiscarded: Boolean(w.worktreeDiscarded),
+    mergedFilesApplied: [...(w.mergedFilesApplied || [])],
+    seededFiles: [...(w.seededFiles || [])],
     branch: w.branch || null,
     baseCommit: w.baseCommit || null,
     mainBaseCommit: w.mainBaseCommit || null,
@@ -1682,10 +1688,12 @@ function routeBoardMessageToTargets(runtime, message, options = {}) {
       skippedMaxWakeups: [],
       skippedPending: [],
       skippedFailedBroadcastDone: [],
+      targetsToEnqueue: [],
     };
   }
   const fromName = message.from;
   const allowExtraWakeup = Boolean(options.allowExtraWakeup);
+  const deferEnqueue = Boolean(options.deferEnqueue);
   const targetNames = new Set();
   const explicitTargetNames = new Set();
 
@@ -1708,6 +1716,7 @@ function routeBoardMessageToTargets(runtime, message, options = {}) {
   const skippedMaxWakeups = [];
   const skippedPending = [];
   const skippedFailedBroadcastDone = [];
+  const targetsToEnqueue = [];
 
   for (const targetName of targetNames) {
     const target = runtime.workerMap.get(targetName);
@@ -1742,12 +1751,16 @@ function routeBoardMessageToTargets(runtime, message, options = {}) {
     }
 
     if (!target.isRunningTurn) {
-      enqueueWorkerExecution(runtime, target, "wakeup");
+      if (deferEnqueue) {
+        targetsToEnqueue.push(target);
+      } else {
+        enqueueWorkerExecution(runtime, target, "wakeup");
+      }
     }
     awakened.push(target.name);
   }
 
-  return { awakened, skippedMaxWakeups, skippedPending, skippedFailedBroadcastDone };
+  return { awakened, skippedMaxWakeups, skippedPending, skippedFailedBroadcastDone, targetsToEnqueue };
 }
 
 function isCascadeFailedWorker(worker) {
@@ -2027,7 +2040,7 @@ async function runFinalizeSwarmIfIdlePass(runtime) {
     const mergeWorktreesFn =
       typeof runtime._performWorktreeMerge === "function" ? runtime._performWorktreeMerge : performWorktreeMerge;
     try {
-      await mergeWorktreesFn(runtime);
+      await mergeWorktreesFn(runtime, runtime.env);
     } catch (err) {
       runtime.worktreeMergeSummary = {
         ok: false,
@@ -2434,6 +2447,16 @@ async function drainActiveWorkers(runtime, timeoutMs) {
   };
 }
 
+function clearWorkerMergeState(runtime, workerName) {
+  if (!runtime || typeof runtime !== "object") return;
+  if (Array.isArray(runtime.mergedWorktreeWorkers) && workerName) {
+    runtime.mergedWorktreeWorkers = runtime.mergedWorktreeWorkers.filter((n) => n !== workerName);
+  }
+  if (runtime.worktreeMergeSummary) {
+    runtime.worktreeMergeSummary = null;
+  }
+}
+
 function invalidateWorkerWorktreeRuntime(w, { discarded = false, clearHistory = false } = {}) {
   if (!w) return;
   w.worktreePath = null;
@@ -2441,6 +2464,7 @@ function invalidateWorkerWorktreeRuntime(w, { discarded = false, clearHistory = 
   w.baseCommit = null;
   w.mainBaseCommit = null;
   w.snapshotCommit = null;
+  w.seededFiles = [];
   w.stagedUpstreamSnapshots = null;
   if ("actor" in w) {
     w.actor = null;
@@ -2477,9 +2501,13 @@ async function executeWorkerJob(runtime, worker, reason) {
   if (
     worker.isolatedWorktree &&
     worker.actor !== null &&
-    (!worker.worktreePath || !fs.existsSync(worker.worktreePath))
+    (!worker.worktreePath ||
+      !fs.existsSync(worker.worktreePath) ||
+      !worker.actor.workspaceRoot ||
+      !fs.existsSync(worker.actor.workspaceRoot))
   ) {
     invalidateWorkerWorktreeRuntime(worker, { discarded: false, clearHistory: true });
+    clearWorkerMergeState(runtime, worker.name);
   }
 
   const isWakeup = reason === "wakeup" && worker.actor !== null;
@@ -2542,12 +2570,14 @@ async function executeWorkerJob(runtime, worker, reason) {
           worker.isolatedWorktree = true;
           const createWorktreeFn =
             typeof runtime._createWorkerWorktree === "function" ? runtime._createWorkerWorktree : createWorkerWorktree;
+          const seedFromWorkspaceFiles = Array.isArray(worker.mergedFilesApplied) ? [...worker.mergedFilesApplied] : [];
           const wt = await createWorktreeFn({
             swarmId: runtime.swarmId,
             workerName: worker.name,
             workspaceRoot: runtime.workspaceRoot,
             dataDir: runtime.cfg.dataDir,
             upstreamWorktrees,
+            ...(seedFromWorkspaceFiles.length > 0 ? { seedFromWorkspaceFiles } : {}),
             ...(upstreamWorktrees.length > 0 ? { signal: runtime.abortController.signal } : {}),
           });
           worker.worktreePath = wt.worktreePath;
@@ -2555,14 +2585,13 @@ async function executeWorkerJob(runtime, worker, reason) {
           worker.baseCommit = wt.baseCommit;
           worker.mainBaseCommit = wt.mainBaseCommit || wt.baseCommit;
           worker.snapshotCommit = wt.baseCommit;
+          worker.seededFiles = Array.isArray(wt.seededFiles) ? [...wt.seededFiles] : [];
           worker.stagedUpstreamSnapshots = Object.fromEntries(
             upstreamWorktrees.map((u) => [u.name, u.snapshotCommit || null]),
           );
           worker.worktreeDiscarded = false;
           worker.worktreeMerged = false;
-          if (Array.isArray(runtime.mergedWorktreeWorkers)) {
-            runtime.mergedWorktreeWorkers = runtime.mergedWorktreeWorkers.filter((n) => n !== worker.name);
-          }
+          clearWorkerMergeState(runtime, worker.name);
           runtime.worktreesCleanedUp = false;
           runtime.worktreeCleanupErrors = [];
           effectiveWorkspace = wt.effectiveWorkdir || wt.worktreePath;
@@ -3022,9 +3051,11 @@ function getMergedWorkerNameSet(runtimeOrSnapshot) {
 function assertSwarmNotRunningForWorktreeMutation(target, safeId, actionLabel) {
   if (!target || typeof target !== "object") return;
   if (target._retryInProgress) {
-    throw new Error(`Cannot ${actionLabel} worktrees while swarm "${safeId}" has a retry in progress.`);
+    throw new Error(
+      `Cannot ${actionLabel} worktrees while swarm "${safeId}" has a retry in progress. Stop the swarm first.`,
+    );
   }
-  if (target._mergeInProgress) {
+  if (target._mergeInProgress && actionLabel !== "merge") {
     throw new Error(`Cannot ${actionLabel} worktrees while swarm "${safeId}" has a worktree merge in progress.`);
   }
   if (target.status === "running") {
@@ -3091,7 +3122,102 @@ function findIncompleteRetryableWorkers(runtimeOrSnapshot) {
   return allWorkers.filter((w) => w && w.status !== "done" && w.status !== "stopped");
 }
 
+function getSwarmWorktreeMergeLockPath(swarmFilePath) {
+  return `${swarmFilePath}.worktree-merge`;
+}
+
+function getWorktreeMergeSelectionKey(requestedNames, allowPartialFinalize = false) {
+  const normalizedAllowPartialFinalize = normalizeAllowPartialFinalizeOption(allowPartialFinalize);
+  const workersPart =
+    !Array.isArray(requestedNames) || requestedNames.length === 0
+      ? "*"
+      : [...requestedNames].sort((a, b) => a.localeCompare(b)).join("\0");
+  return `${normalizedAllowPartialFinalize ? "partial=1" : "partial=0"}\0${workersPart}`;
+}
+
+function cloneMergeResult(result) {
+  if (!result || typeof result !== "object") return result;
+  return {
+    ...result,
+    mergedWorkers: Array.isArray(result.mergedWorkers) ? [...result.mergedWorkers] : [],
+    conflicts: Array.isArray(result.conflicts)
+      ? result.conflicts.map((c) => ({
+          ...c,
+          ...(Array.isArray(c?.workers) ? { workers: [...c.workers] } : {}),
+          ...(Array.isArray(c?.missingDependencies) ? { missingDependencies: [...c.missingDependencies] } : {}),
+        }))
+      : [],
+    filesApplied: Array.isArray(result.filesApplied) ? [...result.filesApplied] : [],
+    skippedWorkers: cloneSkippedWorkers(result.skippedWorkers),
+    ...(Array.isArray(result.incompleteWorkers)
+      ? {
+          incompleteWorkers: result.incompleteWorkers.map((item) =>
+            item && typeof item === "object" ? { ...item } : item,
+          ),
+        }
+      : {}),
+  };
+}
+
+async function runSerializedWorktreeMerge({ dataDir, swarmId, swarmFilePath, workersKey, execute }) {
+  const mergeKey = getTerminalCacheKey(dataDir, swarmId);
+
+  while (true) {
+    const existing = worktreeMergeInFlight.get(mergeKey);
+    if (existing) {
+      if (existing.workersKey === workersKey) {
+        const res = await existing.promise;
+        return {
+          mergeResult: cloneMergeResult(res.mergeResult),
+          snapshot: res.snapshot ?? null,
+          coalesced: true,
+        };
+      }
+      await existing.promise.catch(() => {});
+      continue;
+    }
+
+    const entry = { workersKey, promise: null };
+    const lockTarget = getSwarmWorktreeMergeLockPath(swarmFilePath);
+    entry.promise = withJsonFileLock(lockTarget, execute).finally(() => {
+      if (worktreeMergeInFlight.get(mergeKey) === entry) {
+        worktreeMergeInFlight.delete(mergeKey);
+      }
+    });
+    worktreeMergeInFlight.set(mergeKey, entry);
+
+    const res = await entry.promise;
+    return {
+      mergeResult: cloneMergeResult(res.mergeResult),
+      snapshot: res.snapshot ?? null,
+      coalesced: false,
+    };
+  }
+}
+
 async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, options = {}) {
+  const safeId = sanitizeSwarmId(runtimeOrSnapshot?.swarmId);
+  const dataDir = runtimeOrSnapshot?.dataDir || resolveDataDir(env);
+  const swarmFilePath = runtimeOrSnapshot?.filePath || getSwarmFilePath(safeId, env);
+  const requestedNames = normalizeWorkerNameFilter(options?.workers);
+  const allowPartialFinalize = normalizeAllowPartialFinalizeOption(options?.allowPartialFinalize);
+  const normalizedOptions = { ...options, allowPartialFinalize };
+  const workersKey = getWorktreeMergeSelectionKey(requestedNames, allowPartialFinalize);
+
+  const { mergeResult } = await runSerializedWorktreeMerge({
+    dataDir,
+    swarmId: safeId,
+    swarmFilePath,
+    workersKey,
+    execute: async () => {
+      const result = await performWorktreeMergeUnlocked(runtimeOrSnapshot, env, normalizedOptions);
+      return { mergeResult: result };
+    },
+  });
+  return mergeResult;
+}
+
+async function performWorktreeMergeUnlocked(runtimeOrSnapshot, env = process.env, options = {}) {
   const isLive = Boolean(runtimeOrSnapshot?.workerMap);
   const workspaceRoot = runtimeOrSnapshot.workspaceRoot;
   const allWorkers = Array.isArray(runtimeOrSnapshot.workers) ? runtimeOrSnapshot.workers : [];
@@ -3258,11 +3384,13 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, option
       baseCommit: w.baseCommit || null,
       mainBaseCommit: w.mainBaseCommit || null,
       dependsOn: effectiveDeps.get(w.name) || [],
+      seededFiles: Array.isArray(w.seededFiles) ? [...w.seededFiles] : [],
     })),
   });
 
+  const { appliedFilesByWorker: rawAppliedByWorker, ...mergeResultCore } = rawMergeResult;
   const mergeResult = {
-    ...rawMergeResult,
+    ...mergeResultCore,
     skippedWorkers: cloneSkippedWorkers(skippedWorkers),
   };
 
@@ -3273,6 +3401,11 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, option
     for (const w of mergedWorktreeWorkers) {
       w.worktreeMerged = true;
       w.worktreeDiscarded = false;
+      const newlyApplied = Array.isArray(rawAppliedByWorker?.[w.name]) ? rawAppliedByWorker[w.name] : [];
+      w.mergedFilesApplied = Array.from(
+        new Set([...(Array.isArray(w.mergedFilesApplied) ? w.mergedFilesApplied : []), ...newlyApplied]),
+      ).sort((a, b) => a.localeCompare(b));
+      w.seededFiles = [];
     }
     runtimeOrSnapshot.mergedWorktreeWorkers = Array.from(new Set([...mergedNameSet, ...mergeResult.mergedWorkers]));
   }
@@ -3292,6 +3425,7 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, option
       const absWt = w.worktreePath ? path.resolve(w.worktreePath) : "";
       if (!absWt || removedSet.has(absWt) || !fs.existsSync(absWt)) {
         w.worktreePath = null;
+        w.branch = null;
         if ("actor" in w) {
           w.actor = null;
         }
@@ -3599,6 +3733,8 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       diffStat: "",
       worktreeMerged: false,
       worktreeDiscarded: false,
+      mergedFilesApplied: [],
+      seededFiles: [],
       verifyResult: null,
       tokens: buildWorkerTokensFromUsage(),
       lastSummary: "",
@@ -4045,7 +4181,10 @@ export async function postToMagpieSwarm(
     if (live.status !== "stopped") {
       // Allow re-opening a completed/failed live swarm when coordinator/UI sends a follow-up wakeup
       const wasTerminal = live.status === "completed" || live.status === "failed";
-      const routed = routeBoardMessageToTargets(live, entry, { allowExtraWakeup: true });
+      const routed = routeBoardMessageToTargets(live, entry, {
+        allowExtraWakeup: true,
+        deferEnqueue: wasTerminal,
+      });
       if (wasTerminal && routed.awakened.length > 0) {
         deleteRecentRecoverableRuntime(dataDir, safeId);
         recentTerminalSnapshots.delete(getTerminalCacheKey(dataDir, safeId));
@@ -4055,6 +4194,13 @@ export async function postToMagpieSwarm(
         live.ownerStartedAt = new Date().toISOString();
         live.finalWallTimeMs = null;
         ensureCompletionDeferred(live);
+        for (const target of routed.targetsToEnqueue) {
+          if (target.isolatedWorktree && (target.worktreeMerged || !target.worktreePath)) {
+            target.worktreeMerged = false;
+            clearWorkerMergeState(live, target.name);
+          }
+          enqueueWorkerExecution(live, target, "wakeup");
+        }
         pumpScheduler(live);
       }
     }
@@ -4883,6 +5029,7 @@ export async function previewMagpieSwarmWorktrees(swarmId, env = process.env, op
       baseCommit: w.baseCommit || null,
       mainBaseCommit: w.mainBaseCommit || null,
       dependsOn: effectiveDeps.get(w.name) || [],
+      seededFiles: Array.isArray(w.seededFiles) ? [...w.seededFiles] : [],
     })),
     file: options?.file || null,
     maxBytes: options?.maxBytes,
@@ -4922,28 +5069,38 @@ export async function previewMagpieSwarmWorktrees(swarmId, env = process.env, op
 export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env, options = {}) {
   const safeId = sanitizeSwarmId(swarmId);
   const dataDir = resolveDataDir(env);
-  // Validate partial-finalize consent at entry; any in-flight merge coalescing must key on this consent.
   const allowPartialFinalize = normalizeAllowPartialFinalizeOption(options?.allowPartialFinalize);
   const normalizedOptions = { ...options, allowPartialFinalize };
+  const requestedNames = normalizeWorkerNameFilter(options?.workers);
+  const workersKey = getWorktreeMergeSelectionKey(requestedNames, allowPartialFinalize);
   const active = activeSwarms.get(safeId);
   const live = active && active.dataDir === dataDir ? active : getRecentRecoverableRuntime(dataDir, safeId);
 
   if (live) {
     assertSwarmNotRunningForWorktreeMutation(live, safeId, "merge");
-    // Reserve merge ownership synchronously before the first async yield so concurrent
-    // retryFailedWorkers / mergeMagpieSwarmWorktrees calls cannot interleave across awaits.
-    live._mergeInProgress = true;
-    let mergeResult;
-    try {
-      mergeResult = await performWorktreeMerge(live, env, normalizedOptions);
-    } finally {
-      live._mergeInProgress = false;
-      if (!live._evicted && TERMINAL_SWARM_STATUSES.has(live.status) && activeSwarms.get(safeId) === live) {
-        if (!evictSettledTerminalRuntime(live)) {
-          await settleAndEvictTerminalRuntimeIfReady(live);
+    const liveDataDir = live.dataDir || dataDir;
+    const liveSwarmFilePath = live.filePath || getSwarmFilePath(safeId, env);
+    const { mergeResult } = await runSerializedWorktreeMerge({
+      dataDir: liveDataDir,
+      swarmId: safeId,
+      swarmFilePath: liveSwarmFilePath,
+      workersKey,
+      execute: async () => {
+        assertSwarmNotRunningForWorktreeMutation(live, safeId, "merge");
+        live._mergeInProgress = true;
+        try {
+          const result = await performWorktreeMergeUnlocked(live, env, normalizedOptions);
+          return { mergeResult: result };
+        } finally {
+          live._mergeInProgress = false;
+          if (!live._evicted && TERMINAL_SWARM_STATUSES.has(live.status) && activeSwarms.get(safeId) === live) {
+            if (!evictSettledTerminalRuntime(live)) {
+              await settleAndEvictTerminalRuntimeIfReady(live);
+            }
+          }
         }
-      }
-    }
+      },
+    });
     const snap = buildSnapshot(live);
     if (live.status !== "running") {
       updateRecentTerminalSnapshotIfCached(dataDir, snap);
@@ -4967,14 +5124,49 @@ export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env, opti
     }
   }
 
-  const diskSnap = await readSnapshotFromDisk(safeId, env);
-  if (!diskSnap) {
+  const initialDiskSnap = await readSnapshotFromDisk(safeId, env);
+  if (!initialDiskSnap) {
     throw new Error(`Swarm "${safeId}" not found.`);
   }
-  assertSwarmNotRunningForWorktreeMutation(diskSnap, safeId, "merge");
-  const mergeResult = await performWorktreeMerge(diskSnap, env, normalizedOptions);
+  assertSwarmNotRunningForWorktreeMutation(initialDiskSnap, safeId, "merge");
+
+  const swarmFilePath = getSwarmFilePath(safeId, env);
+  const {
+    mergeResult,
+    snapshot: lockedSnap,
+    coalesced,
+  } = await runSerializedWorktreeMerge({
+    dataDir,
+    swarmId: safeId,
+    swarmFilePath,
+    workersKey,
+    execute: async () => {
+      const currentActive = activeSwarms.get(safeId);
+      const currentLive =
+        currentActive && currentActive.dataDir === dataDir
+          ? currentActive
+          : getRecentRecoverableRuntime(dataDir, safeId);
+      if (currentLive) {
+        assertSwarmNotRunningForWorktreeMutation(currentLive, safeId, "merge");
+      }
+      const freshDiskSnap = await readSnapshotFromDisk(safeId, env);
+      if (!freshDiskSnap) {
+        throw new Error(`Swarm "${safeId}" not found.`);
+      }
+      assertSwarmNotRunningForWorktreeMutation(freshDiskSnap, safeId, "merge");
+      const result = await performWorktreeMergeUnlocked(freshDiskSnap, env, normalizedOptions);
+      return {
+        mergeResult: result,
+        snapshot: freshDiskSnap,
+      };
+    },
+  });
+
+  const postMergeSnap = coalesced
+    ? (await readSnapshotFromDisk(safeId, env)) || structuredClone(lockedSnap || initialDiskSnap)
+    : lockedSnap || (await readSnapshotFromDisk(safeId, env)) || initialDiskSnap;
   return {
-    snapshot: diskSnap,
+    snapshot: postMergeSnap,
     mergeResult,
   };
 }

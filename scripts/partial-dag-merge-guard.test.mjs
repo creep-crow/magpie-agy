@@ -864,3 +864,181 @@ test("honors persisted partialMergeFinalized marker on disk before local retry a
     await fsp.rm(tmpRoot2, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+for (const firstOrder of ["true-first", "false-first"]) {
+  test(`concurrent runtime merges with allowPartialFinalize true vs false (${firstOrder}) do not coalesce`, async () => {
+    const { tmpRoot, repoDir, dataDir } = await initTempGitRepo(`magpie-partial-conc-live-${firstOrder}-`);
+    const state = { failC: true, cWrote: false, dReadOutputs: [] };
+    const gateway = await startScriptedMockGateway(createFourWorkerDagHandler(state));
+
+    try {
+      const env = {
+        ...process.env,
+        PLUGIN_DATA: dataDir,
+        MAGPIE_BASE_URL: gateway.baseUrl,
+        MAGPIE_API_KEY: "test-key",
+      };
+
+      const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
+        {
+          title: `Concurrent Runtime Partial Finalize (${firstOrder})`,
+          workspaceRoot: repoDir,
+          model: "mock/test-model",
+          endpoint: "chat",
+          allowWrite: true,
+          isolatedWorktree: true,
+          autoMergeWorktrees: false,
+          inheritWorkspaceRules: false,
+          background: false,
+          workers: [
+            { name: "A", task: "Create a.txt", isolatedWorktree: true },
+            { name: "B", task: "Create b.txt", dependsOn: ["A"], isolatedWorktree: true },
+            { name: "C", task: "Create c.txt", isolatedWorktree: true },
+            {
+              name: "D",
+              task: "Verify b.txt and c.txt, then create d.txt",
+              dependsOn: ["B", "C"],
+              isolatedWorktree: true,
+            },
+          ],
+        },
+        env,
+      );
+
+      assert.equal(failedSnap.status, "failed");
+      assert.equal(failedSnap.canRetryLive, true);
+
+      const selection = ["A", "B"];
+      const reqTrue = () => mergeMagpieSwarmWorktrees(swarmId, env, { workers: selection, allowPartialFinalize: true });
+      const reqFalse = () =>
+        mergeMagpieSwarmWorktrees(swarmId, env, { workers: selection, allowPartialFinalize: false });
+
+      const [resTrue, resFalse] =
+        firstOrder === "true-first"
+          ? await Promise.all([reqTrue(), reqFalse()])
+          : (await Promise.all([reqFalse(), reqTrue()])).reverse();
+
+      assert.equal(resTrue.mergeResult.ok, true);
+      assert.equal(resTrue.mergeResult.partialMergeFinalized, true);
+      assert.deepEqual([...resTrue.mergeResult.mergedWorkers].sort(), ["A", "B"]);
+      assert.deepEqual([...resTrue.mergeResult.filesApplied].sort(), ["a.txt", "b.txt"]);
+
+      assert.equal(resFalse.mergeResult.ok, false);
+      assert.notEqual(resFalse.mergeResult.partialMergeFinalized, true);
+      assert.equal(resFalse.mergeResult.filesApplied.length, 0);
+      if (firstOrder === "false-first") {
+        assert.equal(resFalse.mergeResult.partialMergeBlocked, true);
+      } else {
+        assert.notEqual(resFalse.mergeResult.partialMergeBlocked, true);
+      }
+
+      assert.equal(await fsp.readFile(path.join(repoDir, "a.txt"), "utf8"), "from-A\n");
+      assert.equal(await fsp.readFile(path.join(repoDir, "b.txt"), "utf8"), "from-B\n");
+      const finalSnap = await getMagpieSwarmSnapshot(swarmId, env);
+      assert.equal(finalSnap.partialMergeFinalized, true);
+      assert.equal(finalSnap.canRetryLive, false);
+    } finally {
+      await gateway.close().catch(() => {});
+      await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+
+  test(`concurrent disk-only merges with allowPartialFinalize true vs false (${firstOrder}) do not coalesce`, async () => {
+    const { tmpRoot, repoDir, dataDir } = await initTempGitRepo(`magpie-partial-conc-disk-${firstOrder}-`);
+    const state = { failC: true, cWrote: false, dReadOutputs: [] };
+    const gateway = await startScriptedMockGateway(createFourWorkerDagHandler(state));
+
+    try {
+      const env = {
+        ...process.env,
+        PLUGIN_DATA: dataDir,
+        MAGPIE_BASE_URL: gateway.baseUrl,
+        MAGPIE_API_KEY: "test-key",
+      };
+
+      const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
+        {
+          title: `Concurrent Disk Partial Finalize (${firstOrder})`,
+          workspaceRoot: repoDir,
+          model: "mock/test-model",
+          endpoint: "chat",
+          allowWrite: true,
+          isolatedWorktree: true,
+          autoMergeWorktrees: false,
+          inheritWorkspaceRules: false,
+          background: false,
+          workers: [
+            { name: "A", task: "Create a.txt", isolatedWorktree: true },
+            { name: "B", task: "Create b.txt", dependsOn: ["A"], isolatedWorktree: true },
+            { name: "C", task: "Create c.txt", isolatedWorktree: true },
+            {
+              name: "D",
+              task: "Verify b.txt and c.txt, then create d.txt",
+              dependsOn: ["B", "C"],
+              isolatedWorktree: true,
+            },
+          ],
+        },
+        env,
+      );
+
+      assert.equal(failedSnap.status, "failed");
+
+      // Run both concurrent merges in a separate Node process with _localOnly: true
+      // so there is no live runtime in memory and the disk entry point is exercised directly.
+      const diskConcurrentScript = `
+        const { mergeMagpieSwarmWorktrees } = await import(${JSON.stringify(SWARM_ENGINE_URL)});
+        const swarmId = process.env.TEST_SWARM_ID;
+        const firstOrder = process.env.TEST_FIRST_ORDER;
+        const selection = ["A", "B"];
+        const reqTrue = () => mergeMagpieSwarmWorktrees(swarmId, process.env, {
+          workers: selection,
+          allowPartialFinalize: true,
+          _localOnly: true,
+        });
+        const reqFalse = () => mergeMagpieSwarmWorktrees(swarmId, process.env, {
+          workers: selection,
+          allowPartialFinalize: false,
+          _localOnly: true,
+        });
+        const [resTrue, resFalse] = firstOrder === "true-first"
+          ? await Promise.all([reqTrue(), reqFalse()])
+          : (await Promise.all([reqFalse(), reqTrue()])).reverse();
+        process.stdout.write(JSON.stringify({ resTrue, resFalse }));
+      `;
+
+      const { stdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", diskConcurrentScript], {
+        env: {
+          ...env,
+          TEST_SWARM_ID: swarmId,
+          TEST_FIRST_ORDER: firstOrder,
+        },
+        timeout: 20_000,
+      });
+      const { resTrue, resFalse } = JSON.parse(stdout);
+
+      assert.equal(resTrue.mergeResult.ok, true);
+      assert.equal(resTrue.mergeResult.partialMergeFinalized, true);
+      assert.deepEqual([...resTrue.mergeResult.mergedWorkers].sort(), ["A", "B"]);
+      assert.deepEqual([...resTrue.mergeResult.filesApplied].sort(), ["a.txt", "b.txt"]);
+
+      assert.equal(resFalse.mergeResult.ok, false);
+      assert.notEqual(resFalse.mergeResult.partialMergeFinalized, true);
+      assert.equal(resFalse.mergeResult.filesApplied.length, 0);
+      if (firstOrder === "false-first") {
+        assert.equal(resFalse.mergeResult.partialMergeBlocked, true);
+      } else {
+        assert.notEqual(resFalse.mergeResult.partialMergeBlocked, true);
+      }
+
+      assert.equal(await fsp.readFile(path.join(repoDir, "a.txt"), "utf8"), "from-A\n");
+      assert.equal(await fsp.readFile(path.join(repoDir, "b.txt"), "utf8"), "from-B\n");
+      const diskRaw = JSON.parse(await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8"));
+      assert.equal(diskRaw.partialMergeFinalized, true);
+      assert.equal(diskRaw.canRetryLive, false);
+    } finally {
+      await gateway.close().catch(() => {});
+      await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+    }
+  });
+}

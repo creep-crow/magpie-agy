@@ -814,7 +814,7 @@ test("retryFailedWorkers reserves synchronously and blocks explicit partial merg
   }
 });
 
-test("explicit partial merge reserves synchronously and blocks concurrent retryFailedWorkers across await points", async () => {
+test("explicit partial merge blocks concurrent retryFailedWorkers across await points and coalesces identical merge requests", async () => {
   const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-merge-vs-retry-");
   const mergeEntered = createDeferred();
   const releaseMerge = createDeferred();
@@ -829,6 +829,7 @@ test("explicit partial merge reserves synchronously and blocks concurrent retryF
   await fsp.writeFile(path.join(doneWorker.worktreePath, "done-artifact.txt"), "done worker output\n", "utf8");
 
   let mergePromise = null;
+  let coalescedMergePromise = null;
   try {
     mergePromise = mergeMagpieSwarmWorktrees(swarmId, env, {
       allowPartialFinalize: true,
@@ -839,11 +840,11 @@ test("explicit partial merge reserves synchronously and blocks concurrent retryF
       },
     });
 
-    // Synchronously after starting merge, live meta must report canRetryLive: false
-    const immediateMeta = getMagpieSwarmLiveMeta(swarmId, env);
-    assert.equal(immediateMeta?.canRetryLive, false, "canRetryLive must flip to false synchronously on merge start");
-
     await mergeEntered.promise;
+
+    // While merge holds the lock and awaits _mergeWorktrees, live meta must report canRetryLive: false
+    const inFlightMeta = getMagpieSwarmLiveMeta(swarmId, env);
+    assert.equal(inFlightMeta?.canRetryLive, false, "canRetryLive must be false while merge is in progress");
 
     // Concurrent retryFailedWorkers while merge is awaiting must reject immediately
     await assert.rejects(
@@ -851,17 +852,20 @@ test("explicit partial merge reserves synchronously and blocks concurrent retryF
       /worktree merge is in progress/i,
     );
 
-    // Concurrent second merge while first merge is awaiting must also reject immediately
-    await assert.rejects(
-      mergeMagpieSwarmWorktrees(swarmId, env, { allowPartialFinalize: true }),
-      /worktree merge in progress/i,
-    );
+    // Concurrent second merge with identical selection and allowPartialFinalize: true coalesces per #61
+    coalescedMergePromise = mergeMagpieSwarmWorktrees(swarmId, env, { allowPartialFinalize: true });
 
-    // Release merge and verify partial finalization completes cleanly
+    // Release merge and verify partial finalization completes cleanly for both callers
     releaseMerge.resolve();
-    const { snapshot: finalizedSnap, mergeResult } = await mergePromise;
+    const [{ snapshot: finalizedSnap, mergeResult }, coalescedRes] = await Promise.all([
+      mergePromise,
+      coalescedMergePromise,
+    ]);
     assert.equal(mergeResult.ok, true);
     assert.equal(mergeResult.partialMergeFinalized, true);
+    assert.equal(coalescedRes.mergeResult.ok, true);
+    assert.equal(coalescedRes.mergeResult.partialMergeFinalized, true);
+    assert.notStrictEqual(mergeResult, coalescedRes.mergeResult);
     assert.equal(finalizedSnap.partialMergeFinalized, true);
     assert.equal(finalizedSnap.canRetryLive, false);
     const mergedContent = await fsp.readFile(path.join(repoDir, "done-artifact.txt"), "utf8");
@@ -874,6 +878,7 @@ test("explicit partial merge reserves synchronously and blocks concurrent retryF
   } finally {
     releaseMerge.resolve();
     await mergePromise?.catch(() => {});
+    await coalescedMergePromise?.catch(() => {});
     await waitForSwarmInactive(swarmId, env);
     await gateway.close();
     await fsp.rm(tmpRoot, { recursive: true, force: true });

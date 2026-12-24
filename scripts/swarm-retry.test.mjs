@@ -122,13 +122,19 @@ async function createMockSwarmGateway(onCompletion) {
   };
 }
 
+const TERMINAL_SWARM_STATUSES = new Set(["completed", "failed", "stopped"]);
+
 async function waitForSwarmStatus(swarmId, env, targetStatuses, timeoutMs = 10_000) {
   const allowed = new Set(Array.isArray(targetStatuses) ? targetStatuses : [targetStatuses]);
   const deadline = Date.now() + timeoutMs;
   let lastSnap = null;
   while (Date.now() < deadline) {
     lastSnap = await getMagpieSwarmSnapshot(swarmId, env);
-    if (lastSnap && allowed.has(lastSnap.status)) {
+    if (
+      lastSnap &&
+      allowed.has(lastSnap.status) &&
+      (!TERMINAL_SWARM_STATUSES.has(lastSnap.status) || !getActiveSwarmIds().includes(swarmId))
+    ) {
       return lastSnap;
     }
     await new Promise((r) => setTimeout(r, 25));
@@ -1784,6 +1790,23 @@ test("retryFailedWorkers resets stale downstream worktree and actor when single 
       upstreamBefore.snapshotCommit,
       "Expected upstream_a to advance snapshotCommit after fixing api.txt",
     );
+
+    // If stale worktree cleanup resolves an error, retry must reject without invalidating downstream_b or dispatching
+    await assert.rejects(
+      retryFailedWorkers(
+        swarmId,
+        {
+          workers: ["downstream_b"],
+          _cleanupWorktrees: async () => ({
+            removed: [],
+            errors: ["Simulated stale downstream cleanup EPERM"],
+          }),
+        },
+        env,
+      ),
+      /Simulated stale downstream cleanup EPERM/,
+    );
+    assert.equal(worktreeCreateCounts.get("downstream_b"), 1, "Must not recreate worktree when cleanup fails");
 
     // Retry downstream_b -> must detect stale upstream snapshot, recreate worktree, and pass verification
     await retryFailedWorkers(swarmId, { workers: ["downstream_b"] }, env);

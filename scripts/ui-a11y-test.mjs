@@ -1895,9 +1895,11 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       const existingForm = document.querySelector("#launcher-drawer .launch-form");
       if (existingForm) {
         const wEl = existingForm.querySelector('[data-top-check="allowWrite"]');
-        const sEl = existingForm.querySelector('[data-top-check="allowShell"]');
+        const modeBtn = existingForm.querySelector(
+          `[data-action="set-shell-mode"][data-shell-mode="${presetDraftChecks.allowShell ? "full" : "disabled"}"]`,
+        );
         if (wEl) wEl.checked = presetDraftChecks.allowWrite;
-        if (sEl) sEl.checked = presetDraftChecks.allowShell;
+        if (modeBtn) modeBtn.click();
       }
     }
 
@@ -1919,17 +1921,23 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     assert.ok(form, `[${label}] Expected .launch-form in drawer`);
 
     const writeCheck = form.querySelector('[data-top-check="allowWrite"]');
-    const shellCheck = form.querySelector('[data-top-check="allowShell"]');
-    assert.ok(writeCheck && shellCheck, `[${label}] Expected allowWrite and allowShell checkboxes`);
+    const activeShellModeBtn = form.querySelector('[data-action="set-shell-mode"].is-active');
+    assert.ok(writeCheck && activeShellModeBtn, `[${label}] Expected allowWrite checkbox and active shell mode button`);
     assert.equal(
       writeCheck.checked,
       expectedAllowWrite,
       `[${label}] Cloned allowWrite checkbox should be ${expectedAllowWrite}`,
     );
+    const expectedShellMode =
+      expectedAllowedCommands && expectedAllowedCommands.length > 0
+        ? "scoped"
+        : expectedAllowShell
+          ? "full"
+          : "disabled";
     assert.equal(
-      shellCheck.checked,
-      expectedAllowShell,
-      `[${label}] Cloned allowShell checkbox should be ${expectedAllowShell}`,
+      activeShellModeBtn.getAttribute("data-shell-mode"),
+      expectedShellMode,
+      `[${label}] Cloned shell mode button should be ${expectedShellMode}`,
     );
 
     const beforeLaunchCount = hostCalls.filter(
@@ -2370,33 +2378,74 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
         },
       ],
       expectedAllowWrite: true,
-      expectedAllowShell: true,
+      expectedAllowShell: false,
       expectedVerifyCommand: "npm test",
       expectedAllowedCommands: ["npm test"],
       expectedDeniedCommands: ["rm", "git push"],
     });
 
-    // 8. verifyCommand with allowShell unchecked and empty allowedCommands shows inline warning, blocks launch, and succeeds after enable-allow-shell
+    // 8. Progressive shell policy controls, shared evaluateShellPolicy validation, additive default guards, and least-privilege prefix quick-fix
     const newSwarmBtn = document.getElementById("btn-new-swarm");
     assert.ok(newSwarmBtn, "Expected #btn-new-swarm button");
     newSwarmBtn.click();
     await flushMicrotasks();
     const drawerForm = document.querySelector("#launcher-drawer .launch-form");
     assert.ok(drawerForm, "Expected open .launch-form in #launcher-drawer");
-    const manualShellCheck = drawerForm.querySelector('[data-top-check="allowShell"]');
+    const modeDisabledBtn = drawerForm.querySelector('[data-action="set-shell-mode"][data-shell-mode="disabled"]');
+    const modeScopedBtn = drawerForm.querySelector('[data-action="set-shell-mode"][data-shell-mode="scoped"]');
+    const modeFullBtn = drawerForm.querySelector('[data-action="set-shell-mode"][data-shell-mode="full"]');
+    const policyPanel = drawerForm.querySelector("[data-shell-policy-panel]");
+    const allowlistSection = drawerForm.querySelector("[data-shell-allowlist-section]");
+    const guardChipsEl = drawerForm.querySelector("[data-default-guard-chips]");
+    const keepDefaultDeniedCheck = drawerForm.querySelector('[data-top-check="keepDefaultDenied"]');
     const manualAllowedInput = drawerForm.querySelector('[data-top-field="allowedCommands"]');
+    const manualDeniedInput = drawerForm.querySelector('[data-top-field="deniedCommands"]');
     const manualLaunchBtn = drawerForm.querySelector('[data-action="submit-launch"]');
-    assert.ok(manualShellCheck && manualAllowedInput && manualLaunchBtn);
+    assert.ok(
+      modeDisabledBtn &&
+        modeScopedBtn &&
+        modeFullBtn &&
+        policyPanel &&
+        allowlistSection &&
+        guardChipsEl &&
+        keepDefaultDeniedCheck &&
+        manualAllowedInput &&
+        manualDeniedInput &&
+        manualLaunchBtn,
+      "Expected progressive shell policy controls in Quick Launch form",
+    );
 
-    // Reset to 2-worker DAG preset with allowShell unchecked and allowedCommands empty
-    manualShellCheck.checked = false;
-    manualShellCheck.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+    // Zero raw API parameter names in visible labels
+    const formLabels = Array.from(drawerForm.querySelectorAll("label")).map((el) => el.textContent);
+    for (const labelText of formLabels) {
+      assert.equal(
+        labelText.includes("allowedCommands") || labelText.includes("deniedCommands"),
+        false,
+        `Quick Launch label must not expose raw API keys: ${labelText}`,
+      );
+    }
+
+    // Reset to 2-worker DAG preset in disabled mode with default guards enabled
+    modeDisabledBtn.click();
     manualAllowedInput.value = "";
     manualAllowedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    manualDeniedInput.value = "";
+    manualDeniedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    if (!keepDefaultDeniedCheck.checked) {
+      keepDefaultDeniedCheck.checked = true;
+      keepDefaultDeniedCheck.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+    }
     const dagPresetBtn = drawerForm.querySelector('[data-action="preset-dag"]');
     assert.ok(dagPresetBtn, "Expected preset-dag button");
     dagPresetBtn.click();
     await flushMicrotasks();
+
+    // Progressive disclosure: disabled hides policy panel
+    assert.equal(
+      policyPanel.classList.contains("hidden"),
+      true,
+      "Shell policy panel must be hidden when shell mode is disabled",
+    );
 
     const workerRows = Array.from(drawerForm.querySelectorAll(".worker-draft-row"));
     assert.equal(workerRows.length, 2, "Expected 2 worker rows from preset-dag");
@@ -2409,7 +2458,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     // Empty verifyCommand shows muted helper note, no amber warning
     assert.ok(
       workerRows[0].querySelector(".verify-shell-note"),
-      "Empty verifyCommand with allowShell off must show muted helper note",
+      "Empty verifyCommand in disabled mode must show muted helper note",
     );
     assert.equal(
       workerRows[0].querySelector(".verify-shell-warning"),
@@ -2431,30 +2480,33 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       "Whitespace-only verifyCommand must not apply input-warning class",
     );
 
-    // Populating verifyCommand on both workers while allowShell is unchecked shows inline warnings without stealing focus
+    // Populating verifyCommand on both workers while disabled shows inline warnings with least-privilege prefix button and full-shell fallback
     verifyInputs[0].focus();
     verifyInputs[0].value = "npm test";
     verifyInputs[0].dispatchEvent(new MiniEvent("input", { bubbles: true }));
     assert.equal(document.activeElement, verifyInputs[0], "Editing verifyCommand must preserve input focus");
     assert.ok(
       workerRows[0].querySelector(".verify-shell-warning"),
-      "Populated verifyCommand with allowShell off must display inline warning banner",
+      "Populated verifyCommand in disabled mode must display inline warning banner",
     );
+    const prefixBtn0 = workerRows[0].querySelector('[data-action="allow-verify-prefix"]');
+    assert.ok(prefixBtn0, "Inline warning must include primary allow-verify-prefix quick-fix button");
+    assert.equal(prefixBtn0.getAttribute("data-prefix"), "npm test");
     assert.ok(
       workerRows[0].querySelector('[data-action="enable-allow-shell"]'),
-      "Inline warning must include enable-allow-shell button",
+      "Inline warning must include secondary enable-allow-shell button",
     );
     assert.equal(
       verifyInputs[0].classList.contains("input-warning"),
       true,
-      "Populated verifyCommand with allowShell off must highlight input with input-warning",
+      "Populated verifyCommand in disabled mode must highlight input with input-warning",
     );
     assert.ok(
       workerRows[1].querySelector(".verify-shell-note"),
       "Second worker with empty verifyCommand must still show muted helper note",
     );
 
-    // Populate second worker's verifyCommand too so we test multi-worker clearing
+    // Populate second worker's verifyCommand too so we test multi-worker prefix coverage
     verifyInputs[1].value = "node --check scripts/build-ui.mjs";
     verifyInputs[1].dispatchEvent(new MiniEvent("input", { bubbles: true }));
     assert.ok(
@@ -2462,7 +2514,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       "Second worker with populated verifyCommand must also show inline warning",
     );
 
-    // Preset switch + undo-preset must re-sync warning visibility with restored allowShell=false and verifyCommand
+    // Preset switch + undo-preset must re-sync warning visibility with restored disabled mode and verifyCommand
     const singlePresetBtn = drawerForm.querySelector('[data-action="preset-single"]');
     assert.ok(singlePresetBtn, "Expected preset-single button");
     singlePresetBtn.click();
@@ -2479,106 +2531,234 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       "undo-preset must re-sync inline verifyCommand warnings for restored draft",
     );
 
-    // Submitting with allowShell unchecked and allowedCommands empty must BLOCK launch and show validation errors
+    // Submitting in disabled mode must BLOCK launch and show validation errors
     const beforeBlockedCount = hostCalls.filter(
       (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm",
     ).length;
     manualLaunchBtn.click();
     await flushMicrotasks();
     await flushMicrotasks();
-    const afterBlockedCalls = hostCalls.filter(
-      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm",
-    );
     assert.equal(
-      afterBlockedCalls.length,
+      hostCalls.filter((m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm").length,
       beforeBlockedCount,
-      "Submitting verifyCommand with allowShell unchecked must block magpie_ui_start_swarm",
+      "Submitting verifyCommand in disabled mode must block magpie_ui_start_swarm",
     );
     const restoredVerifyInputs = restoredRows.map((row) => row.querySelector('[data-field="verifyCommand"]'));
-    assert.equal(
-      restoredVerifyInputs[0].getAttribute("aria-invalid"),
-      "true",
-      "Blocked verifyCommand input 1 must be marked aria-invalid=true",
-    );
-    assert.equal(
-      restoredVerifyInputs[1].getAttribute("aria-invalid"),
-      "true",
-      "Blocked verifyCommand input 2 must be marked aria-invalid=true",
-    );
+    assert.equal(restoredVerifyInputs[0].getAttribute("aria-invalid"), "true");
+    assert.equal(restoredVerifyInputs[1].getAttribute("aria-invalid"), "true");
     const errSummary = drawerForm.querySelector(".form-error-summary");
     assert.ok(
-      errSummary?.classList.contains("has-errors") && errSummary.textContent.includes("允许执行命令"),
-      "Error summary must instruct user to enable 允许执行命令 or clear 校验命令",
+      errSummary?.classList.contains("has-errors") && errSummary.textContent.includes("命令执行权限"),
+      "Error summary must instruct user to adjust 命令执行权限 or clear 校验命令",
     );
 
-    // 8b. Typing scoped allowedCommands clears inline warnings & errors and allows launch with allowShell=false
-    manualAllowedInput.value = "npm test, node --check";
-    manualAllowedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
-    assert.equal(
-      drawerForm.querySelectorAll(".verify-shell-warning").length,
-      0,
-      "Configuring allowedCommands must clear inline verifyCommand warnings",
-    );
-    assert.equal(
-      restoredVerifyInputs[0].getAttribute("aria-invalid"),
-      null,
-      "Configuring allowedCommands must clear aria-invalid on worker 1 verifyCommand",
-    );
-    assert.equal(
-      restoredVerifyInputs[1].getAttribute("aria-invalid"),
-      null,
-      "Configuring allowedCommands must clear aria-invalid on worker 2 verifyCommand",
+    // 8b. Switching to scoped mode reveals both allowlist and denylist with built-in guard chips,
+    // and enforces exact prefix coverage via evaluateShellPolicy
+    modeScopedBtn.click();
+    assert.equal(policyPanel.classList.contains("hidden"), false, "Scoped mode must reveal policy panel");
+    assert.equal(allowlistSection.classList.contains("hidden"), false, "Scoped mode must reveal allowlist section");
+    const chipTexts = Array.from(guardChipsEl.querySelectorAll(".shell-guard-chip")).map((el) => el.textContent);
+    assert.deepEqual(
+      chipTexts,
+      ["rm", "sudo", "git push", "curl | sh", "Remove-Item"],
+      "Built-in safety guard chips must display DEFAULT_DENIED_COMMANDS",
     );
 
-    // Clearing allowedCommands restores inline warnings, then clicking enable-allow-shell clears them across all rows
-    manualAllowedInput.value = "";
+    // Setting an unrelated prefix ("git status") must STILL warn and block submit for "npm test"
+    manualAllowedInput.value = "git status";
     manualAllowedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
     assert.equal(
       drawerForm.querySelectorAll(".verify-shell-warning").length,
       2,
-      "Clearing allowedCommands while allowShell is false must restore inline warnings",
+      "Unrelated allowedCommands prefix must still show warnings for uncovered verifyCommands",
     );
-    const enableShellBtn = restoredRows[0].querySelector('[data-action="enable-allow-shell"]');
-    assert.ok(enableShellBtn, "Expected enable-allow-shell button in worker row 0");
-    enableShellBtn.click();
-    await flushMicrotasks();
-    assert.equal(manualShellCheck.checked, true, "Clicking enable-allow-shell must check allowShell");
-    assert.equal(
-      drawerForm.querySelectorAll(".verify-shell-warning").length,
-      0,
-      "Clicking enable-allow-shell must clear inline warnings across all worker rows",
-    );
-    assert.equal(
-      drawerForm.querySelectorAll(".verify-shell-note").length,
-      0,
-      "Clicking enable-allow-shell must hide helper notes across all worker rows",
-    );
-    assert.equal(
-      errSummary.classList.contains("has-errors"),
-      false,
-      "Error summary must clear once all verifyCommand errors are resolved",
-    );
-
-    // Now submitting succeeds with allowShell: true and both verifyCommands intact
     manualLaunchBtn.click();
     await flushMicrotasks();
     await flushMicrotasks();
-    const manualCalls = hostCalls.filter(
+    assert.equal(
+      hostCalls.filter((m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm").length,
+      beforeBlockedCount,
+      "Uncovered verifyCommand in scoped mode must block submission in validateDraft",
+    );
+    assert.ok(
+      errSummary?.textContent.includes("不在当前允许命令前缀中"),
+      "Uncovered verifyCommand must report localized Chinese prefix mismatch error",
+    );
+
+    // Regression 1: Unrepresentable verifyCommand containing a comma ("npm test -- --tags alpha,beta")
+    // must NOT offer a prefix shortcut that would split into "npm test -- --tags alpha" and "beta"
+    restoredVerifyInputs[0].value = "npm test -- --tags alpha,beta";
+    restoredVerifyInputs[0].dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    assert.ok(
+      restoredRows[0].querySelector(".verify-shell-warning"),
+      "Comma-containing verifyCommand must still display inline warning",
+    );
+    assert.equal(
+      restoredRows[0].querySelector('[data-action="allow-verify-prefix"]'),
+      null,
+      "Comma-containing verifyCommand must disable/omit the prefix shortcut to avoid splitting prefix boundaries",
+    );
+    assert.ok(
+      restoredRows[0].querySelector('[data-action="enable-allow-shell"]'),
+      "Comma-containing verifyCommand must still offer the full-shell fallback button",
+    );
+    restoredVerifyInputs[0].value = "npm test";
+    restoredVerifyInputs[0].dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    assert.ok(
+      restoredRows[0].querySelector('[data-action="allow-verify-prefix"]'),
+      "Restoring representable verifyCommand must restore the prefix shortcut",
+    );
+
+    // Regression 2: Entering "git status" in prefix mode, switching to disabled, then clicking
+    // the shortcut to allow "npm test" must NOT resurrect the hidden "git status" grant
+    modeDisabledBtn.click();
+    assert.equal(
+      policyPanel.classList.contains("hidden"),
+      true,
+      "Switching back to disabled mode must hide policy panel",
+    );
+    const fixFromDisabledBtn = restoredRows[0].querySelector('[data-action="allow-verify-prefix"]');
+    assert.ok(fixFromDisabledBtn, "Expected allow-verify-prefix button on worker 1 in disabled mode");
+    fixFromDisabledBtn.click();
+    await flushMicrotasks();
+    assert.equal(
+      modeScopedBtn.classList.contains("is-active"),
+      true,
+      "Clicking prefix shortcut from disabled mode must activate scoped mode",
+    );
+    assert.equal(
+      manualAllowedInput.value,
+      "npm test",
+      "Leaving disabled mode via prefix shortcut must grant only the shown prefix and not resurrect hidden git status",
+    );
+    assert.equal(
+      restoredRows[0].querySelector(".verify-shell-warning"),
+      null,
+      "Worker 1 warning must clear after granting npm test from disabled mode",
+    );
+
+    // Restore visible "git status" prefix in scoped mode to test additive prefix quick-fix
+    manualAllowedInput.value = "git status";
+    manualAllowedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
+
+    // Clicking least-privilege prefix quick-fix on worker 1 adds "npm test" and clears only worker 1's warning
+    const fixBtn1 = restoredRows[0].querySelector('[data-action="allow-verify-prefix"]');
+    assert.ok(fixBtn1, "Expected allow-verify-prefix button on worker 1");
+    fixBtn1.click();
+    await flushMicrotasks();
+    assert.equal(manualAllowedInput.value, "git status, npm test");
+    assert.equal(
+      restoredRows[0].querySelector(".verify-shell-warning"),
+      null,
+      "Worker 1 warning must clear after prefix fix",
+    );
+    assert.equal(restoredVerifyInputs[0].getAttribute("aria-invalid"), null, "Worker 1 aria-invalid must clear");
+    assert.ok(
+      restoredRows[1].querySelector(".verify-shell-warning"),
+      "Worker 2 must still warn until its prefix is covered",
+    );
+
+    // Clicking least-privilege prefix quick-fix on worker 2 clears remaining warning
+    const fixBtn2 = restoredRows[1].querySelector('[data-action="allow-verify-prefix"]');
+    assert.ok(fixBtn2, "Expected allow-verify-prefix button on worker 2");
+    fixBtn2.click();
+    await flushMicrotasks();
+    assert.equal(drawerForm.querySelectorAll(".verify-shell-warning").length, 0);
+    assert.equal(errSummary.classList.contains("has-errors"), false);
+
+    // Adding extra blocked command "docker" with keepDefaultDenied checked merges with DEFAULT_DENIED_COMMANDS
+    manualDeniedInput.value = "docker";
+    manualDeniedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    manualLaunchBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const scopedCalls = hostCalls.filter(
       (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm",
     );
-    assert.equal(manualCalls.length, beforeBlockedCount + 1, "Launch must succeed after clicking enable-allow-shell");
-    const manualArgs = manualCalls[manualCalls.length - 1].params.arguments;
-    assert.equal(manualArgs.allowShell, true);
-    assert.equal(
-      manualArgs.workers[0].verifyCommand,
+    assert.equal(scopedCalls.length, beforeBlockedCount + 1, "Launch must succeed after prefix quick-fixes");
+    const scopedArgs = scopedCalls[scopedCalls.length - 1].params.arguments;
+    assert.equal(scopedArgs.allowShell, false, "Scoped mode must send allowShell: false");
+    assert.deepEqual(Array.from(scopedArgs.allowedCommands || []), [
+      "git status",
       "npm test",
-      "Launch serialization must preserve worker 1 verifyCommand after enabling allowShell",
+      "node --check scripts/build-ui.mjs",
+    ]);
+    assert.deepEqual(
+      Array.from(scopedArgs.deniedCommands || []),
+      ["rm", "sudo", "git push", "curl | sh", "Remove-Item", "docker"],
+      "Adding custom blocked command with default guards enabled must send union with DEFAULT_DENIED_COMMANDS",
+    );
+
+    // 8c. Full mode hides allowlist section, blocks denied verifyCommand locally, and supports opting out of default guards
+    newSwarmBtn.click();
+    await flushMicrotasks();
+    const drawerForm2 = document.querySelector("#launcher-drawer .launch-form");
+    assert.ok(drawerForm2, "Expected re-opened .launch-form in #launcher-drawer");
+    const modeFullBtn2 = drawerForm2.querySelector('[data-action="set-shell-mode"][data-shell-mode="full"]');
+    const policyPanel2 = drawerForm2.querySelector("[data-shell-policy-panel]");
+    const allowlistSection2 = drawerForm2.querySelector("[data-shell-allowlist-section]");
+    const guardChipsEl2 = drawerForm2.querySelector("[data-default-guard-chips]");
+    const keepDefaultDeniedCheck2 = drawerForm2.querySelector('[data-top-check="keepDefaultDenied"]');
+    const manualLaunchBtn2 = drawerForm2.querySelector('[data-action="submit-launch"]');
+    const rows2 = Array.from(drawerForm2.querySelectorAll(".worker-draft-row"));
+    const verifyInputs2 = rows2.map((row) => row.querySelector('[data-field="verifyCommand"]'));
+
+    modeFullBtn2.click();
+    assert.equal(policyPanel2.classList.contains("hidden"), false, "Full mode must keep safety guard panel visible");
+    assert.equal(allowlistSection2.classList.contains("hidden"), true, "Full mode must hide allowlist section");
+
+    // A denied command (rm -rf tmp) is caught locally even in full mode when default guards are enabled
+    verifyInputs2[0].value = "rm -rf tmp";
+    verifyInputs2[0].dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    assert.ok(
+      rows2[0].querySelector(".verify-shell-warning"),
+      "Denied verifyCommand must show inline warning even in full mode",
     );
     assert.equal(
-      manualArgs.workers[1].verifyCommand,
-      "node --check scripts/build-ui.mjs",
-      "Launch serialization must preserve worker 2 verifyCommand after enabling allowShell",
+      rows2[0].querySelector('[data-action="allow-verify-prefix"]'),
+      null,
+      "Denied verifyCommand must not offer an ineffective prefix allowlist button",
     );
+    manualLaunchBtn2.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(
+      hostCalls.filter((m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm").length,
+      beforeBlockedCount + 1,
+      "Denied verifyCommand must block submission locally",
+    );
+
+    // Restore valid verifyCommand, opt out of default guards, and verify payload sends only custom denylist
+    verifyInputs2[0].value = "npm test";
+    verifyInputs2[0].dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    keepDefaultDeniedCheck2.checked = false;
+    keepDefaultDeniedCheck2.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+    assert.equal(
+      guardChipsEl2.classList.contains("is-disabled"),
+      true,
+      "Unchecking keepDefaultDenied must visually dim default guard chips",
+    );
+    manualLaunchBtn2.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const fullCalls = hostCalls.filter(
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm",
+    );
+    assert.equal(
+      fullCalls.length,
+      beforeBlockedCount + 2,
+      "Launch must succeed in full mode after fixing verifyCommand",
+    );
+    const fullArgs = fullCalls[fullCalls.length - 1].params.arguments;
+    assert.equal(fullArgs.allowShell, true);
+    assert.equal(fullArgs.allowedCommands, undefined, "Full mode must omit allowedCommands");
+    assert.deepEqual(
+      Array.from(fullArgs.deniedCommands || []),
+      ["docker"],
+      "Opting out of default guards must send only custom deniedCommands",
+    );
+    assert.equal(fullArgs.workers[0].verifyCommand, "npm test");
+    assert.equal(fullArgs.workers[1].verifyCommand, "node --check scripts/build-ui.mjs");
 
     // 9. Failed swarm retry controls (live vs disk-only), amber delivery warning toast, and clone visibility
     const closeDrawerBtn = document.getElementById("btn-new-swarm");

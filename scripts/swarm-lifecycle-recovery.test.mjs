@@ -1355,6 +1355,14 @@ test("reopened merged worker without autoMerge clears stale merge summary until 
                 arguments: JSON.stringify({ path: "merged-note.txt", content: "v1\n" }),
               },
             },
+            {
+              id: "call_write_readme_1",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({ path: "README.md", content: "# recovery test\nv1\n" }),
+              },
+            },
           ],
         };
       } else if (modelCallCount === 2) {
@@ -1367,7 +1375,7 @@ test("reopened merged worker without autoMerge clears stale merge summary until 
               type: "function",
               function: {
                 name: "finish_task",
-                arguments: JSON.stringify({ summary: "Created merged-note.txt v1" }),
+                arguments: JSON.stringify({ summary: "Created merged-note.txt v1 and updated README.md v1" }),
               },
             },
           ],
@@ -1402,6 +1410,14 @@ test("reopened merged worker without autoMerge clears stale merge summary until 
                 arguments: JSON.stringify({ path: "merged-note.txt", content: "v1\nv2\n" }),
               },
             },
+            {
+              id: "call_write_readme_2",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({ path: "README.md", content: "# recovery test\nv1\nv2\n" }),
+              },
+            },
           ],
         };
       } else {
@@ -1414,7 +1430,7 @@ test("reopened merged worker without autoMerge clears stale merge summary until 
               type: "function",
               function: {
                 name: "finish_task",
-                arguments: JSON.stringify({ summary: "Updated merged-note.txt to v2" }),
+                arguments: JSON.stringify({ summary: "Updated merged-note.txt and README.md to v2" }),
               },
             },
           ],
@@ -1470,6 +1486,7 @@ test("reopened merged worker without autoMerge clears stale merge summary until 
     assert.deepEqual(firstMerge.snapshot.mergedWorktreeWorkers, ["author"]);
     assert.equal(firstMerge.snapshot.worktreeMergeSummary?.ok, true);
     assert.equal(await fsp.readFile(path.join(repoDir, "merged-note.txt"), "utf8"), "v1\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "README.md"), "utf8"), "# recovery test\nv1\n");
 
     await fsp.writeFile(path.join(repoDir, "unrelated.txt"), "keep out\n", "utf8");
 
@@ -1505,24 +1522,52 @@ test("reopened merged worker without autoMerge clears stale merge summary until 
     assert.ok(unmergedReopened.workers[0].worktreePath && fs.existsSync(unmergedReopened.workers[0].worktreePath));
     assert.equal(fs.existsSync(path.join(unmergedReopened.workers[0].worktreePath, "unrelated.txt")), false);
 
-    // Concurrent external modification in main repo must still trigger dirty-main conflict
+    // 1. Concurrent external edit in main repo must trigger dirty-main conflict
     await fsp.writeFile(path.join(repoDir, "merged-note.txt"), "human concurrent edit\n", "utf8");
-    const blockedMerge = await mergeMagpieSwarmWorktrees(swarmId, env);
-    assert.equal(blockedMerge.mergeResult.ok, false);
-    assert.equal(blockedMerge.mergeResult.conflicts[0]?.file, "merged-note.txt");
-    assert.equal(blockedMerge.mergeResult.conflicts[0]?.reason, "dirty-main");
+    const blockedEditMerge = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(blockedEditMerge.mergeResult.ok, false);
+    assert.deepEqual(
+      blockedEditMerge.mergeResult.conflicts.map((c) => ({ file: c.file, reason: c.reason })),
+      [{ file: "merged-note.txt", reason: "dirty-main" }],
+    );
     assert.equal(await fsp.readFile(path.join(repoDir, "merged-note.txt"), "utf8"), "human concurrent edit\n");
 
-    // Once main matches the seeded v1 baseline again, the second merge succeeds cleanly
+    // 2. Concurrent removal of the newly-added seeded file produces clean git status for that path,
+    //    but must still fail closed with dirty-main and not recreate the deleted file
+    await fsp.unlink(path.join(repoDir, "merged-note.txt"));
+    assert.equal(runGit(["status", "--porcelain", "--", "merged-note.txt"], repoDir), "");
+    const blockedDeleteMerge = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(blockedDeleteMerge.mergeResult.ok, false);
+    assert.deepEqual(
+      blockedDeleteMerge.mergeResult.conflicts.map((c) => ({ file: c.file, reason: c.reason })),
+      [{ file: "merged-note.txt", reason: "dirty-main" }],
+    );
+    assert.equal(fs.existsSync(path.join(repoDir, "merged-note.txt")), false);
+
+    // 3. Concurrent restoration of a tracked seeded file to HEAD also produces clean git status for that path,
+    //    and must still fail closed with dirty-main instead of overwriting the restored file
     await fsp.writeFile(path.join(repoDir, "merged-note.txt"), "v1\n", "utf8");
+    runGit(["checkout", "--", "README.md"], repoDir);
+    assert.equal(runGit(["status", "--porcelain", "--", "README.md"], repoDir), "");
+    const blockedRestoreMerge = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(blockedRestoreMerge.mergeResult.ok, false);
+    assert.deepEqual(
+      blockedRestoreMerge.mergeResult.conflicts.map((c) => ({ file: c.file, reason: c.reason })),
+      [{ file: "README.md", reason: "dirty-main" }],
+    );
+    assert.equal(await fsp.readFile(path.join(repoDir, "README.md"), "utf8"), "# recovery test\n");
+
+    // 4. Once main matches the seeded v1 baseline again, the second merge succeeds cleanly
+    await fsp.writeFile(path.join(repoDir, "README.md"), "# recovery test\nv1\n", "utf8");
     const secondMerge = await mergeMagpieSwarmWorktrees(swarmId, env);
     assert.equal(secondMerge.mergeResult.ok, true);
-    assert.deepEqual(secondMerge.mergeResult.filesApplied, ["merged-note.txt"]);
+    assert.deepEqual([...secondMerge.mergeResult.filesApplied].sort(), ["README.md", "merged-note.txt"]);
     assert.deepEqual(secondMerge.snapshot.mergedWorktreeWorkers, ["author"]);
     assert.equal(secondMerge.snapshot.worktreeMergeSummary?.ok, true);
     assert.equal(secondMerge.snapshot.workers[0].worktreeMerged, true);
     assert.equal(secondMerge.snapshot.workers[0].worktreePath, null);
     assert.equal(await fsp.readFile(path.join(repoDir, "merged-note.txt"), "utf8"), "v1\nv2\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "README.md"), "utf8"), "# recovery test\nv1\nv2\n");
     assert.equal(await fsp.readFile(path.join(repoDir, "unrelated.txt"), "utf8"), "keep out\n");
   } finally {
     await new Promise((resolve) => {

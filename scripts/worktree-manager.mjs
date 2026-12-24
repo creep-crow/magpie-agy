@@ -1664,30 +1664,28 @@ async function analyzeSwarmWorktrees({ workspaceRoot, workers = [] }) {
         reason: "worker-overlap",
         workers: maximalWorkers,
       });
-    } else if (mainDirtyFiles.has(rel)) {
-      const winnerEntry = maximalWorkers.length === 1 ? workerEntryByName.get(maximalWorkers[0]) : null;
-      const matchesSeededBase =
-        Boolean(winnerEntry?.seededFiles?.has(rel)) &&
-        (await doesMainFileMatchSeededBase(repoRoot, winnerEntry.baseCommit, rel));
-      if (!matchesSeededBase) {
+    } else if (maximalWorkers.length === 1) {
+      const winnerEntry = workerEntryByName.get(maximalWorkers[0]);
+      const isSeededFile = Boolean(winnerEntry?.seededFiles?.has(rel));
+      if (isSeededFile) {
+        const matchesSeededBase = await doesMainFileMatchSeededBase(repoRoot, winnerEntry.baseCommit, rel);
+        if (!matchesSeededBase) {
+          dirtyMainConflicts.push({
+            file: rel,
+            reason: "dirty-main",
+            workers: maximalWorkers,
+          });
+          continue;
+        }
+      } else if (mainDirtyFiles.has(rel)) {
         dirtyMainConflicts.push({
           file: rel,
           reason: "dirty-main",
           workers: maximalWorkers,
         });
-      } else {
-        const hasMainAdvanced = touchingWorkers.some((name) =>
-          workerEntryByName.get(name)?.mainAdvancedFiles?.has(rel),
-        );
-        singleWorkerCandidates.push({
-          rel,
-          entry: winnerEntry,
-          action: winnerEntry.changes.get(rel),
-          hasMainAdvanced,
-        });
+        continue;
       }
-    } else if (maximalWorkers.length === 1) {
-      const winnerEntry = workerEntryByName.get(maximalWorkers[0]);
+
       const hasMainAdvanced = touchingWorkers.some((name) => workerEntryByName.get(name)?.mainAdvancedFiles?.has(rel));
       singleWorkerCandidates.push({
         rel,

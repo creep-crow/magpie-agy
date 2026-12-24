@@ -175,6 +175,7 @@ const RUNTIME_IPC_DIRNAME = "runtime-ipc";
 const RUNTIME_IPC_FILE_PREFIX = "ipc-";
 const RUNTIME_IPC_MAX_BODY_BYTES = 64 * 1024;
 const RUNTIME_IPC_RETRY_TIMEOUT_MS = 10_000;
+const RUNTIME_IPC_MERGE_TIMEOUT_MS = 30_000;
 const RUNTIME_IPC_PROBE_TIMEOUT_MS = 1500;
 const RUNTIME_IPC_DESCRIPTOR_CONCURRENCY = 16;
 const RUNTIME_IPC_PROBE_CONCURRENCY = 8;
@@ -330,6 +331,40 @@ async function handleRuntimeIpcRequest(req, res) {
       sendJsonResponse(res, 400, {
         ok: false,
         code: "RETRY_REJECTED",
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
+    return;
+  }
+
+  if (reqPath === "/swarm/merge") {
+    if (!hasLiveRecoverableRuntime(reqDataDir, safeId)) {
+      sendJsonResponse(res, 404, {
+        ok: false,
+        code: "RUNTIME_NOT_FOUND",
+        error: `Swarm "${safeId}" runtime is not held by this process.`,
+      });
+      return;
+    }
+    try {
+      const result = await mergeMagpieSwarmWorktrees(
+        safeId,
+        { ...process.env, PLUGIN_DATA: reqDataDir },
+        {
+          workers: body?.workers,
+          allowPartialFinalize: body?.allowPartialFinalize,
+          _localOnly: true,
+        },
+      );
+      sendJsonResponse(res, 200, {
+        ok: true,
+        snapshot: result.snapshot,
+        mergeResult: result.mergeResult,
+      });
+    } catch (err) {
+      sendJsonResponse(res, 400, {
+        ok: false,
+        code: "MERGE_REJECTED",
         error: err instanceof Error ? err.message : String(err),
       });
     }
@@ -616,6 +651,48 @@ async function tryRemoteRetryFailedWorkers(dataDir, safeId, options = {}) {
   }
   if (res.statusCode === 400 && res.body?.code === "RETRY_REJECTED") {
     return { handled: true, error: res.body.error || "Retry rejected by owning process." };
+  }
+  return { handled: false };
+}
+
+async function tryRemoteMergeSwarmWorktrees(dataDir, safeId, options = {}) {
+  const owner = await findRemoteIpcPeer(
+    dataDir,
+    safeId,
+    (res) => res?.statusCode === 200 && res.body?.hasLiveRuntime === true,
+  );
+  if (!owner) {
+    return { handled: false };
+  }
+  const res = await callRemoteIpc(
+    owner,
+    "/swarm/merge",
+    {
+      dataDir: path.resolve(dataDir),
+      swarmId: safeId,
+      workers: options?.workers,
+      allowPartialFinalize: options?.allowPartialFinalize,
+    },
+    RUNTIME_IPC_MERGE_TIMEOUT_MS,
+  );
+  if (res && res.statusCode === 200 && res.body?.ok && res.body?.snapshot && res.body?.mergeResult) {
+    return {
+      handled: true,
+      snapshot: res.body.snapshot,
+      mergeResult: res.body.mergeResult,
+    };
+  }
+  if (res && res.statusCode === 400 && res.body?.code === "MERGE_REJECTED") {
+    return { handled: true, error: res.body.error || "Worktree merge rejected by owning process." };
+  }
+  if (res && res.statusCode === 404 && res.body?.code === "RUNTIME_NOT_FOUND") {
+    return { handled: false };
+  }
+  if (options?.allowPartialFinalize === true) {
+    return {
+      handled: true,
+      error: `Cannot finalize partial worktree merge for swarm "${safeId}" from another process because the owning runtime process (PID ${owner.pid}) did not support or complete the cross-process merge request.`,
+    };
   }
   return { handled: false };
 }
@@ -3191,6 +3268,9 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, option
   );
   if (finalizedPartialMerge) {
     runtimeOrSnapshot.partialMergeFinalized = true;
+    if (!isLive) {
+      runtimeOrSnapshot.canRetryLive = false;
+    }
   }
 
   const skippedSuffix =
@@ -3971,6 +4051,22 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
   const active = activeSwarms.get(safeId);
   const live = active && active.dataDir === dataDir ? active : getRecentRecoverableRuntime(dataDir, safeId);
 
+  // Honor persisted partialMergeFinalized marker on disk before either local or remote retry.
+  const persistedSnap = await readSnapshotFromDisk(safeId, env);
+  if (persistedSnap?.partialMergeFinalized === true) {
+    if (live) {
+      live.partialMergeFinalized = true;
+      const cachedSnap = getRecentTerminalSnapshot(dataDir, safeId);
+      if (cachedSnap) {
+        cachedSnap.partialMergeFinalized = true;
+        cachedSnap.canRetryLive = false;
+      }
+    }
+    throw new Error(
+      `Cannot retry swarm "${safeId}" because a finalized partial merge already merged and cleaned up upstream worktrees.`,
+    );
+  }
+
   if (!live) {
     if (!options?._localOnly) {
       const remote = await tryRemoteRetryFailedWorkers(dataDir, safeId, options);
@@ -4641,6 +4737,19 @@ export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env, opti
       snapshot: snap,
       mergeResult,
     };
+  }
+
+  if (!options?._localOnly) {
+    const remote = await tryRemoteMergeSwarmWorktrees(dataDir, safeId, normalizedOptions);
+    if (remote.handled) {
+      if (remote.error) {
+        throw new Error(remote.error);
+      }
+      return {
+        snapshot: remote.snapshot,
+        mergeResult: remote.mergeResult,
+      };
+    }
   }
 
   const diskSnap = await readSnapshotFromDisk(safeId, env);

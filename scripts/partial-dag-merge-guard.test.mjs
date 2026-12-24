@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 import test from "node:test";
+import { pathToFileURL } from "node:url";
+import { promisify } from "node:util";
 import { MagpieMcpServer } from "./mcp-server.mjs";
 import {
   getMagpieSwarmSnapshot,
@@ -14,6 +16,9 @@ import {
   startMagpieSwarm,
   stopMagpieSwarm,
 } from "./swarm-engine.mjs";
+
+const execFileAsync = promisify(execFile);
+const SWARM_ENGINE_URL = pathToFileURL(path.resolve(import.meta.dirname, "swarm-engine.mjs")).href;
 
 function runGitSync(args, cwd) {
   return execFileSync("git", args, {
@@ -598,5 +603,264 @@ test("MCP merge entry points strictly validate allowPartialFinalize (omitted, fa
     else process.env.PLUGIN_DATA = prevPluginData;
     await gateway.close().catch(() => {});
     await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("cross-process allowPartialFinalize routes through runtime owner, clears canRetryLive, and blocks local & remote retries", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-partial-dag-two-proc-");
+  const state = { failC: true, cWrote: false, dReadOutputs: [] };
+  const gateway = await startScriptedMockGateway(createFourWorkerDagHandler(state));
+
+  try {
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key",
+    };
+
+    // Process A starts and retains the failed 4-worker DAG runtime
+    const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
+      {
+        title: "4-Worker DAG Two-Process Partial Finalize",
+        workspaceRoot: repoDir,
+        model: "mock/test-model",
+        endpoint: "chat",
+        allowWrite: true,
+        isolatedWorktree: true,
+        autoMergeWorktrees: false,
+        inheritWorkspaceRules: false,
+        background: false,
+        workers: [
+          { name: "A", task: "Create a.txt", isolatedWorktree: true },
+          { name: "B", task: "Create b.txt", dependsOn: ["A"], isolatedWorktree: true },
+          { name: "C", task: "Create c.txt", isolatedWorktree: true },
+          {
+            name: "D",
+            task: "Verify b.txt and c.txt, then create d.txt",
+            dependsOn: ["B", "C"],
+            isolatedWorktree: true,
+          },
+        ],
+      },
+      env,
+    );
+
+    assert.equal(failedSnap.status, "failed");
+    assert.equal(failedSnap.canRetryLive, true);
+    assert.equal(failedSnap.partialMergeFinalized, false);
+    const wA = failedSnap.workers.find((w) => w.name === "A");
+    const wB = failedSnap.workers.find((w) => w.name === "B");
+    assert.ok(wA?.worktreePath && fs.existsSync(wA.worktreePath));
+    assert.ok(wB?.worktreePath && fs.existsSync(wB.worktreePath));
+
+    // Process B (separate Node process sharing PLUGIN_DATA) executes mergeMagpieSwarmWorktrees with allowPartialFinalize: true
+    const mergeScript = `
+      const { mergeMagpieSwarmWorktrees } = await import(${JSON.stringify(SWARM_ENGINE_URL)});
+      const res = await mergeMagpieSwarmWorktrees(process.env.TEST_SWARM_ID, process.env, { allowPartialFinalize: true });
+      process.stdout.write(JSON.stringify(res));
+    `;
+    const { stdout: mergeStdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", mergeScript], {
+      env: {
+        ...env,
+        TEST_SWARM_ID: swarmId,
+      },
+      timeout: 20_000,
+    });
+    const procBResult = JSON.parse(mergeStdout);
+
+    assert.equal(procBResult.mergeResult.ok, true);
+    assert.equal(procBResult.mergeResult.partialMergeFinalized, true);
+    assert.deepEqual([...procBResult.mergeResult.mergedWorkers].sort(), ["A", "B"]);
+    assert.deepEqual([...procBResult.mergeResult.filesApplied].sort(), ["a.txt", "b.txt"]);
+    assert.equal(procBResult.snapshot.partialMergeFinalized, true);
+    assert.equal(procBResult.snapshot.canRetryLive, false);
+
+    // Files applied to repoDir and A/B worktrees cleaned up
+    assert.equal(await fsp.readFile(path.join(repoDir, "a.txt"), "utf8"), "from-A\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "b.txt"), "utf8"), "from-B\n");
+    assert.equal(fs.existsSync(wA.worktreePath), false);
+    assert.equal(fs.existsSync(wB.worktreePath), false);
+
+    // Persisted disk snapshot and Process A snapshot both reflect partialMergeFinalized: true and canRetryLive: false
+    const diskRaw = JSON.parse(await fsp.readFile(path.join(dataDir, "swarms", `${swarmId}.json`), "utf8"));
+    assert.equal(diskRaw.partialMergeFinalized, true);
+    assert.equal(diskRaw.canRetryLive, false);
+
+    const procASnap = await getMagpieSwarmSnapshot(swarmId, env);
+    assert.equal(procASnap.partialMergeFinalized, true);
+    assert.equal(procASnap.canRetryLive, false);
+
+    // Process A local retry must reject and must NOT reopen the swarm to running
+    state.failC = false;
+    await assert.rejects(
+      () => retryFailedWorkers(swarmId, {}, env),
+      /finalized partial merge already merged and cleaned up upstream worktrees/i,
+    );
+    const afterLocalRetrySnap = await getMagpieSwarmSnapshot(swarmId, env);
+    assert.equal(afterLocalRetrySnap.status, "failed");
+    assert.equal(afterLocalRetrySnap.partialMergeFinalized, true);
+    assert.equal(afterLocalRetrySnap.canRetryLive, false);
+
+    // A separate process attempting remote retry must also reject before touching the runtime
+    const retryScript = `
+      const { retryFailedWorkers } = await import(${JSON.stringify(SWARM_ENGINE_URL)});
+      try {
+        await retryFailedWorkers(process.env.TEST_SWARM_ID, {}, process.env);
+        process.stdout.write(JSON.stringify({ rejected: false }));
+      } catch (err) {
+        process.stdout.write(JSON.stringify({ rejected: true, message: err instanceof Error ? err.message : String(err) }));
+      }
+    `;
+    const { stdout: retryStdout } = await execFileAsync(process.execPath, ["--input-type=module", "-e", retryScript], {
+      env: {
+        ...env,
+        TEST_SWARM_ID: swarmId,
+      },
+      timeout: 20_000,
+    });
+    const procBRetry = JSON.parse(retryStdout);
+    assert.equal(procBRetry.rejected, true);
+    assert.match(procBRetry.message, /finalized partial merge already merged and cleaned up upstream worktrees/i);
+  } finally {
+    await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("honors persisted partialMergeFinalized marker on disk before local retry and refuses unsupported cross-process finalize", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-partial-dag-disk-marker-");
+  const state = { failC: true, cWrote: false, dReadOutputs: [] };
+  const gateway = await startScriptedMockGateway(createFourWorkerDagHandler(state));
+
+  try {
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: gateway.baseUrl,
+      MAGPIE_API_KEY: "test-key",
+    };
+
+    const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
+      {
+        title: "Persisted Marker Guard Test",
+        workspaceRoot: repoDir,
+        model: "mock/test-model",
+        endpoint: "chat",
+        allowWrite: true,
+        isolatedWorktree: true,
+        autoMergeWorktrees: false,
+        inheritWorkspaceRules: false,
+        background: false,
+        workers: [
+          { name: "A", task: "Create a.txt", isolatedWorktree: true },
+          { name: "C", task: "Create c.txt", isolatedWorktree: true },
+        ],
+      },
+      env,
+    );
+    assert.equal(failedSnap.status, "failed");
+    assert.equal(failedSnap.canRetryLive, true);
+
+    // Simulate an out-of-band persisted partialMergeFinalized marker while Process A still holds the live runtime
+    const snapPath = path.join(dataDir, "swarms", `${swarmId}.json`);
+    const diskJson = JSON.parse(await fsp.readFile(snapPath, "utf8"));
+    diskJson.partialMergeFinalized = true;
+    await fsp.writeFile(snapPath, JSON.stringify(diskJson, null, 2), "utf8");
+
+    state.failC = false;
+    await assert.rejects(
+      () => retryFailedWorkers(swarmId, {}, env),
+      /finalized partial merge already merged and cleaned up upstream worktrees/i,
+    );
+    const snapAfter = await getMagpieSwarmSnapshot(swarmId, env);
+    assert.equal(snapAfter.status, "failed");
+    assert.equal(snapAfter.partialMergeFinalized, true);
+    assert.equal(snapAfter.canRetryLive, false);
+  } finally {
+    await gateway.close().catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+
+  // Also verify that if a remote runtime owner does not support /swarm/merge, cross-process allowPartialFinalize is refused
+  const {
+    tmpRoot: tmpRoot2,
+    repoDir: repoDir2,
+    dataDir: dataDir2,
+  } = await initTempGitRepo("magpie-partial-dag-unsupported-ipc-");
+  const mockOwnerToken = "mock-owner-token";
+  const mockOwnerServer = http.createServer((req, res) => {
+    const reqPath = String(req.url || "").split("?")[0];
+    if (reqPath === "/swarm/live-status") {
+      const body = JSON.stringify({ ok: true, hasLiveRuntime: true, canRetryLive: true });
+      res.writeHead(200, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) });
+      res.end(body);
+      return;
+    }
+    const notFound = JSON.stringify({ ok: false, error: "Not found" });
+    res.writeHead(404, { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(notFound) });
+    res.end(notFound);
+  });
+
+  try {
+    await new Promise((resolve) => mockOwnerServer.listen(0, "127.0.0.1", resolve));
+    const { port } = mockOwnerServer.address();
+    const resolvedDataDir2 = path.resolve(dataDir2);
+    const ipcDir = path.join(resolvedDataDir2, "runtime-ipc");
+    const swarmsDir = path.join(resolvedDataDir2, "swarms");
+    await fsp.mkdir(ipcDir, { recursive: true });
+    await fsp.mkdir(swarmsDir, { recursive: true });
+
+    // Register a mock remote owner with a different alive PID (parent PID) that lacks /swarm/merge
+    const foreignAlivePid = process.ppid > 0 && process.ppid !== process.pid ? process.ppid : 1;
+    await fsp.writeFile(
+      path.join(ipcDir, `ipc-${foreignAlivePid}.json`),
+      JSON.stringify({
+        pid: foreignAlivePid,
+        port,
+        token: mockOwnerToken,
+        dataDir: resolvedDataDir2,
+        startedAt: new Date().toISOString(),
+      }),
+      "utf8",
+    );
+
+    const swarmId2 = "swarm-unsupported-cross-proc";
+    const fakeWtPath = path.join(tmpRoot2, "wt-a");
+    await fsp.mkdir(fakeWtPath, { recursive: true });
+    await fsp.writeFile(
+      path.join(swarmsDir, `${swarmId2}.json`),
+      JSON.stringify({
+        swarmId: swarmId2,
+        title: "Unsupported IPC Merge Test",
+        status: "failed",
+        workspaceRoot: repoDir2,
+        partialMergeFinalized: false,
+        canRetryLive: true,
+        workers: [
+          { name: "A", status: "done", isolatedWorktree: true, worktreePath: fakeWtPath },
+          { name: "C", status: "failed", isolatedWorktree: true, worktreePath: null },
+        ],
+        board: [],
+      }),
+      "utf8",
+    );
+
+    await assert.rejects(
+      () =>
+        mergeMagpieSwarmWorktrees(
+          swarmId2,
+          { ...process.env, PLUGIN_DATA: resolvedDataDir2 },
+          { allowPartialFinalize: true },
+        ),
+      /did not support or complete the cross-process merge request/i,
+    );
+    // Worktree and disk marker must remain untouched
+    assert.equal(fs.existsSync(fakeWtPath), true);
+    const untouchedDisk = JSON.parse(await fsp.readFile(path.join(swarmsDir, `${swarmId2}.json`), "utf8"));
+    assert.equal(untouchedDisk.partialMergeFinalized, false);
+  } finally {
+    await new Promise((resolve) => mockOwnerServer.close(resolve)).catch(() => {});
+    await fsp.rm(tmpRoot2, { recursive: true, force: true }).catch(() => {});
   }
 });

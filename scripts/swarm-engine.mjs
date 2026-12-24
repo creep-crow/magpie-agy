@@ -158,10 +158,10 @@ function hasLiveRecoverableRuntime(dataDir, swarmId) {
 function isRuntimeRetryableLive(dataDir, swarmId) {
   const active = activeSwarms.get(swarmId);
   if (active && active.dataDir === dataDir) {
-    return active.status === "failed" && !active._evicted && !isSwarmStopped(active);
+    return active.status === "failed" && !active._evicted && !active._retryInProgress && !isSwarmStopped(active);
   }
   const recent = peekRecentRecoverableRuntime(dataDir, swarmId);
-  return Boolean(recent && recent.status === "failed" && !isSwarmStopped(recent));
+  return Boolean(recent && recent.status === "failed" && !recent._retryInProgress && !isSwarmStopped(recent));
 }
 
 // ---------------------------------------------------------------------------
@@ -677,6 +677,7 @@ function clearRecentRecoverableRuntimes() {
 function evictSettledTerminalRuntime(runtime, prebuiltSnap = null) {
   if (!runtime || runtime._evicted || !TERMINAL_SWARM_STATUSES.has(runtime.status)) return false;
   if ((runtime._stopInProgressCount || 0) > 0) return false;
+  if (runtime._retryInProgress && runtime.status !== "stopped") return false;
   if (runtime._persistDirty || runtime._persistInFlight) return false;
   if ((runtime.activeWorkerPromises?.size || 0) > 0 || runtime.runningCount > 0) return false;
   if ((runtime.workers || []).some((w) => w.isRunningTurn)) return false;
@@ -697,12 +698,14 @@ function evictSettledTerminalRuntime(runtime, prebuiltSnap = null) {
 
 async function settleAndEvictTerminalRuntimeIfReady(runtime) {
   if (!runtime || runtime._evicted || (runtime._stopInProgressCount || 0) > 0) return false;
+  if (runtime._retryInProgress && runtime.status !== "stopped") return false;
   if (!TERMINAL_SWARM_STATUSES.has(runtime.status)) return false;
   if ((runtime.activeWorkerPromises?.size || 0) > 0 || runtime.runningCount > 0) return false;
   if ((runtime.workers || []).some((w) => w.isRunningTurn)) return false;
 
   while (runtime._persistInFlight || runtime._persistDirty) {
     if (runtime._evicted || (runtime._stopInProgressCount || 0) > 0) return false;
+    if (runtime._retryInProgress && runtime.status !== "stopped") return false;
     if (runtime._persistInFlight) {
       await runtime._persistInFlight;
     } else if (runtime._persistDirty) {
@@ -1158,7 +1161,8 @@ function buildSnapshot(runtime) {
     swarmId: runtime.swarmId,
     title: runtime.title,
     status: runtime.status,
-    canRetryLive: runtime.status === "failed" && !runtime._evicted && !isSwarmStopped(runtime),
+    canRetryLive:
+      runtime.status === "failed" && !runtime._evicted && !runtime._retryInProgress && !isSwarmStopped(runtime),
     revision: Number.isInteger(runtime.revision) ? runtime.revision : 1,
     ownerPid: isRunning ? (runtime.ownerPid ?? process.pid) : null,
     ownerStartedAt: isRunning ? (runtime.ownerStartedAt ?? runtime.createdAt) : null,
@@ -3409,6 +3413,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     stopCleanupFn: null,
     _stopDrainTimedOut: false,
     _stopInProgressCount: 0,
+    _retryInProgress: false,
     _createWorkerWorktree: typeof params._createWorkerWorktree === "function" ? params._createWorkerWorktree : null,
     abortController: new AbortController(),
     completionPromise: null,
@@ -3501,7 +3506,7 @@ export function getMagpieSwarmLiveMeta(swarmId, env = process.env) {
       revision: Number.isInteger(live.revision) ? live.revision : 1,
       updatedAt: live.updatedAt,
       status: live.status,
-      canRetryLive: live.status === "failed" && !live._evicted && !isSwarmStopped(live),
+      canRetryLive: live.status === "failed" && !live._evicted && !live._retryInProgress && !isSwarmStopped(live),
       boardLength: boardLen,
       firstBoardSeq: boardLen > 0 ? live.board[0].seq : 0,
       lastBoardSeq: boardLen > 0 ? live.board[boardLen - 1].seq : 0,
@@ -3568,7 +3573,7 @@ export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env
         swarmId: live.swarmId,
         title: live.title,
         status: live.status,
-        canRetryLive: live.status === "failed" && !live._evicted && !isSwarmStopped(live),
+        canRetryLive: live.status === "failed" && !live._evicted && !live._retryInProgress && !isSwarmStopped(live),
         revision: Number.isInteger(live.revision) ? live.revision : 1,
         workspaceRoot: live.workspaceRoot,
         createdAt: live.createdAt,
@@ -3877,6 +3882,10 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
     throw new Error(`Cannot retry stopped swarm "${safeId}".`);
   }
 
+  if (live._retryInProgress) {
+    throw new Error(`Swarm "${safeId}" already has a retry in progress.`);
+  }
+
   if (live.status !== "failed") {
     throw new Error(`Swarm "${safeId}" is in "${live.status}" state; retryFailedWorkers only recovers failed swarms.`);
   }
@@ -3976,112 +3985,202 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
     throw new Error(`No failed workers in swarm "${safeId}" have satisfied upstream dependencies ready to retry.`);
   }
 
-  const retriedMentions = retriedWorkers.map((w) => `@${w.name}`);
-  const retryBoardEntries = [];
-  const cleanNote = typeof options?.text === "string" ? options.text.trim() : "";
-  if (cleanNote) {
-    retryBoardEntries.push(
-      appendBoardMessage(live, {
-        from: "coordinator",
-        to: retriedMentions,
-        kind: "message",
-        text: cleanNote,
-      }),
-    );
-  }
+  const cleanupFn =
+    typeof options?._cleanupWorktrees === "function" ? options._cleanupWorktrees : cleanupSwarmWorktrees;
 
-  const resetMentions = resetDownstreamWorkers.map((w) => `@${w.name}`);
-  const systemText =
-    resetMentions.length > 0
-      ? `Retrying failed worker(s): ${retriedMentions.join(", ")}. Reset downstream dependent(s) to pending: ${resetMentions.join(", ")}.`
-      : `Retrying failed worker(s): ${retriedMentions.join(", ")}.`;
-  retryBoardEntries.push(
-    appendBoardMessage(live, {
-      from: "system",
-      to: retriedMentions,
-      kind: "system",
-      text: systemText,
-    }),
-  );
-
-  // Reset cascade-failed downstream dependents back to `pending`
-  const staleWorktrees = [];
-  for (const w of resetDownstreamWorkers) {
-    w.status = "pending";
-    w.error = null;
-    w.stagingConflicts = null;
-    w.verifyResult = null;
-    w.worktreeMerged = false;
-    w.worktreeDiscarded = false;
-    w.failedByUpstreamCascade = false;
-    w.waitingOnPeer = null;
-    w.inbox = [];
-    w.stagedUpstreamSnapshots = null;
-    if (w.worktreePath) {
-      staleWorktrees.push({
-        worktreePath: w.worktreePath,
-        branch: w.branch || getWorkerWorktreeBranch(live.swarmId, w.name),
-      });
-      invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
-    } else if (w.isolatedWorktree) {
-      invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
-    }
-  }
-
-  // Prepare retried workers (preserving `done` workers untouched)
-  for (const w of retriedWorkers) {
-    w.status = "pending";
-    w.error = null;
-    w.stagingConflicts = null;
-    w.verifyResult = null;
-    w.failedByUpstreamCascade = false;
-    w.waitingOnPeer = null;
-    const missingWorktree = w.isolatedWorktree && (!w.worktreePath || !fs.existsSync(w.worktreePath));
-    const staleUpstreams = hasStaleUpstreamWorktreeSnapshots(live, w);
-    if (missingWorktree || staleUpstreams) {
-      if (w.worktreePath) {
-        staleWorktrees.push({
-          worktreePath: w.worktreePath,
-          branch: w.branch || getWorkerWorktreeBranch(live.swarmId, w.name),
-        });
-      }
-      invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
-    }
-    if (w.actor !== null) {
-      if (w.actor.tracker) {
-        w.actor.tracker.verifyResult = null;
-      }
-      if (w.wakeups >= w.maxWakeups) {
-        w.maxWakeups = w.wakeups + 1;
-      }
-      w.inbox.push(...retryBoardEntries);
-    } else {
-      w.inbox = [];
-    }
-  }
-  if (staleWorktrees.length > 0) {
-    await cleanupSwarmWorktrees({
-      workspaceRoot: live.workspaceRoot,
-      worktrees: staleWorktrees,
-    }).catch(() => {});
-  }
-
+  // Reserve retry ownership synchronously before the first async yield so concurrent
+  // retryFailedWorkers calls are rejected immediately and stopMagpieSwarm can observe live.
+  live._retryInProgress = true;
   deleteRecentRecoverableRuntime(dataDir, safeId);
   recentTerminalSnapshots.delete(getTerminalCacheKey(dataDir, safeId));
   activeSwarms.set(safeId, live);
-  live.status = "running";
-  live.ownerPid = process.pid;
-  live.ownerStartedAt = new Date().toISOString();
-  live.finalWallTimeMs = null;
-  ensureCompletionDeferred(live);
 
-  for (const w of retriedWorkers) {
-    enqueueWorkerExecution(live, w, w.actor !== null ? "wakeup" : "initial");
+  try {
+    // Collect stale worktrees and workers needing invalidation BEFORE mutating worker state,
+    // actor/history, or board messages so a concurrent stop or cleanup failure leaves failed
+    // entries intact and retryable.
+    const staleWorktreeTargets = [];
+    const workersToInvalidate = new Set();
+
+    for (const w of resetDownstreamWorkers) {
+      if (w.worktreePath) {
+        staleWorktreeTargets.push({
+          worker: w,
+          worktreePath: w.worktreePath,
+          absPath: path.resolve(w.worktreePath),
+          branch: w.branch || getWorkerWorktreeBranch(live.swarmId, w.name),
+        });
+        workersToInvalidate.add(w);
+      } else if (w.isolatedWorktree) {
+        workersToInvalidate.add(w);
+      }
+    }
+
+    for (const w of retriedWorkers) {
+      const missingWorktree = w.isolatedWorktree && (!w.worktreePath || !fs.existsSync(w.worktreePath));
+      const staleUpstreams = hasStaleUpstreamWorktreeSnapshots(live, w);
+      if (missingWorktree || staleUpstreams) {
+        if (w.worktreePath) {
+          staleWorktreeTargets.push({
+            worker: w,
+            worktreePath: w.worktreePath,
+            absPath: path.resolve(w.worktreePath),
+            branch: w.branch || getWorkerWorktreeBranch(live.swarmId, w.name),
+          });
+        }
+        workersToInvalidate.add(w);
+      }
+    }
+
+    if (staleWorktreeTargets.length > 0) {
+      const cleanupResult = await cleanupFn({
+        workspaceRoot: live.workspaceRoot,
+        worktrees: staleWorktreeTargets.map((t) => ({
+          worktreePath: t.worktreePath,
+          branch: t.branch,
+        })),
+      });
+
+      // Revalidate runtime state immediately after async worktree cleanup resolves.
+      if (isSwarmStopped(live) || live._evicted) {
+        throw new Error(`Cannot retry stopped swarm "${safeId}".`);
+      }
+
+      const removedList = Array.isArray(cleanupResult?.removed) ? cleanupResult.removed : [];
+      const rawErrors = Array.isArray(cleanupResult?.errors) ? cleanupResult.errors : [];
+      const removedSet = new Set(
+        removedList.filter((p) => typeof p === "string" && p.trim()).map((p) => path.resolve(p)),
+      );
+      const cleanupErrors = rawErrors.filter((e) => e != null && String(e).trim()).map((e) => String(e).trim());
+
+      const confirmedRemovedTargets = [];
+      const failedTargets = [];
+      for (const target of staleWorktreeTargets) {
+        if (removedSet.has(target.absPath)) {
+          confirmedRemovedTargets.push(target);
+        } else {
+          failedTargets.push(target);
+        }
+      }
+
+      if (failedTargets.length > 0 && cleanupErrors.length === 0) {
+        for (const target of failedTargets) {
+          cleanupErrors.push(
+            `Failed to remove worktree ${target.worktreePath} (@${target.worker.name}): removal was not confirmed.`,
+          );
+        }
+      }
+
+      if (failedTargets.length > 0 || cleanupErrors.length > 0) {
+        // Only invalidate workers whose worktrees were actually removed on disk; keep
+        // failed entries' original worktreePath, actor, and history intact so they stay retryable.
+        for (const target of confirmedRemovedTargets) {
+          invalidateWorkerWorktreeRuntime(target.worker, { discarded: false, clearHistory: true });
+        }
+        if (confirmedRemovedTargets.length > 0) {
+          await schedulePersist(live);
+        }
+        throw new Error(
+          `Failed to clean up stale worktree(s) before retry for swarm "${safeId}": ${cleanupErrors.join(" | ")}`,
+        );
+      }
+    }
+
+    if (isSwarmStopped(live) || live._evicted) {
+      throw new Error(`Cannot retry stopped swarm "${safeId}".`);
+    }
+
+    const retriedMentions = retriedWorkers.map((w) => `@${w.name}`);
+    const retryBoardEntries = [];
+    const cleanNote = typeof options?.text === "string" ? options.text.trim() : "";
+    if (cleanNote) {
+      retryBoardEntries.push(
+        appendBoardMessage(live, {
+          from: "coordinator",
+          to: retriedMentions,
+          kind: "message",
+          text: cleanNote,
+        }),
+      );
+    }
+
+    const resetMentions = resetDownstreamWorkers.map((w) => `@${w.name}`);
+    const systemText =
+      resetMentions.length > 0
+        ? `Retrying failed worker(s): ${retriedMentions.join(", ")}. Reset downstream dependent(s) to pending: ${resetMentions.join(", ")}.`
+        : `Retrying failed worker(s): ${retriedMentions.join(", ")}.`;
+    retryBoardEntries.push(
+      appendBoardMessage(live, {
+        from: "system",
+        to: retriedMentions,
+        kind: "system",
+        text: systemText,
+      }),
+    );
+
+    // Reset cascade-failed downstream dependents back to `pending`
+    for (const w of resetDownstreamWorkers) {
+      w.status = "pending";
+      w.error = null;
+      w.stagingConflicts = null;
+      w.verifyResult = null;
+      w.worktreeMerged = false;
+      w.worktreeDiscarded = false;
+      w.failedByUpstreamCascade = false;
+      w.waitingOnPeer = null;
+      w.inbox = [];
+      w.stagedUpstreamSnapshots = null;
+      if (workersToInvalidate.has(w)) {
+        invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
+      }
+    }
+
+    // Prepare retried workers (preserving `done` workers untouched)
+    for (const w of retriedWorkers) {
+      w.status = "pending";
+      w.error = null;
+      w.stagingConflicts = null;
+      w.verifyResult = null;
+      w.failedByUpstreamCascade = false;
+      w.waitingOnPeer = null;
+      if (workersToInvalidate.has(w)) {
+        invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
+      }
+      if (w.actor !== null) {
+        if (w.actor.tracker) {
+          w.actor.tracker.verifyResult = null;
+        }
+        if (w.wakeups >= w.maxWakeups) {
+          w.maxWakeups = w.wakeups + 1;
+        }
+        w.inbox.push(...retryBoardEntries);
+      } else {
+        w.inbox = [];
+      }
+    }
+
+    activeSwarms.set(safeId, live);
+    live.status = "running";
+    live.ownerPid = process.pid;
+    live.ownerStartedAt = new Date().toISOString();
+    live.finalWallTimeMs = null;
+    ensureCompletionDeferred(live);
+
+    for (const w of retriedWorkers) {
+      enqueueWorkerExecution(live, w, w.actor !== null ? "wakeup" : "initial");
+    }
+    pumpScheduler(live);
+
+    await schedulePersist(live);
+    return buildSnapshot(live);
+  } finally {
+    live._retryInProgress = false;
+    if (!live._evicted && TERMINAL_SWARM_STATUSES.has(live.status)) {
+      if (!evictSettledTerminalRuntime(live)) {
+        await settleAndEvictTerminalRuntimeIfReady(live).catch(() => {});
+      }
+    }
   }
-  pumpScheduler(live);
-
-  await schedulePersist(live);
-  return buildSnapshot(live);
 }
 
 async function applyWorktreeCleanupOnStop({
@@ -4221,6 +4320,7 @@ export async function stopMagpieSwarm(swarmId, env = process.env, options = {}) 
     const wasAlreadyTerminal = live.status === "stopped" || live.status === "completed" || live.status === "failed";
     const hasIsolatedWorktree = (live.workers || []).some((w) => Boolean(w && (w.isolatedWorktree || w.worktreePath)));
     const preserveTerminalStatus =
+      !live._retryInProgress &&
       options?.cleanupWorktrees === true &&
       hasIsolatedWorktree &&
       (live.status === "completed" || live.status === "failed");
@@ -4367,7 +4467,7 @@ export async function stopAllActiveMagpieSwarms(options = {}) {
   await Promise.allSettled(
     runtimes.map(async (runtime) => {
       try {
-        if (runtime.status === "running") {
+        if (runtime.status === "running" || runtime._retryInProgress) {
           await stopMagpieSwarm(runtime.swarmId, runtime.env || process.env, {
             cleanupWorktrees,
             ...(drainTimeoutMs !== undefined ? { drainTimeoutMs } : {}),

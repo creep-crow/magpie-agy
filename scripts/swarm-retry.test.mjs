@@ -10,13 +10,15 @@ import { fileURLToPath } from "node:url";
 import { runCli } from "./cli.mjs";
 import { MagpieMcpServer } from "./mcp-server.mjs";
 import {
+  getActiveSwarmIds,
+  getMagpieSwarmLiveMeta,
   getMagpieSwarmSnapshot,
   postToMagpieSwarm,
   retryFailedWorkers,
   startMagpieSwarm,
   stopMagpieSwarm,
 } from "./swarm-engine.mjs";
-import { createWorkerWorktree } from "./worktree-manager.mjs";
+import { cleanupSwarmWorktrees, createWorkerWorktree } from "./worktree-manager.mjs";
 
 const TEST_MODEL_ID = "openai/mock-retry-model";
 
@@ -2087,5 +2089,399 @@ test("retryFailedWorkers skips staleness invalidation for workers with a custom 
     await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
     await fsp.rm(customWsDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+function createDeferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+async function setupStaleDownstreamSwarm(repoDir, dataDir, { downstreamNames = ["downstream_b"] } = {}) {
+  const worktreeCreateCounts = new Map();
+  const gateway = await createMockSwarmGateway(({ workerName, callNumber, res }) => {
+    if (workerName === "upstream_a") {
+      if (callNumber === 1) {
+        sendToolCalls(res, [{ name: "write_file", arguments: { path: "api.txt", content: "v1-buggy\n" } }]);
+        return;
+      }
+      if (callNumber === 2) {
+        return "Wrote v1-buggy to api.txt.";
+      }
+      if (callNumber === 3) {
+        sendToolCalls(res, [{ name: "write_file", arguments: { path: "api.txt", content: "v2-fixed\n" } }]);
+        return;
+      }
+      return "Updated api.txt to v2-fixed.";
+    }
+    if (downstreamNames.includes(workerName)) {
+      if (callNumber === 1) {
+        sendToolCalls(res, [
+          { name: "write_file", arguments: { path: `${workerName}-notes.txt`, content: `notes-${workerName}\n` } },
+        ]);
+        return;
+      }
+      return `Verified api.txt for @${workerName} (turn ${callNumber}).`;
+    }
+    return `Done @${workerName}`;
+  });
+  const env = { ...process.env, PLUGIN_DATA: dataDir };
+  const verifyApiV2 = `node -e "const fs = require('node:fs'); const txt = fs.readFileSync('api.txt', 'utf8').trim(); if (txt !== 'v2-fixed') { console.error('unexpected:', txt); process.exit(1); }"`;
+
+  const { swarmId, snapshot: snap1 } = await startMagpieSwarm(
+    {
+      title: "Stale Cleanup Error Handling Test",
+      model: TEST_MODEL_ID,
+      endpoint: "chat",
+      workspaceRoot: repoDir,
+      allowWrite: true,
+      allowShell: true,
+      isolatedWorktree: true,
+      background: false,
+      inheritWorkspaceRules: false,
+      configOverrides: { baseUrl: gateway.baseUrl, apiKey: "test-key" },
+      workers: [
+        { name: "upstream_a", role: "author", task: "Write api.txt.", isolatedWorktree: true },
+        ...downstreamNames.map((name) => ({
+          name,
+          role: "verifier",
+          dependsOn: ["upstream_a"],
+          task: `Write ${name}-notes.txt and verify api.txt.`,
+          isolatedWorktree: true,
+          verifyCommand: verifyApiV2,
+        })),
+      ],
+      _createWorkerWorktree: async (args) => {
+        worktreeCreateCounts.set(args.workerName, (worktreeCreateCounts.get(args.workerName) || 0) + 1);
+        return createWorkerWorktree(args);
+      },
+    },
+    env,
+  );
+
+  assert.equal(snap1.status, "failed");
+  for (const name of downstreamNames) {
+    const w = snap1.workers.find((item) => item.name === name);
+    assert.equal(w.status, "failed");
+    assert.ok(w.worktreePath, `Expected @${name} to have a worktreePath`);
+    assert.ok(w.filesModified.includes(`${name}-notes.txt`), `Expected @${name} to have recorded filesModified`);
+  }
+
+  // Wake upstream_a to advance its snapshotCommit, making all downstream workers stale
+  await postToMagpieSwarm(
+    swarmId,
+    { from: "coordinator", to: ["@upstream_a"], kind: "fix_request", text: "Fix api.txt to v2-fixed." },
+    env,
+  );
+  const staleSnap = await waitForSwarmStatus(swarmId, env, ["failed"]);
+  return { swarmId, env, gateway, worktreeCreateCounts, staleSnap };
+}
+
+test("retryFailedWorkers preserves stale worker path, history, and retryability when cleanup rejects", async () => {
+  const { repoDir, dataDir } = await initTempGitRepoForRetry("magpie-retry-cleanup-reject-");
+  const { swarmId, env, gateway, worktreeCreateCounts, staleSnap } = await setupStaleDownstreamSwarm(repoDir, dataDir);
+  const originalDownstream = staleSnap.workers.find((w) => w.name === "downstream_b");
+  const callsBeforeRetry = gateway.getCalls("downstream_b");
+
+  try {
+    await assert.rejects(
+      retryFailedWorkers(
+        swarmId,
+        {
+          workers: ["downstream_b"],
+          text: "Should abort on rejected cleanup",
+          _cleanupWorktrees: async () => {
+            throw new Error("Simulated rejected worktree cleanup EPERM");
+          },
+        },
+        env,
+      ),
+      /Simulated rejected worktree cleanup EPERM/,
+    );
+
+    assert.ok(!getActiveSwarmIds().includes(swarmId), "Failed cleanup must not leak swarm in activeSwarms");
+    assert.equal(
+      gateway.getCalls("downstream_b"),
+      callsBeforeRetry,
+      "Worker must not be dispatched when cleanup rejects",
+    );
+    assert.equal(worktreeCreateCounts.get("downstream_b"), 1, "Worktree must not be recreated when cleanup rejects");
+
+    const snapAfterReject = await getMagpieSwarmSnapshot(swarmId, env);
+    assert.equal(snapAfterReject.status, "failed");
+    assert.equal(snapAfterReject.canRetryLive, true, "Swarm must remain retryable after rejected cleanup");
+    assert.equal(
+      snapAfterReject.board.filter((m) => m.text.includes("Should abort on rejected cleanup")).length,
+      0,
+      "Rejected cleanup must not append orphan retry board messages",
+    );
+
+    const downstreamAfterReject = snapAfterReject.workers.find((w) => w.name === "downstream_b");
+    assert.equal(downstreamAfterReject.status, "failed");
+    assert.equal(downstreamAfterReject.worktreePath, originalDownstream.worktreePath);
+    assert.equal(downstreamAfterReject.branch, originalDownstream.branch);
+    assert.equal(downstreamAfterReject.baseCommit, originalDownstream.baseCommit);
+    assert.deepEqual(downstreamAfterReject.filesModified, originalDownstream.filesModified);
+    assert.equal(downstreamAfterReject.diffStat, originalDownstream.diffStat);
+    assert.equal(fs.existsSync(originalDownstream.worktreePath), true);
+
+    // Subsequent retry must still clean up the original stale worktree path and succeed
+    const cleanedPaths = [];
+    await retryFailedWorkers(
+      swarmId,
+      {
+        workers: ["downstream_b"],
+        _cleanupWorktrees: async (args) => {
+          cleanedPaths.push(...args.worktrees.map((w) => path.resolve(w.worktreePath)));
+          return cleanupSwarmWorktrees(args);
+        },
+      },
+      env,
+    );
+    const finalSnap = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+    assert.equal(finalSnap.status, "completed");
+    assert.deepEqual(cleanedPaths, [path.resolve(originalDownstream.worktreePath)]);
+    assert.equal(worktreeCreateCounts.get("downstream_b"), 2);
+  } finally {
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("retryFailedWorkers verifies resolved {removed, errors} and unconfirmed removals before invalidating or dispatching", async () => {
+  const { repoDir, dataDir } = await initTempGitRepoForRetry("magpie-retry-cleanup-resolved-err-");
+  const { swarmId, env, gateway, worktreeCreateCounts, staleSnap } = await setupStaleDownstreamSwarm(repoDir, dataDir);
+  const originalDownstream = staleSnap.workers.find((w) => w.name === "downstream_b");
+  const callsBeforeRetry = gateway.getCalls("downstream_b");
+
+  try {
+    // 1. Resolved { removed: [], errors: [...] } must fail retry without invalidating or dispatching
+    await assert.rejects(
+      retryFailedWorkers(
+        swarmId,
+        {
+          workers: ["downstream_b"],
+          text: "Should abort on resolved errors",
+          _cleanupWorktrees: async () => ({
+            removed: [],
+            errors: ["Simulated resolved worktree cleanup EPERM"],
+          }),
+        },
+        env,
+      ),
+      /Simulated resolved worktree cleanup EPERM/,
+    );
+
+    assert.ok(!getActiveSwarmIds().includes(swarmId), "Failed cleanup must not leak swarm in activeSwarms");
+    assert.equal(
+      gateway.getCalls("downstream_b"),
+      callsBeforeRetry,
+      "Worker must not be dispatched on returned errors",
+    );
+    assert.equal(worktreeCreateCounts.get("downstream_b"), 1);
+
+    const snapAfterResolvedErr = await getMagpieSwarmSnapshot(swarmId, env);
+    assert.equal(snapAfterResolvedErr.status, "failed");
+    assert.equal(snapAfterResolvedErr.canRetryLive, true);
+    assert.equal(
+      snapAfterResolvedErr.board.filter((m) => m.text.includes("Should abort on resolved errors")).length,
+      0,
+    );
+    const downstreamAfterErr = snapAfterResolvedErr.workers.find((w) => w.name === "downstream_b");
+    assert.equal(downstreamAfterErr.status, "failed");
+    assert.equal(downstreamAfterErr.worktreePath, originalDownstream.worktreePath);
+    assert.deepEqual(downstreamAfterErr.filesModified, originalDownstream.filesModified);
+    assert.equal(downstreamAfterErr.diffStat, originalDownstream.diffStat);
+
+    // 2. Resolved { removed: [], errors: [] } (removal not confirmed) must also fail and keep worker intact
+    await assert.rejects(
+      retryFailedWorkers(
+        swarmId,
+        {
+          workers: ["downstream_b"],
+          text: "Should abort on unconfirmed removal",
+          _cleanupWorktrees: async () => ({ removed: [], errors: [] }),
+        },
+        env,
+      ),
+      /removal was not confirmed/i,
+    );
+
+    assert.equal(gateway.getCalls("downstream_b"), callsBeforeRetry);
+    const snapAfterUnconfirmed = await getMagpieSwarmSnapshot(swarmId, env);
+    assert.equal(snapAfterUnconfirmed.status, "failed");
+    assert.equal(snapAfterUnconfirmed.canRetryLive, true);
+    assert.equal(
+      snapAfterUnconfirmed.workers.find((w) => w.name === "downstream_b").worktreePath,
+      originalDownstream.worktreePath,
+    );
+
+    // 3. Subsequent retry with real cleanup succeeds cleanly
+    await retryFailedWorkers(swarmId, { workers: ["downstream_b"] }, env);
+    const finalSnap = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+    assert.equal(finalSnap.status, "completed");
+    assert.equal(worktreeCreateCounts.get("downstream_b"), 2);
+  } finally {
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("retryFailedWorkers prevents dispatch on partial stale worktree cleanup failure and keeps failed entry retryable", async () => {
+  const { repoDir, dataDir } = await initTempGitRepoForRetry("magpie-retry-cleanup-partial-");
+  const { swarmId, env, gateway, worktreeCreateCounts, staleSnap } = await setupStaleDownstreamSwarm(repoDir, dataDir, {
+    downstreamNames: ["downstream_b", "downstream_c"],
+  });
+  const origB = staleSnap.workers.find((w) => w.name === "downstream_b");
+  const origC = staleSnap.workers.find((w) => w.name === "downstream_c");
+  const callsBBefore = gateway.getCalls("downstream_b");
+  const callsCBefore = gateway.getCalls("downstream_c");
+
+  try {
+    // Partial failure: actually delete downstream_b's worktree, fail on downstream_c
+    await assert.rejects(
+      retryFailedWorkers(
+        swarmId,
+        {
+          workers: ["downstream_b", "downstream_c"],
+          text: "Partial cleanup attempt",
+          _cleanupWorktrees: async ({ workspaceRoot, worktrees }) => {
+            const bTarget = worktrees.find((wt) => path.resolve(wt.worktreePath) === path.resolve(origB.worktreePath));
+            assert.ok(bTarget, "Expected downstream_b worktree in cleanup batch");
+            const partialResult = await cleanupSwarmWorktrees({ workspaceRoot, worktrees: [bTarget] });
+            return {
+              removed: partialResult.removed,
+              errors: [...partialResult.errors, `Simulated partial EPERM for ${origC.worktreePath}`],
+            };
+          },
+        },
+        env,
+      ),
+      /Simulated partial EPERM/,
+    );
+
+    // Neither worker may be dispatched on partial failure
+    assert.ok(!getActiveSwarmIds().includes(swarmId));
+    assert.equal(
+      gateway.getCalls("downstream_b"),
+      callsBBefore,
+      "downstream_b must not be dispatched on partial failure",
+    );
+    assert.equal(
+      gateway.getCalls("downstream_c"),
+      callsCBefore,
+      "downstream_c must not be dispatched on partial failure",
+    );
+    assert.equal(worktreeCreateCounts.get("downstream_b"), 1);
+    assert.equal(worktreeCreateCounts.get("downstream_c"), 1);
+
+    const snapAfterPartial = await getMagpieSwarmSnapshot(swarmId, env);
+    assert.equal(snapAfterPartial.status, "failed");
+    assert.equal(snapAfterPartial.canRetryLive, true);
+    assert.equal(
+      snapAfterPartial.board.filter((m) => m.text.includes("Partial cleanup attempt")).length,
+      0,
+      "Partial failure must not append orphan retry board messages",
+    );
+
+    // downstream_b was actually removed on disk -> worktreePath cleared, status remains failed
+    const bAfterPartial = snapAfterPartial.workers.find((w) => w.name === "downstream_b");
+    assert.equal(bAfterPartial.status, "failed");
+    assert.equal(bAfterPartial.worktreePath, null);
+
+    // downstream_c failed removal -> original path and history preserved so it stays retryable
+    const cAfterPartial = snapAfterPartial.workers.find((w) => w.name === "downstream_c");
+    assert.equal(cAfterPartial.status, "failed");
+    assert.equal(cAfterPartial.worktreePath, origC.worktreePath);
+    assert.deepEqual(cAfterPartial.filesModified, origC.filesModified);
+    assert.equal(cAfterPartial.diffStat, origC.diffStat);
+    assert.equal(fs.existsSync(origC.worktreePath), true);
+
+    // Subsequent retry cleans up only downstream_c's preserved worktree and rebuilds both
+    const secondCleanupPaths = [];
+    await retryFailedWorkers(
+      swarmId,
+      {
+        workers: ["downstream_b", "downstream_c"],
+        _cleanupWorktrees: async (args) => {
+          secondCleanupPaths.push(...args.worktrees.map((w) => path.resolve(w.worktreePath)));
+          return cleanupSwarmWorktrees(args);
+        },
+      },
+      env,
+    );
+    const finalSnap = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+    assert.equal(finalSnap.status, "completed");
+    assert.deepEqual(secondCleanupPaths, [path.resolve(origC.worktreePath)]);
+    assert.equal(worktreeCreateCounts.get("downstream_b"), 2);
+    assert.equal(worktreeCreateCounts.get("downstream_c"), 2);
+  } finally {
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("retryFailedWorkers reserves retry synchronously during stale worktree cleanup and respects concurrent stop", async () => {
+  const { repoDir, dataDir } = await initTempGitRepoForRetry("magpie-retry-stale-reserve-");
+  const { swarmId, env, gateway, worktreeCreateCounts } = await setupStaleDownstreamSwarm(repoDir, dataDir);
+  const cleanupEntered = createDeferred();
+  const releaseCleanup = createDeferred();
+  let cleanupCalls = 0;
+
+  try {
+    const retry1Promise = retryFailedWorkers(
+      swarmId,
+      {
+        workers: ["downstream_b"],
+        text: "Primary stale retry",
+        _cleanupWorktrees: async (args) => {
+          cleanupCalls += 1;
+          cleanupEntered.resolve();
+          await releaseCleanup.promise;
+          return cleanupSwarmWorktrees(args);
+        },
+      },
+      env,
+    );
+
+    await cleanupEntered.promise;
+    assert.equal(cleanupCalls, 1);
+
+    // Live meta must report canRetryLive: false while retry cleanup is in progress
+    assert.equal(getMagpieSwarmLiveMeta(swarmId, env)?.canRetryLive, false);
+
+    // Concurrent duplicate retry must reject synchronously without invoking cleanup
+    await assert.rejects(
+      retryFailedWorkers(swarmId, { workers: ["downstream_b"], text: "Duplicate stale retry" }, env),
+      /already has a retry in progress/i,
+    );
+    assert.equal(cleanupCalls, 1);
+
+    // Concurrent stop during cleanup must win and prevent retry from dispatching
+    const stopSnap = await stopMagpieSwarm(swarmId, env, { cleanupWorktrees: true });
+    assert.equal(stopSnap.status, "stopped");
+    assert.ok(!getActiveSwarmIds().includes(swarmId));
+
+    releaseCleanup.resolve();
+    await assert.rejects(retry1Promise, /Cannot retry stopped swarm/i);
+
+    assert.ok(!getActiveSwarmIds().includes(swarmId));
+    assert.equal(worktreeCreateCounts.get("downstream_b"), 1, "Stopped swarm must not recreate worktree");
+    const diskSnap = await getMagpieSwarmSnapshot(swarmId, env);
+    assert.equal(diskSnap.status, "stopped");
+    assert.equal(diskSnap.board.filter((m) => m.text.includes("Primary stale retry")).length, 0);
+  } finally {
+    releaseCleanup.resolve();
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
   }
 });

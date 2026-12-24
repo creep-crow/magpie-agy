@@ -11,6 +11,7 @@ import {
 } from "./agent-loop.mjs";
 import { mapWithConcurrency } from "./concurrency.mjs";
 import { resolveDataDir, resolveRuntimeConfig } from "./config.mjs";
+import { withJsonFileLock } from "./json-store.mjs";
 import { fetchMagpieModels, resolveModelSelection } from "./magpie-client.mjs";
 import { createMetadataIndex, writeJsonAtomic } from "./metadata-index.mjs";
 import { assertOptionalCommandList, assertVerifyCommandAllowed, resolveShellPolicy } from "./shell-policy.mjs";
@@ -57,6 +58,9 @@ const recentRecoverableRuntimes = new Map();
 
 // Per-file in-flight deduplication for dead-owner disk reconciliation
 const reconcileInFlight = new Map();
+
+// Per-swarm in-flight serialization for worktree merges
+const worktreeMergeInFlight = new Map();
 
 /**
  * Checks whether an OS process with the given PID is still alive using standard
@@ -1939,7 +1943,7 @@ async function runFinalizeSwarmIfIdlePass(runtime) {
     const mergeWorktreesFn =
       typeof runtime._performWorktreeMerge === "function" ? runtime._performWorktreeMerge : performWorktreeMerge;
     try {
-      await mergeWorktreesFn(runtime);
+      await mergeWorktreesFn(runtime, runtime.env);
     } catch (err) {
       runtime.worktreeMergeSummary = {
         ok: false,
@@ -2941,6 +2945,11 @@ function getMergedWorkerNameSet(runtimeOrSnapshot) {
 
 function assertSwarmNotRunningForWorktreeMutation(target, safeId, actionLabel) {
   if (!target || typeof target !== "object") return;
+  if (target._retryInProgress) {
+    throw new Error(
+      `Cannot ${actionLabel} worktrees while swarm "${safeId}" has a retry in progress. Stop the swarm first.`,
+    );
+  }
   if (target.status === "running") {
     const ownerPid = target.ownerPid;
     const foreignAlive =
@@ -2996,7 +3005,91 @@ function findUnmergedAncestorConflicts(allWorkers, selectedNameSet, mergedNameSe
   return conflicts;
 }
 
+function getSwarmWorktreeMergeLockPath(swarmFilePath) {
+  return `${swarmFilePath}.worktree-merge`;
+}
+
+function getWorktreeMergeSelectionKey(requestedNames) {
+  if (!Array.isArray(requestedNames) || requestedNames.length === 0) {
+    return "*";
+  }
+  return [...requestedNames].sort((a, b) => a.localeCompare(b)).join("\0");
+}
+
+function cloneMergeResult(result) {
+  if (!result || typeof result !== "object") return result;
+  return {
+    ...result,
+    mergedWorkers: Array.isArray(result.mergedWorkers) ? [...result.mergedWorkers] : [],
+    conflicts: Array.isArray(result.conflicts)
+      ? result.conflicts.map((c) => ({
+          ...c,
+          ...(Array.isArray(c?.workers) ? { workers: [...c.workers] } : {}),
+          ...(Array.isArray(c?.missingDependencies) ? { missingDependencies: [...c.missingDependencies] } : {}),
+        }))
+      : [],
+    filesApplied: Array.isArray(result.filesApplied) ? [...result.filesApplied] : [],
+    skippedWorkers: cloneSkippedWorkers(result.skippedWorkers),
+  };
+}
+
+async function runSerializedWorktreeMerge({ dataDir, swarmId, swarmFilePath, workersKey, execute }) {
+  const mergeKey = getTerminalCacheKey(dataDir, swarmId);
+
+  while (true) {
+    const existing = worktreeMergeInFlight.get(mergeKey);
+    if (existing) {
+      if (existing.workersKey === workersKey) {
+        const res = await existing.promise;
+        return {
+          mergeResult: cloneMergeResult(res.mergeResult),
+          snapshot: res.snapshot ?? null,
+          coalesced: true,
+        };
+      }
+      await existing.promise.catch(() => {});
+      continue;
+    }
+
+    const entry = { workersKey, promise: null };
+    const lockTarget = getSwarmWorktreeMergeLockPath(swarmFilePath);
+    entry.promise = withJsonFileLock(lockTarget, execute).finally(() => {
+      if (worktreeMergeInFlight.get(mergeKey) === entry) {
+        worktreeMergeInFlight.delete(mergeKey);
+      }
+    });
+    worktreeMergeInFlight.set(mergeKey, entry);
+
+    const res = await entry.promise;
+    return {
+      mergeResult: cloneMergeResult(res.mergeResult),
+      snapshot: res.snapshot ?? null,
+      coalesced: false,
+    };
+  }
+}
+
 async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, options = {}) {
+  const safeId = sanitizeSwarmId(runtimeOrSnapshot?.swarmId);
+  const dataDir = runtimeOrSnapshot?.dataDir || resolveDataDir(env);
+  const swarmFilePath = runtimeOrSnapshot?.filePath || getSwarmFilePath(safeId, env);
+  const requestedNames = normalizeWorkerNameFilter(options?.workers);
+  const workersKey = getWorktreeMergeSelectionKey(requestedNames);
+
+  const { mergeResult } = await runSerializedWorktreeMerge({
+    dataDir,
+    swarmId: safeId,
+    swarmFilePath,
+    workersKey,
+    execute: async () => {
+      const result = await performWorktreeMergeUnlocked(runtimeOrSnapshot, env, options);
+      return { mergeResult: result };
+    },
+  });
+  return mergeResult;
+}
+
+async function performWorktreeMergeUnlocked(runtimeOrSnapshot, env = process.env, options = {}) {
   const isLive = Boolean(runtimeOrSnapshot?.workerMap);
   const workspaceRoot = runtimeOrSnapshot.workspaceRoot;
   const allWorkers = Array.isArray(runtimeOrSnapshot.workers) ? runtimeOrSnapshot.workers : [];
@@ -4747,12 +4840,26 @@ export async function previewMagpieSwarmWorktrees(swarmId, env = process.env, op
 export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env, options = {}) {
   const safeId = sanitizeSwarmId(swarmId);
   const dataDir = resolveDataDir(env);
+  const requestedNames = normalizeWorkerNameFilter(options?.workers);
+  const workersKey = getWorktreeMergeSelectionKey(requestedNames);
   const active = activeSwarms.get(safeId);
   const live = active && active.dataDir === dataDir ? active : getRecentRecoverableRuntime(dataDir, safeId);
 
   if (live) {
     assertSwarmNotRunningForWorktreeMutation(live, safeId, "merge");
-    const mergeResult = await performWorktreeMerge(live, env, options);
+    const liveDataDir = live.dataDir || dataDir;
+    const liveSwarmFilePath = live.filePath || getSwarmFilePath(safeId, env);
+    const { mergeResult } = await runSerializedWorktreeMerge({
+      dataDir: liveDataDir,
+      swarmId: safeId,
+      swarmFilePath: liveSwarmFilePath,
+      workersKey,
+      execute: async () => {
+        assertSwarmNotRunningForWorktreeMutation(live, safeId, "merge");
+        const result = await performWorktreeMergeUnlocked(live, env, options);
+        return { mergeResult: result };
+      },
+    });
     const snap = buildSnapshot(live);
     if (live.status !== "running") {
       updateRecentTerminalSnapshotIfCached(dataDir, snap);
@@ -4763,14 +4870,49 @@ export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env, opti
     };
   }
 
-  const diskSnap = await readSnapshotFromDisk(safeId, env);
-  if (!diskSnap) {
+  const initialDiskSnap = await readSnapshotFromDisk(safeId, env);
+  if (!initialDiskSnap) {
     throw new Error(`Swarm "${safeId}" not found.`);
   }
-  assertSwarmNotRunningForWorktreeMutation(diskSnap, safeId, "merge");
-  const mergeResult = await performWorktreeMerge(diskSnap, env, options);
+  assertSwarmNotRunningForWorktreeMutation(initialDiskSnap, safeId, "merge");
+
+  const swarmFilePath = getSwarmFilePath(safeId, env);
+  const {
+    mergeResult,
+    snapshot: lockedSnap,
+    coalesced,
+  } = await runSerializedWorktreeMerge({
+    dataDir,
+    swarmId: safeId,
+    swarmFilePath,
+    workersKey,
+    execute: async () => {
+      const currentActive = activeSwarms.get(safeId);
+      const currentLive =
+        currentActive && currentActive.dataDir === dataDir
+          ? currentActive
+          : getRecentRecoverableRuntime(dataDir, safeId);
+      if (currentLive) {
+        assertSwarmNotRunningForWorktreeMutation(currentLive, safeId, "merge");
+      }
+      const freshDiskSnap = await readSnapshotFromDisk(safeId, env);
+      if (!freshDiskSnap) {
+        throw new Error(`Swarm "${safeId}" not found.`);
+      }
+      assertSwarmNotRunningForWorktreeMutation(freshDiskSnap, safeId, "merge");
+      const result = await performWorktreeMergeUnlocked(freshDiskSnap, env, options);
+      return {
+        mergeResult: result,
+        snapshot: freshDiskSnap,
+      };
+    },
+  });
+
+  const postMergeSnap = coalesced
+    ? (await readSnapshotFromDisk(safeId, env)) || structuredClone(lockedSnap || initialDiskSnap)
+    : lockedSnap || (await readSnapshotFromDisk(safeId, env)) || initialDiskSnap;
   return {
-    snapshot: diskSnap,
+    snapshot: postMergeSnap,
     mergeResult,
   };
 }

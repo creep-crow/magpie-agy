@@ -159,10 +159,24 @@ function hasLiveRecoverableRuntime(dataDir, swarmId) {
 function isRuntimeRetryableLive(dataDir, swarmId) {
   const active = activeSwarms.get(swarmId);
   if (active && active.dataDir === dataDir) {
-    return active.status === "failed" && !active._evicted && !isSwarmStopped(active) && !active.partialMergeFinalized;
+    return (
+      active.status === "failed" &&
+      !active._evicted &&
+      !active._retryInProgress &&
+      !active._mergeInProgress &&
+      !active.partialMergeFinalized &&
+      !isSwarmStopped(active)
+    );
   }
   const recent = peekRecentRecoverableRuntime(dataDir, swarmId);
-  return Boolean(recent && recent.status === "failed" && !isSwarmStopped(recent) && !recent.partialMergeFinalized);
+  return Boolean(
+    recent &&
+      recent.status === "failed" &&
+      !recent._retryInProgress &&
+      !recent._mergeInProgress &&
+      !recent.partialMergeFinalized &&
+      !isSwarmStopped(recent),
+  );
 }
 
 // ---------------------------------------------------------------------------
@@ -739,6 +753,7 @@ function clearRecentRecoverableRuntimes() {
 function evictSettledTerminalRuntime(runtime, prebuiltSnap = null) {
   if (!runtime || runtime._evicted || !TERMINAL_SWARM_STATUSES.has(runtime.status)) return false;
   if ((runtime._stopInProgressCount || 0) > 0) return false;
+  if ((runtime._retryInProgress || runtime._mergeInProgress) && runtime.status !== "stopped") return false;
   if (runtime._persistDirty || runtime._persistInFlight) return false;
   if ((runtime.activeWorkerPromises?.size || 0) > 0 || runtime.runningCount > 0) return false;
   if ((runtime.workers || []).some((w) => w.isRunningTurn)) return false;
@@ -759,12 +774,14 @@ function evictSettledTerminalRuntime(runtime, prebuiltSnap = null) {
 
 async function settleAndEvictTerminalRuntimeIfReady(runtime) {
   if (!runtime || runtime._evicted || (runtime._stopInProgressCount || 0) > 0) return false;
+  if ((runtime._retryInProgress || runtime._mergeInProgress) && runtime.status !== "stopped") return false;
   if (!TERMINAL_SWARM_STATUSES.has(runtime.status)) return false;
   if ((runtime.activeWorkerPromises?.size || 0) > 0 || runtime.runningCount > 0) return false;
   if ((runtime.workers || []).some((w) => w.isRunningTurn)) return false;
 
   while (runtime._persistInFlight || runtime._persistDirty) {
     if (runtime._evicted || (runtime._stopInProgressCount || 0) > 0) return false;
+    if ((runtime._retryInProgress || runtime._mergeInProgress) && runtime.status !== "stopped") return false;
     if (runtime._persistInFlight) {
       await runtime._persistInFlight;
     } else if (runtime._persistDirty) {
@@ -1222,7 +1239,12 @@ function buildSnapshot(runtime) {
     title: runtime.title,
     status: runtime.status,
     canRetryLive:
-      runtime.status === "failed" && !runtime._evicted && !isSwarmStopped(runtime) && !runtime.partialMergeFinalized,
+      runtime.status === "failed" &&
+      !runtime._evicted &&
+      !runtime._retryInProgress &&
+      !runtime._mergeInProgress &&
+      !runtime.partialMergeFinalized &&
+      !isSwarmStopped(runtime),
     revision: Number.isInteger(runtime.revision) ? runtime.revision : 1,
     ownerPid: isRunning ? (runtime.ownerPid ?? process.pid) : null,
     ownerStartedAt: isRunning ? (runtime.ownerStartedAt ?? runtime.createdAt) : null,
@@ -2266,6 +2288,34 @@ function collectIsolatedUpstreamWorkers(runtime, worker) {
   return upstreams;
 }
 
+function hasStaleUpstreamWorktreeSnapshots(runtime, worker) {
+  if (!worker) return false;
+  const canStageFromSwarmRepo = !worker.customWorkspaceRoot || worker.customWorkspaceRoot === runtime.workspaceRoot;
+  if (!canStageFromSwarmRepo) {
+    return false;
+  }
+  const currentUpstreams = collectIsolatedUpstreamWorkers(runtime, worker);
+  const staged = worker.stagedUpstreamSnapshots;
+  if (currentUpstreams.length === 0) {
+    return Boolean(staged && typeof staged === "object" && Object.keys(staged).length > 0);
+  }
+  if (!staged || typeof staged !== "object") {
+    return true;
+  }
+  if (Object.keys(staged).length !== currentUpstreams.length) {
+    return true;
+  }
+  for (const upstream of currentUpstreams) {
+    if (!Object.hasOwn(staged, upstream.name)) {
+      return true;
+    }
+    if (!upstream.snapshotCommit || staged[upstream.name] !== upstream.snapshotCommit) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function getDeferredCleanupErrorPrefix(workerName) {
   return `Worker @${workerName} is still active after stop drain timeout`;
 }
@@ -2391,6 +2441,7 @@ function invalidateWorkerWorktreeRuntime(w, { discarded = false, clearHistory = 
   w.baseCommit = null;
   w.mainBaseCommit = null;
   w.snapshotCommit = null;
+  w.stagedUpstreamSnapshots = null;
   if ("actor" in w) {
     w.actor = null;
   }
@@ -2504,6 +2555,9 @@ async function executeWorkerJob(runtime, worker, reason) {
           worker.baseCommit = wt.baseCommit;
           worker.mainBaseCommit = wt.mainBaseCommit || wt.baseCommit;
           worker.snapshotCommit = wt.baseCommit;
+          worker.stagedUpstreamSnapshots = Object.fromEntries(
+            upstreamWorktrees.map((u) => [u.name, u.snapshotCommit || null]),
+          );
           worker.worktreeDiscarded = false;
           worker.worktreeMerged = false;
           if (Array.isArray(runtime.mergedWorktreeWorkers)) {
@@ -2967,6 +3021,12 @@ function getMergedWorkerNameSet(runtimeOrSnapshot) {
 
 function assertSwarmNotRunningForWorktreeMutation(target, safeId, actionLabel) {
   if (!target || typeof target !== "object") return;
+  if (target._retryInProgress) {
+    throw new Error(`Cannot ${actionLabel} worktrees while swarm "${safeId}" has a retry in progress.`);
+  }
+  if (target._mergeInProgress) {
+    throw new Error(`Cannot ${actionLabel} worktrees while swarm "${safeId}" has a worktree merge in progress.`);
+  }
   if (target.status === "running") {
     const ownerPid = target.ownerPid;
     const foreignAlive =
@@ -3184,8 +3244,12 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, option
   }
 
   const effectiveDeps = resolveTransitiveDependsOn(allWorkers, existingNameSet);
+  const mergeWorktreesFn =
+    typeof options?._mergeWorktrees === "function" ? options._mergeWorktrees : mergeSwarmWorktrees;
+  const cleanupWorktreesFn =
+    typeof options?._cleanupWorktrees === "function" ? options._cleanupWorktrees : cleanupSwarmWorktrees;
 
-  const rawMergeResult = await mergeSwarmWorktrees({
+  const rawMergeResult = await mergeWorktreesFn({
     workspaceRoot,
     workers: existingWorktrees.map((w) => ({
       name: w.name,
@@ -3218,7 +3282,7 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, option
   }));
 
   if (toCleanup.length > 0) {
-    const cleanupResult = await cleanupSwarmWorktrees({ workspaceRoot, worktrees: toCleanup });
+    const cleanupResult = await cleanupWorktreesFn({ workspaceRoot, worktrees: toCleanup });
     const removedSet = new Set(
       (Array.isArray(cleanupResult?.removed) ? cleanupResult.removed : [])
         .filter((p) => typeof p === "string" && p.trim())
@@ -3514,6 +3578,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       baseCommit: null,
       mainBaseCommit: null,
       snapshotCommit: null,
+      stagedUpstreamSnapshots: null,
       stagingConflicts: null,
       verifyCommand,
       maxSteps: Math.max(1, Math.min(50, Number(spec?.maxSteps ?? params.maxSteps) || 16)),
@@ -3639,6 +3704,8 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
     stopCleanupFn: null,
     _stopDrainTimedOut: false,
     _stopInProgressCount: 0,
+    _retryInProgress: false,
+    _mergeInProgress: false,
     _finalizeInFlight: false,
     _finalizeRetryRequested: false,
     _createWorkerWorktree: typeof params._createWorkerWorktree === "function" ? params._createWorkerWorktree : null,
@@ -3732,7 +3799,13 @@ function resolveInMemorySwarmSource(swarmId, env = process.env) {
     return {
       source: live,
       board: Array.isArray(live.board) ? live.board : [],
-      canRetryLive: live.status === "failed" && !live._evicted && !isSwarmStopped(live) && !live.partialMergeFinalized,
+      canRetryLive:
+        live.status === "failed" &&
+        !live._evicted &&
+        !live._retryInProgress &&
+        !live._mergeInProgress &&
+        !live.partialMergeFinalized &&
+        !isSwarmStopped(live),
       wallTimeMs,
     };
   }
@@ -4051,23 +4124,14 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
   const active = activeSwarms.get(safeId);
   const live = active && active.dataDir === dataDir ? active : getRecentRecoverableRuntime(dataDir, safeId);
 
-  // Honor persisted partialMergeFinalized marker on disk before either local or remote retry.
-  const persistedSnap = await readSnapshotFromDisk(safeId, env);
-  if (persistedSnap?.partialMergeFinalized === true) {
-    if (live) {
-      live.partialMergeFinalized = true;
-      const cachedSnap = getRecentTerminalSnapshot(dataDir, safeId);
-      if (cachedSnap) {
-        cachedSnap.partialMergeFinalized = true;
-        cachedSnap.canRetryLive = false;
-      }
-    }
-    throw new Error(
-      `Cannot retry swarm "${safeId}" because a finalized partial merge already merged and cleaned up upstream worktrees.`,
-    );
-  }
-
   if (!live) {
+    // Honor persisted partialMergeFinalized marker on disk before remote or disk-only retry.
+    const persistedSnap = await readSnapshotFromDisk(safeId, env);
+    if (persistedSnap?.partialMergeFinalized === true) {
+      throw new Error(
+        `Cannot retry swarm "${safeId}" because a finalized partial merge already merged and cleaned up upstream worktrees.`,
+      );
+    }
     if (!options?._localOnly) {
       const remote = await tryRemoteRetryFailedWorkers(dataDir, safeId, options);
       if (remote.handled) {
@@ -4077,7 +4141,7 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
         return remote.snapshot;
       }
     }
-    const diskSnap = await readSnapshotFromDisk(safeId, env);
+    const diskSnap = persistedSnap || (await readSnapshotFromDisk(safeId, env));
     if (diskSnap) {
       if (diskSnap.status === "stopped") {
         throw new Error(`Cannot retry stopped swarm "${safeId}".`);
@@ -4102,6 +4166,14 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
     throw new Error(
       `Cannot retry swarm "${safeId}" because a finalized partial merge already merged and cleaned up upstream worktrees.`,
     );
+  }
+
+  if (live._retryInProgress) {
+    throw new Error(`Swarm "${safeId}" already has a retry in progress.`);
+  }
+
+  if (live._mergeInProgress) {
+    throw new Error(`Cannot retry swarm "${safeId}" while a worktree merge is in progress.`);
   }
 
   if (live.status !== "failed") {
@@ -4203,103 +4275,229 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
     throw new Error(`No failed workers in swarm "${safeId}" have satisfied upstream dependencies ready to retry.`);
   }
 
-  const retriedMentions = retriedWorkers.map((w) => `@${w.name}`);
-  const retryBoardEntries = [];
-  const cleanNote = typeof options?.text === "string" ? options.text.trim() : "";
-  if (cleanNote) {
-    retryBoardEntries.push(
-      appendBoardMessage(live, {
-        from: "coordinator",
-        to: retriedMentions,
-        kind: "message",
-        text: cleanNote,
-      }),
-    );
-  }
+  const cleanupFn =
+    typeof options?._cleanupWorktrees === "function" ? options._cleanupWorktrees : cleanupSwarmWorktrees;
 
-  const resetMentions = resetDownstreamWorkers.map((w) => `@${w.name}`);
-  const systemText =
-    resetMentions.length > 0
-      ? `Retrying failed worker(s): ${retriedMentions.join(", ")}. Reset downstream dependent(s) to pending: ${resetMentions.join(", ")}.`
-      : `Retrying failed worker(s): ${retriedMentions.join(", ")}.`;
-  retryBoardEntries.push(
-    appendBoardMessage(live, {
-      from: "system",
-      to: retriedMentions,
-      kind: "system",
-      text: systemText,
-    }),
-  );
-
-  // Reset cascade-failed downstream dependents back to `pending`
-  const staleDownstreamWorktrees = [];
-  for (const w of resetDownstreamWorkers) {
-    w.status = "pending";
-    w.error = null;
-    w.stagingConflicts = null;
-    w.verifyResult = null;
-    w.worktreeMerged = false;
-    w.worktreeDiscarded = false;
-    w.failedByUpstreamCascade = false;
-    w.waitingOnPeer = null;
-    w.inbox = [];
-    if (w.worktreePath) {
-      staleDownstreamWorktrees.push({
-        worktreePath: w.worktreePath,
-        branch: w.branch || getWorkerWorktreeBranch(live.swarmId, w.name),
-      });
-      invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
-    } else if (w.isolatedWorktree) {
-      invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
-    }
-  }
-  if (staleDownstreamWorktrees.length > 0) {
-    await cleanupSwarmWorktrees({
-      workspaceRoot: live.workspaceRoot,
-      worktrees: staleDownstreamWorktrees,
-    }).catch(() => {});
-  }
-
-  // Prepare retried workers (preserving `done` workers untouched)
-  for (const w of retriedWorkers) {
-    w.status = "pending";
-    w.error = null;
-    w.stagingConflicts = null;
-    w.verifyResult = null;
-    w.failedByUpstreamCascade = false;
-    w.waitingOnPeer = null;
-    if (w.isolatedWorktree && (!w.worktreePath || !fs.existsSync(w.worktreePath))) {
-      invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
-    }
-    if (w.actor !== null) {
-      if (w.actor.tracker) {
-        w.actor.tracker.verifyResult = null;
-      }
-      if (w.wakeups >= w.maxWakeups) {
-        w.maxWakeups = w.wakeups + 1;
-      }
-      w.inbox.push(...retryBoardEntries);
-    } else {
-      w.inbox = [];
-    }
-  }
-
+  // Reserve retry ownership synchronously before the first async yield so concurrent
+  // retryFailedWorkers / mergeMagpieSwarmWorktrees calls are rejected immediately,
+  // canRetryLive flips to false synchronously, and stopMagpieSwarm can observe live.
+  live._retryInProgress = true;
   deleteRecentRecoverableRuntime(dataDir, safeId);
   recentTerminalSnapshots.delete(getTerminalCacheKey(dataDir, safeId));
   activeSwarms.set(safeId, live);
-  live.status = "running";
-  live.ownerPid = process.pid;
-  live.ownerStartedAt = new Date().toISOString();
-  live.finalWallTimeMs = null;
-  ensureCompletionDeferred(live);
 
-  for (const w of retriedWorkers) {
-    enqueueWorkerExecution(live, w, w.actor !== null ? "wakeup" : "initial");
+  try {
+    // Honor persisted partialMergeFinalized marker on disk after synchronous reservation
+    // so canRetryLive is already false immediately and concurrent retry/merge calls cannot race.
+    const persistedSnap = await readSnapshotFromDisk(safeId, env);
+    if (persistedSnap?.partialMergeFinalized === true || live.partialMergeFinalized) {
+      live.partialMergeFinalized = true;
+      const cachedSnap = getRecentTerminalSnapshot(dataDir, safeId);
+      if (cachedSnap) {
+        cachedSnap.partialMergeFinalized = true;
+        cachedSnap.canRetryLive = false;
+      }
+      throw new Error(
+        `Cannot retry swarm "${safeId}" because a finalized partial merge already merged and cleaned up upstream worktrees.`,
+      );
+    }
+
+    // Revalidate runtime state immediately after async disk read resolves.
+    if (isSwarmStopped(live) || live._evicted) {
+      throw new Error(`Cannot retry stopped swarm "${safeId}".`);
+    }
+
+    // Collect stale worktrees (cascade-failed downstream dependents plus directly retried
+    // workers whose worktree is missing or pinned to stale upstream snapshots) before
+    // mutating worker statuses so a concurrent stop or cleanup failure leaves state consistent.
+    const staleWorktrees = [];
+    const staleWorktreePathSet = new Set();
+    const addStaleWorktree = (w) => {
+      if (!w?.worktreePath) return;
+      const absWt = path.resolve(w.worktreePath);
+      if (staleWorktreePathSet.has(absWt)) return;
+      staleWorktreePathSet.add(absWt);
+      staleWorktrees.push({
+        worker: w,
+        worktreePath: w.worktreePath,
+        branch: w.branch || getWorkerWorktreeBranch(live.swarmId, w.name),
+      });
+    };
+
+    for (const w of resetDownstreamWorkers) {
+      addStaleWorktree(w);
+    }
+
+    const staleRetriedWorkerSet = new Set();
+    for (const w of retriedWorkers) {
+      const missingWorktree = w.isolatedWorktree && (!w.worktreePath || !fs.existsSync(w.worktreePath));
+      const staleUpstreams = hasStaleUpstreamWorktreeSnapshots(live, w);
+      if (missingWorktree || staleUpstreams) {
+        staleRetriedWorkerSet.add(w.name);
+        addStaleWorktree(w);
+      }
+    }
+
+    if (staleWorktrees.length > 0) {
+      const cleanupResult = await cleanupFn({
+        workspaceRoot: live.workspaceRoot,
+        worktrees: staleWorktrees.map(({ worktreePath, branch }) => ({ worktreePath, branch })),
+      });
+
+      // Revalidate runtime state immediately after async worktree cleanup resolves.
+      if (isSwarmStopped(live) || live._evicted) {
+        throw new Error(`Cannot retry stopped swarm "${safeId}".`);
+      }
+      if (live.partialMergeFinalized) {
+        throw new Error(
+          `Cannot retry swarm "${safeId}" because a finalized partial merge already merged and cleaned up upstream worktrees.`,
+        );
+      }
+
+      const removedPaths = Array.isArray(cleanupResult?.removed) ? cleanupResult.removed : [];
+      const rawErrors = Array.isArray(cleanupResult?.errors) ? cleanupResult.errors : [];
+      const removedSet = new Set(
+        removedPaths.filter((p) => typeof p === "string" && p.trim()).map((p) => path.resolve(p)),
+      );
+
+      const unremovedEntries = [];
+      let clearedRemovedWorktreePath = false;
+      for (const entry of staleWorktrees) {
+        const absWt = path.resolve(entry.worktreePath);
+        if (removedSet.has(absWt)) {
+          if (entry.worker.worktreePath && path.resolve(entry.worker.worktreePath) === absWt) {
+            entry.worker.worktreePath = null;
+            clearedRemovedWorktreePath = true;
+          }
+        } else {
+          unremovedEntries.push(entry);
+        }
+      }
+
+      const cleanupErrors = rawErrors.filter((e) => e != null && String(e).trim()).map((e) => String(e).trim());
+      if (unremovedEntries.length > 0 && cleanupErrors.length === 0) {
+        for (const entry of unremovedEntries) {
+          cleanupErrors.push(
+            `Failed to remove worktree ${entry.worktreePath} (@${entry.worker.name}): removal was not confirmed.`,
+          );
+        }
+      }
+
+      if (cleanupErrors.length > 0 || unremovedEntries.length > 0) {
+        if (clearedRemovedWorktreePath) {
+          await schedulePersist(live);
+        }
+        const unremovedDesc =
+          unremovedEntries.length > 0
+            ? ` Unremoved worktree(s): ${unremovedEntries.map((e) => `@${e.worker.name} (${e.worktreePath})`).join(", ")}.`
+            : "";
+        throw new Error(
+          `Failed to clean up stale worktree(s) before retry for swarm "${safeId}": ${cleanupErrors.join(" | ")}.${unremovedDesc}`,
+        );
+      }
+    }
+
+    // Revalidate runtime state before mutating board/workers or dispatching.
+    if (isSwarmStopped(live) || live._evicted) {
+      throw new Error(`Cannot retry stopped swarm "${safeId}".`);
+    }
+    if (live.partialMergeFinalized) {
+      throw new Error(
+        `Cannot retry swarm "${safeId}" because a finalized partial merge already merged and cleaned up upstream worktrees.`,
+      );
+    }
+
+    const retriedMentions = retriedWorkers.map((w) => `@${w.name}`);
+    const retryBoardEntries = [];
+    const cleanNote = typeof options?.text === "string" ? options.text.trim() : "";
+    if (cleanNote) {
+      retryBoardEntries.push(
+        appendBoardMessage(live, {
+          from: "coordinator",
+          to: retriedMentions,
+          kind: "message",
+          text: cleanNote,
+        }),
+      );
+    }
+
+    const resetMentions = resetDownstreamWorkers.map((w) => `@${w.name}`);
+    const systemText =
+      resetMentions.length > 0
+        ? `Retrying failed worker(s): ${retriedMentions.join(", ")}. Reset downstream dependent(s) to pending: ${resetMentions.join(", ")}.`
+        : `Retrying failed worker(s): ${retriedMentions.join(", ")}.`;
+    retryBoardEntries.push(
+      appendBoardMessage(live, {
+        from: "system",
+        to: retriedMentions,
+        kind: "system",
+        text: systemText,
+      }),
+    );
+
+    // Reset cascade-failed downstream dependents back to `pending`
+    for (const w of resetDownstreamWorkers) {
+      w.status = "pending";
+      w.error = null;
+      w.stagingConflicts = null;
+      w.verifyResult = null;
+      w.worktreeMerged = false;
+      w.worktreeDiscarded = false;
+      w.failedByUpstreamCascade = false;
+      w.waitingOnPeer = null;
+      w.inbox = [];
+      w.stagedUpstreamSnapshots = null;
+      if (w.worktreePath || w.isolatedWorktree) {
+        invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
+      }
+    }
+
+    // Prepare retried workers (preserving `done` workers untouched)
+    for (const w of retriedWorkers) {
+      w.status = "pending";
+      w.error = null;
+      w.stagingConflicts = null;
+      w.verifyResult = null;
+      w.failedByUpstreamCascade = false;
+      w.waitingOnPeer = null;
+      if (staleRetriedWorkerSet.has(w.name)) {
+        invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
+      }
+      if (w.actor !== null) {
+        if (w.actor.tracker) {
+          w.actor.tracker.verifyResult = null;
+        }
+        if (w.wakeups >= w.maxWakeups) {
+          w.maxWakeups = w.wakeups + 1;
+        }
+        w.inbox.push(...retryBoardEntries);
+      } else {
+        w.inbox = [];
+      }
+    }
+
+    activeSwarms.set(safeId, live);
+    live.status = "running";
+    live.ownerPid = process.pid;
+    live.ownerStartedAt = new Date().toISOString();
+    live.finalWallTimeMs = null;
+    ensureCompletionDeferred(live);
+
+    for (const w of retriedWorkers) {
+      enqueueWorkerExecution(live, w, w.actor !== null ? "wakeup" : "initial");
+    }
+    pumpScheduler(live);
+
+    await schedulePersist(live);
+    return buildSnapshot(live);
+  } finally {
+    live._retryInProgress = false;
+    if (!live._evicted && TERMINAL_SWARM_STATUSES.has(live.status)) {
+      if (!evictSettledTerminalRuntime(live)) {
+        await settleAndEvictTerminalRuntimeIfReady(live);
+      }
+    }
   }
-  pumpScheduler(live);
-
-  await schedulePersist(live);
-  return buildSnapshot(live);
 }
 
 async function applyWorktreeCleanupOnStop({
@@ -4439,6 +4637,7 @@ export async function stopMagpieSwarm(swarmId, env = process.env, options = {}) 
     const wasAlreadyTerminal = live.status === "stopped" || live.status === "completed" || live.status === "failed";
     const hasIsolatedWorktree = (live.workers || []).some((w) => Boolean(w && (w.isolatedWorktree || w.worktreePath)));
     const preserveTerminalStatus =
+      !live._retryInProgress &&
       options?.cleanupWorktrees === true &&
       hasIsolatedWorktree &&
       (live.status === "completed" || live.status === "failed");
@@ -4585,7 +4784,7 @@ export async function stopAllActiveMagpieSwarms(options = {}) {
   await Promise.allSettled(
     runtimes.map(async (runtime) => {
       try {
-        if (runtime.status === "running") {
+        if (runtime.status === "running" || runtime._retryInProgress) {
           await stopMagpieSwarm(runtime.swarmId, runtime.env || process.env, {
             cleanupWorktrees,
             ...(drainTimeoutMs !== undefined ? { drainTimeoutMs } : {}),
@@ -4651,6 +4850,7 @@ export async function previewMagpieSwarmWorktrees(swarmId, env = process.env, op
     return fs.existsSync(w.worktreePath);
   });
 
+  const preflightOnly = Boolean(options?.preflightOnly);
   const snapshot = live ? buildSnapshot(live) : target;
 
   if (candidateWorkers.length === 0) {
@@ -4658,6 +4858,7 @@ export async function previewMagpieSwarmWorktrees(swarmId, env = process.env, op
       snapshot,
       diffPreview: {
         ok: true,
+        ...(preflightOnly ? { preflightOnly: true } : {}),
         repoRoot: target.workspaceRoot || null,
         mainHead: null,
         conflicts: [],
@@ -4686,6 +4887,7 @@ export async function previewMagpieSwarmWorktrees(swarmId, env = process.env, op
     file: options?.file || null,
     maxBytes: options?.maxBytes,
     maxLines: options?.maxLines,
+    preflightOnly,
   });
 
   // Attach worker status metadata and any DAG unmerged-dependency conflicts (for both filtered and unfiltered previews)
@@ -4728,7 +4930,20 @@ export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env, opti
 
   if (live) {
     assertSwarmNotRunningForWorktreeMutation(live, safeId, "merge");
-    const mergeResult = await performWorktreeMerge(live, env, normalizedOptions);
+    // Reserve merge ownership synchronously before the first async yield so concurrent
+    // retryFailedWorkers / mergeMagpieSwarmWorktrees calls cannot interleave across awaits.
+    live._mergeInProgress = true;
+    let mergeResult;
+    try {
+      mergeResult = await performWorktreeMerge(live, env, normalizedOptions);
+    } finally {
+      live._mergeInProgress = false;
+      if (!live._evicted && TERMINAL_SWARM_STATUSES.has(live.status) && activeSwarms.get(safeId) === live) {
+        if (!evictSettledTerminalRuntime(live)) {
+          await settleAndEvictTerminalRuntimeIfReady(live);
+        }
+      }
+    }
     const snap = buildSnapshot(live);
     if (live.status !== "running") {
       updateRecentTerminalSnapshotIfCached(dataDir, snap);

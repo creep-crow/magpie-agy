@@ -1,5 +1,9 @@
 export const DEFAULT_DENIED_COMMANDS = Object.freeze(["rm", "sudo", "git push", "curl | sh", "Remove-Item"]);
 
+function getDefaultPlatform() {
+  return typeof process !== "undefined" && process && typeof process.platform === "string" ? process.platform : "linux";
+}
+
 const WINDOWS_EXEC_EXT_RE = /\.(exe|cmd|bat|ps1|com)$/i;
 const ENV_ASSIGNMENT_RE = /^[A-Za-z_][A-Za-z0-9_]*=(?:"[^"]*"|'[^']*'|[^\s]*)$/;
 
@@ -39,7 +43,7 @@ export function assertOptionalCommandList(value, fieldName, contextLabel = "") {
 /**
  * Normalizes a command string or prefix for token-boundary comparison.
  */
-export function normalizeCommandForMatching(raw, { platform = process.platform, stripBinaryPath = false } = {}) {
+export function normalizeCommandForMatching(raw, { platform = getDefaultPlatform(), stripBinaryPath = false } = {}) {
   let text = String(raw || "")
     .trim()
     .replace(/\s+/g, " ");
@@ -108,7 +112,7 @@ function matchesPrefixNormalized(normalizedCmd, normalizedRule) {
   return normalizedCmd.startsWith(`${normalizedRule} `);
 }
 
-function matchSingleSegmentRule(segment, rule, { platform = process.platform, isDeny = false } = {}) {
+function matchSingleSegmentRule(segment, rule, { platform = getDefaultPlatform(), isDeny = false } = {}) {
   const normalizedRule = normalizeCommandForMatching(rule, { platform, stripBinaryPath: false });
   if (!normalizedRule) return 0;
 
@@ -147,7 +151,7 @@ export function resolveShellPolicy({
   deniedCommands,
   priorSession = null,
   config = null,
-  platform = process.platform,
+  platform = getDefaultPlatform(),
 } = {}) {
   const effectiveAllowShell = Boolean(allowShell);
 
@@ -187,7 +191,7 @@ export function resolveShellPolicy({
  * Fails closed on unbalanced quotes, trailing escapes, dangerous substitutions/redirections,
  * subshell grouping, or malformed operators when `scoped` is true (or when syntax is unparseable).
  */
-export function parseShellCommand(command, { platform = process.platform, scoped = true } = {}) {
+export function parseShellCommand(command, { platform = getDefaultPlatform(), scoped = true } = {}) {
   const raw = String(command ?? "");
   if (raw.includes("\0")) {
     return {
@@ -611,7 +615,7 @@ function findBestSegmentRule(segment, rules, { platform, isDeny }) {
  */
 export function evaluateShellPolicy(command, policy, { purpose = "run_command", platform } = {}) {
   const effectivePolicy = policy && typeof policy === "object" ? policy : resolveShellPolicy({ allowShell: false });
-  const targetPlatform = platform || effectivePolicy.platform || process.platform;
+  const targetPlatform = platform || effectivePolicy.platform || getDefaultPlatform();
   const cmdStr = String(command ?? "").trim();
 
   if (!cmdStr) {

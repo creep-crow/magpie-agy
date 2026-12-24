@@ -1895,9 +1895,11 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       const existingForm = document.querySelector("#launcher-drawer .launch-form");
       if (existingForm) {
         const wEl = existingForm.querySelector('[data-top-check="allowWrite"]');
-        const sEl = existingForm.querySelector('[data-top-check="allowShell"]');
+        const modeBtn = existingForm.querySelector(
+          `[data-action="set-shell-mode"][data-shell-mode="${presetDraftChecks.allowShell ? "full" : "disabled"}"]`,
+        );
         if (wEl) wEl.checked = presetDraftChecks.allowWrite;
-        if (sEl) sEl.checked = presetDraftChecks.allowShell;
+        if (modeBtn) modeBtn.click();
       }
     }
 
@@ -1919,17 +1921,23 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     assert.ok(form, `[${label}] Expected .launch-form in drawer`);
 
     const writeCheck = form.querySelector('[data-top-check="allowWrite"]');
-    const shellCheck = form.querySelector('[data-top-check="allowShell"]');
-    assert.ok(writeCheck && shellCheck, `[${label}] Expected allowWrite and allowShell checkboxes`);
+    const activeShellModeBtn = form.querySelector('[data-action="set-shell-mode"].is-active');
+    assert.ok(writeCheck && activeShellModeBtn, `[${label}] Expected allowWrite checkbox and active shell mode button`);
     assert.equal(
       writeCheck.checked,
       expectedAllowWrite,
       `[${label}] Cloned allowWrite checkbox should be ${expectedAllowWrite}`,
     );
+    const expectedShellMode =
+      expectedAllowedCommands && expectedAllowedCommands.length > 0
+        ? "scoped"
+        : expectedAllowShell
+          ? "full"
+          : "disabled";
     assert.equal(
-      shellCheck.checked,
-      expectedAllowShell,
-      `[${label}] Cloned allowShell checkbox should be ${expectedAllowShell}`,
+      activeShellModeBtn.getAttribute("data-shell-mode"),
+      expectedShellMode,
+      `[${label}] Cloned shell mode button should be ${expectedShellMode}`,
     );
 
     const beforeLaunchCount = hostCalls.filter(
@@ -2370,33 +2378,74 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
         },
       ],
       expectedAllowWrite: true,
-      expectedAllowShell: true,
+      expectedAllowShell: false,
       expectedVerifyCommand: "npm test",
       expectedAllowedCommands: ["npm test"],
       expectedDeniedCommands: ["rm", "git push"],
     });
 
-    // 8. verifyCommand with allowShell unchecked and empty allowedCommands shows inline warning, blocks launch, and succeeds after enable-allow-shell
+    // 8. Progressive shell policy controls, shared evaluateShellPolicy validation, additive default guards, and least-privilege prefix quick-fix
     const newSwarmBtn = document.getElementById("btn-new-swarm");
     assert.ok(newSwarmBtn, "Expected #btn-new-swarm button");
     newSwarmBtn.click();
     await flushMicrotasks();
     const drawerForm = document.querySelector("#launcher-drawer .launch-form");
     assert.ok(drawerForm, "Expected open .launch-form in #launcher-drawer");
-    const manualShellCheck = drawerForm.querySelector('[data-top-check="allowShell"]');
+    const modeDisabledBtn = drawerForm.querySelector('[data-action="set-shell-mode"][data-shell-mode="disabled"]');
+    const modeScopedBtn = drawerForm.querySelector('[data-action="set-shell-mode"][data-shell-mode="scoped"]');
+    const modeFullBtn = drawerForm.querySelector('[data-action="set-shell-mode"][data-shell-mode="full"]');
+    const policyPanel = drawerForm.querySelector("[data-shell-policy-panel]");
+    const allowlistSection = drawerForm.querySelector("[data-shell-allowlist-section]");
+    const guardChipsEl = drawerForm.querySelector("[data-default-guard-chips]");
+    const keepDefaultDeniedCheck = drawerForm.querySelector('[data-top-check="keepDefaultDenied"]');
     const manualAllowedInput = drawerForm.querySelector('[data-top-field="allowedCommands"]');
+    const manualDeniedInput = drawerForm.querySelector('[data-top-field="deniedCommands"]');
     const manualLaunchBtn = drawerForm.querySelector('[data-action="submit-launch"]');
-    assert.ok(manualShellCheck && manualAllowedInput && manualLaunchBtn);
+    assert.ok(
+      modeDisabledBtn &&
+        modeScopedBtn &&
+        modeFullBtn &&
+        policyPanel &&
+        allowlistSection &&
+        guardChipsEl &&
+        keepDefaultDeniedCheck &&
+        manualAllowedInput &&
+        manualDeniedInput &&
+        manualLaunchBtn,
+      "Expected progressive shell policy controls in Quick Launch form",
+    );
 
-    // Reset to 2-worker DAG preset with allowShell unchecked and allowedCommands empty
-    manualShellCheck.checked = false;
-    manualShellCheck.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+    // Zero raw API parameter names in visible labels
+    const formLabels = Array.from(drawerForm.querySelectorAll("label")).map((el) => el.textContent);
+    for (const labelText of formLabels) {
+      assert.equal(
+        labelText.includes("allowedCommands") || labelText.includes("deniedCommands"),
+        false,
+        `Quick Launch label must not expose raw API keys: ${labelText}`,
+      );
+    }
+
+    // Reset to 2-worker DAG preset in disabled mode with default guards enabled
+    modeDisabledBtn.click();
     manualAllowedInput.value = "";
     manualAllowedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    manualDeniedInput.value = "";
+    manualDeniedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    if (!keepDefaultDeniedCheck.checked) {
+      keepDefaultDeniedCheck.checked = true;
+      keepDefaultDeniedCheck.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+    }
     const dagPresetBtn = drawerForm.querySelector('[data-action="preset-dag"]');
     assert.ok(dagPresetBtn, "Expected preset-dag button");
     dagPresetBtn.click();
     await flushMicrotasks();
+
+    // Progressive disclosure: disabled hides policy panel
+    assert.equal(
+      policyPanel.classList.contains("hidden"),
+      true,
+      "Shell policy panel must be hidden when shell mode is disabled",
+    );
 
     const workerRows = Array.from(drawerForm.querySelectorAll(".worker-draft-row"));
     assert.equal(workerRows.length, 2, "Expected 2 worker rows from preset-dag");
@@ -2409,7 +2458,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
     // Empty verifyCommand shows muted helper note, no amber warning
     assert.ok(
       workerRows[0].querySelector(".verify-shell-note"),
-      "Empty verifyCommand with allowShell off must show muted helper note",
+      "Empty verifyCommand in disabled mode must show muted helper note",
     );
     assert.equal(
       workerRows[0].querySelector(".verify-shell-warning"),
@@ -2431,30 +2480,33 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       "Whitespace-only verifyCommand must not apply input-warning class",
     );
 
-    // Populating verifyCommand on both workers while allowShell is unchecked shows inline warnings without stealing focus
+    // Populating verifyCommand on both workers while disabled shows inline warnings with least-privilege prefix button and full-shell fallback
     verifyInputs[0].focus();
     verifyInputs[0].value = "npm test";
     verifyInputs[0].dispatchEvent(new MiniEvent("input", { bubbles: true }));
     assert.equal(document.activeElement, verifyInputs[0], "Editing verifyCommand must preserve input focus");
     assert.ok(
       workerRows[0].querySelector(".verify-shell-warning"),
-      "Populated verifyCommand with allowShell off must display inline warning banner",
+      "Populated verifyCommand in disabled mode must display inline warning banner",
     );
+    const prefixBtn0 = workerRows[0].querySelector('[data-action="allow-verify-prefix"]');
+    assert.ok(prefixBtn0, "Inline warning must include primary allow-verify-prefix quick-fix button");
+    assert.equal(prefixBtn0.getAttribute("data-prefix"), "npm test");
     assert.ok(
       workerRows[0].querySelector('[data-action="enable-allow-shell"]'),
-      "Inline warning must include enable-allow-shell button",
+      "Inline warning must include secondary enable-allow-shell button",
     );
     assert.equal(
       verifyInputs[0].classList.contains("input-warning"),
       true,
-      "Populated verifyCommand with allowShell off must highlight input with input-warning",
+      "Populated verifyCommand in disabled mode must highlight input with input-warning",
     );
     assert.ok(
       workerRows[1].querySelector(".verify-shell-note"),
       "Second worker with empty verifyCommand must still show muted helper note",
     );
 
-    // Populate second worker's verifyCommand too so we test multi-worker clearing
+    // Populate second worker's verifyCommand too so we test multi-worker prefix coverage
     verifyInputs[1].value = "node --check scripts/build-ui.mjs";
     verifyInputs[1].dispatchEvent(new MiniEvent("input", { bubbles: true }));
     assert.ok(
@@ -2462,7 +2514,7 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       "Second worker with populated verifyCommand must also show inline warning",
     );
 
-    // Preset switch + undo-preset must re-sync warning visibility with restored allowShell=false and verifyCommand
+    // Preset switch + undo-preset must re-sync warning visibility with restored disabled mode and verifyCommand
     const singlePresetBtn = drawerForm.querySelector('[data-action="preset-single"]');
     assert.ok(singlePresetBtn, "Expected preset-single button");
     singlePresetBtn.click();
@@ -2479,106 +2531,234 @@ export async function runSwarmUiClonePermissionsRegressionTest(htmlPath = DEFAUL
       "undo-preset must re-sync inline verifyCommand warnings for restored draft",
     );
 
-    // Submitting with allowShell unchecked and allowedCommands empty must BLOCK launch and show validation errors
+    // Submitting in disabled mode must BLOCK launch and show validation errors
     const beforeBlockedCount = hostCalls.filter(
       (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm",
     ).length;
     manualLaunchBtn.click();
     await flushMicrotasks();
     await flushMicrotasks();
-    const afterBlockedCalls = hostCalls.filter(
-      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm",
-    );
     assert.equal(
-      afterBlockedCalls.length,
+      hostCalls.filter((m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm").length,
       beforeBlockedCount,
-      "Submitting verifyCommand with allowShell unchecked must block magpie_ui_start_swarm",
+      "Submitting verifyCommand in disabled mode must block magpie_ui_start_swarm",
     );
     const restoredVerifyInputs = restoredRows.map((row) => row.querySelector('[data-field="verifyCommand"]'));
-    assert.equal(
-      restoredVerifyInputs[0].getAttribute("aria-invalid"),
-      "true",
-      "Blocked verifyCommand input 1 must be marked aria-invalid=true",
-    );
-    assert.equal(
-      restoredVerifyInputs[1].getAttribute("aria-invalid"),
-      "true",
-      "Blocked verifyCommand input 2 must be marked aria-invalid=true",
-    );
+    assert.equal(restoredVerifyInputs[0].getAttribute("aria-invalid"), "true");
+    assert.equal(restoredVerifyInputs[1].getAttribute("aria-invalid"), "true");
     const errSummary = drawerForm.querySelector(".form-error-summary");
     assert.ok(
-      errSummary?.classList.contains("has-errors") && errSummary.textContent.includes("允许执行命令"),
-      "Error summary must instruct user to enable 允许执行命令 or clear 校验命令",
+      errSummary?.classList.contains("has-errors") && errSummary.textContent.includes("命令执行权限"),
+      "Error summary must instruct user to adjust 命令执行权限 or clear 校验命令",
     );
 
-    // 8b. Typing scoped allowedCommands clears inline warnings & errors and allows launch with allowShell=false
-    manualAllowedInput.value = "npm test, node --check";
-    manualAllowedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
-    assert.equal(
-      drawerForm.querySelectorAll(".verify-shell-warning").length,
-      0,
-      "Configuring allowedCommands must clear inline verifyCommand warnings",
-    );
-    assert.equal(
-      restoredVerifyInputs[0].getAttribute("aria-invalid"),
-      null,
-      "Configuring allowedCommands must clear aria-invalid on worker 1 verifyCommand",
-    );
-    assert.equal(
-      restoredVerifyInputs[1].getAttribute("aria-invalid"),
-      null,
-      "Configuring allowedCommands must clear aria-invalid on worker 2 verifyCommand",
+    // 8b. Switching to scoped mode reveals both allowlist and denylist with built-in guard chips,
+    // and enforces exact prefix coverage via evaluateShellPolicy
+    modeScopedBtn.click();
+    assert.equal(policyPanel.classList.contains("hidden"), false, "Scoped mode must reveal policy panel");
+    assert.equal(allowlistSection.classList.contains("hidden"), false, "Scoped mode must reveal allowlist section");
+    const chipTexts = Array.from(guardChipsEl.querySelectorAll(".shell-guard-chip")).map((el) => el.textContent);
+    assert.deepEqual(
+      chipTexts,
+      ["rm", "sudo", "git push", "curl | sh", "Remove-Item"],
+      "Built-in safety guard chips must display DEFAULT_DENIED_COMMANDS",
     );
 
-    // Clearing allowedCommands restores inline warnings, then clicking enable-allow-shell clears them across all rows
-    manualAllowedInput.value = "";
+    // Setting an unrelated prefix ("git status") must STILL warn and block submit for "npm test"
+    manualAllowedInput.value = "git status";
     manualAllowedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
     assert.equal(
       drawerForm.querySelectorAll(".verify-shell-warning").length,
       2,
-      "Clearing allowedCommands while allowShell is false must restore inline warnings",
+      "Unrelated allowedCommands prefix must still show warnings for uncovered verifyCommands",
     );
-    const enableShellBtn = restoredRows[0].querySelector('[data-action="enable-allow-shell"]');
-    assert.ok(enableShellBtn, "Expected enable-allow-shell button in worker row 0");
-    enableShellBtn.click();
-    await flushMicrotasks();
-    assert.equal(manualShellCheck.checked, true, "Clicking enable-allow-shell must check allowShell");
-    assert.equal(
-      drawerForm.querySelectorAll(".verify-shell-warning").length,
-      0,
-      "Clicking enable-allow-shell must clear inline warnings across all worker rows",
-    );
-    assert.equal(
-      drawerForm.querySelectorAll(".verify-shell-note").length,
-      0,
-      "Clicking enable-allow-shell must hide helper notes across all worker rows",
-    );
-    assert.equal(
-      errSummary.classList.contains("has-errors"),
-      false,
-      "Error summary must clear once all verifyCommand errors are resolved",
-    );
-
-    // Now submitting succeeds with allowShell: true and both verifyCommands intact
     manualLaunchBtn.click();
     await flushMicrotasks();
     await flushMicrotasks();
-    const manualCalls = hostCalls.filter(
+    assert.equal(
+      hostCalls.filter((m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm").length,
+      beforeBlockedCount,
+      "Uncovered verifyCommand in scoped mode must block submission in validateDraft",
+    );
+    assert.ok(
+      errSummary?.textContent.includes("不在当前允许命令前缀中"),
+      "Uncovered verifyCommand must report localized Chinese prefix mismatch error",
+    );
+
+    // Regression 1: Unrepresentable verifyCommand containing a comma ("npm test -- --tags alpha,beta")
+    // must NOT offer a prefix shortcut that would split into "npm test -- --tags alpha" and "beta"
+    restoredVerifyInputs[0].value = "npm test -- --tags alpha,beta";
+    restoredVerifyInputs[0].dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    assert.ok(
+      restoredRows[0].querySelector(".verify-shell-warning"),
+      "Comma-containing verifyCommand must still display inline warning",
+    );
+    assert.equal(
+      restoredRows[0].querySelector('[data-action="allow-verify-prefix"]'),
+      null,
+      "Comma-containing verifyCommand must disable/omit the prefix shortcut to avoid splitting prefix boundaries",
+    );
+    assert.ok(
+      restoredRows[0].querySelector('[data-action="enable-allow-shell"]'),
+      "Comma-containing verifyCommand must still offer the full-shell fallback button",
+    );
+    restoredVerifyInputs[0].value = "npm test";
+    restoredVerifyInputs[0].dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    assert.ok(
+      restoredRows[0].querySelector('[data-action="allow-verify-prefix"]'),
+      "Restoring representable verifyCommand must restore the prefix shortcut",
+    );
+
+    // Regression 2: Entering "git status" in prefix mode, switching to disabled, then clicking
+    // the shortcut to allow "npm test" must NOT resurrect the hidden "git status" grant
+    modeDisabledBtn.click();
+    assert.equal(
+      policyPanel.classList.contains("hidden"),
+      true,
+      "Switching back to disabled mode must hide policy panel",
+    );
+    const fixFromDisabledBtn = restoredRows[0].querySelector('[data-action="allow-verify-prefix"]');
+    assert.ok(fixFromDisabledBtn, "Expected allow-verify-prefix button on worker 1 in disabled mode");
+    fixFromDisabledBtn.click();
+    await flushMicrotasks();
+    assert.equal(
+      modeScopedBtn.classList.contains("is-active"),
+      true,
+      "Clicking prefix shortcut from disabled mode must activate scoped mode",
+    );
+    assert.equal(
+      manualAllowedInput.value,
+      "npm test",
+      "Leaving disabled mode via prefix shortcut must grant only the shown prefix and not resurrect hidden git status",
+    );
+    assert.equal(
+      restoredRows[0].querySelector(".verify-shell-warning"),
+      null,
+      "Worker 1 warning must clear after granting npm test from disabled mode",
+    );
+
+    // Restore visible "git status" prefix in scoped mode to test additive prefix quick-fix
+    manualAllowedInput.value = "git status";
+    manualAllowedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
+
+    // Clicking least-privilege prefix quick-fix on worker 1 adds "npm test" and clears only worker 1's warning
+    const fixBtn1 = restoredRows[0].querySelector('[data-action="allow-verify-prefix"]');
+    assert.ok(fixBtn1, "Expected allow-verify-prefix button on worker 1");
+    fixBtn1.click();
+    await flushMicrotasks();
+    assert.equal(manualAllowedInput.value, "git status, npm test");
+    assert.equal(
+      restoredRows[0].querySelector(".verify-shell-warning"),
+      null,
+      "Worker 1 warning must clear after prefix fix",
+    );
+    assert.equal(restoredVerifyInputs[0].getAttribute("aria-invalid"), null, "Worker 1 aria-invalid must clear");
+    assert.ok(
+      restoredRows[1].querySelector(".verify-shell-warning"),
+      "Worker 2 must still warn until its prefix is covered",
+    );
+
+    // Clicking least-privilege prefix quick-fix on worker 2 clears remaining warning
+    const fixBtn2 = restoredRows[1].querySelector('[data-action="allow-verify-prefix"]');
+    assert.ok(fixBtn2, "Expected allow-verify-prefix button on worker 2");
+    fixBtn2.click();
+    await flushMicrotasks();
+    assert.equal(drawerForm.querySelectorAll(".verify-shell-warning").length, 0);
+    assert.equal(errSummary.classList.contains("has-errors"), false);
+
+    // Adding extra blocked command "docker" with keepDefaultDenied checked merges with DEFAULT_DENIED_COMMANDS
+    manualDeniedInput.value = "docker";
+    manualDeniedInput.dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    manualLaunchBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const scopedCalls = hostCalls.filter(
       (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm",
     );
-    assert.equal(manualCalls.length, beforeBlockedCount + 1, "Launch must succeed after clicking enable-allow-shell");
-    const manualArgs = manualCalls[manualCalls.length - 1].params.arguments;
-    assert.equal(manualArgs.allowShell, true);
-    assert.equal(
-      manualArgs.workers[0].verifyCommand,
+    assert.equal(scopedCalls.length, beforeBlockedCount + 1, "Launch must succeed after prefix quick-fixes");
+    const scopedArgs = scopedCalls[scopedCalls.length - 1].params.arguments;
+    assert.equal(scopedArgs.allowShell, false, "Scoped mode must send allowShell: false");
+    assert.deepEqual(Array.from(scopedArgs.allowedCommands || []), [
+      "git status",
       "npm test",
-      "Launch serialization must preserve worker 1 verifyCommand after enabling allowShell",
+      "node --check scripts/build-ui.mjs",
+    ]);
+    assert.deepEqual(
+      Array.from(scopedArgs.deniedCommands || []),
+      ["rm", "sudo", "git push", "curl | sh", "Remove-Item", "docker"],
+      "Adding custom blocked command with default guards enabled must send union with DEFAULT_DENIED_COMMANDS",
+    );
+
+    // 8c. Full mode hides allowlist section, blocks denied verifyCommand locally, and supports opting out of default guards
+    newSwarmBtn.click();
+    await flushMicrotasks();
+    const drawerForm2 = document.querySelector("#launcher-drawer .launch-form");
+    assert.ok(drawerForm2, "Expected re-opened .launch-form in #launcher-drawer");
+    const modeFullBtn2 = drawerForm2.querySelector('[data-action="set-shell-mode"][data-shell-mode="full"]');
+    const policyPanel2 = drawerForm2.querySelector("[data-shell-policy-panel]");
+    const allowlistSection2 = drawerForm2.querySelector("[data-shell-allowlist-section]");
+    const guardChipsEl2 = drawerForm2.querySelector("[data-default-guard-chips]");
+    const keepDefaultDeniedCheck2 = drawerForm2.querySelector('[data-top-check="keepDefaultDenied"]');
+    const manualLaunchBtn2 = drawerForm2.querySelector('[data-action="submit-launch"]');
+    const rows2 = Array.from(drawerForm2.querySelectorAll(".worker-draft-row"));
+    const verifyInputs2 = rows2.map((row) => row.querySelector('[data-field="verifyCommand"]'));
+
+    modeFullBtn2.click();
+    assert.equal(policyPanel2.classList.contains("hidden"), false, "Full mode must keep safety guard panel visible");
+    assert.equal(allowlistSection2.classList.contains("hidden"), true, "Full mode must hide allowlist section");
+
+    // A denied command (rm -rf tmp) is caught locally even in full mode when default guards are enabled
+    verifyInputs2[0].value = "rm -rf tmp";
+    verifyInputs2[0].dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    assert.ok(
+      rows2[0].querySelector(".verify-shell-warning"),
+      "Denied verifyCommand must show inline warning even in full mode",
     );
     assert.equal(
-      manualArgs.workers[1].verifyCommand,
-      "node --check scripts/build-ui.mjs",
-      "Launch serialization must preserve worker 2 verifyCommand after enabling allowShell",
+      rows2[0].querySelector('[data-action="allow-verify-prefix"]'),
+      null,
+      "Denied verifyCommand must not offer an ineffective prefix allowlist button",
     );
+    manualLaunchBtn2.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.equal(
+      hostCalls.filter((m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm").length,
+      beforeBlockedCount + 1,
+      "Denied verifyCommand must block submission locally",
+    );
+
+    // Restore valid verifyCommand, opt out of default guards, and verify payload sends only custom denylist
+    verifyInputs2[0].value = "npm test";
+    verifyInputs2[0].dispatchEvent(new MiniEvent("input", { bubbles: true }));
+    keepDefaultDeniedCheck2.checked = false;
+    keepDefaultDeniedCheck2.dispatchEvent(new MiniEvent("change", { bubbles: true }));
+    assert.equal(
+      guardChipsEl2.classList.contains("is-disabled"),
+      true,
+      "Unchecking keepDefaultDenied must visually dim default guard chips",
+    );
+    manualLaunchBtn2.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    const fullCalls = hostCalls.filter(
+      (m) => m && m.method === "tools/call" && m.params?.name === "magpie_ui_start_swarm",
+    );
+    assert.equal(
+      fullCalls.length,
+      beforeBlockedCount + 2,
+      "Launch must succeed in full mode after fixing verifyCommand",
+    );
+    const fullArgs = fullCalls[fullCalls.length - 1].params.arguments;
+    assert.equal(fullArgs.allowShell, true);
+    assert.equal(fullArgs.allowedCommands, undefined, "Full mode must omit allowedCommands");
+    assert.deepEqual(
+      Array.from(fullArgs.deniedCommands || []),
+      ["docker"],
+      "Opting out of default guards must send only custom deniedCommands",
+    );
+    assert.equal(fullArgs.workers[0].verifyCommand, "npm test");
+    assert.equal(fullArgs.workers[1].verifyCommand, "node --check scripts/build-ui.mjs");
 
     // 9. Failed swarm retry controls (live vs disk-only), amber delivery warning toast, and clone visibility
     const closeDrawerBtn = document.getElementById("btn-new-swarm");
@@ -3879,13 +4059,866 @@ export async function runSwarmUiVerifyDrawerRegressionTest(htmlPath = DEFAULT_HT
   }
 }
 
+export async function runSwarmUiReviewDrawerPreflightRegressionTest(htmlPath = DEFAULT_HTML_PATH) {
+  const html = fs.readFileSync(htmlPath, "utf8");
+  const { bodyHtml, scriptCode } = extractBodyAndScript(html);
+
+  const document = new MiniDocument();
+  parseHtmlInto(document, document.body, bodyHtml);
+
+  const timers = new Set();
+  const intervals = new Set();
+  const intervalCallbacks = [];
+  const windowListeners = new Map();
+  const calledTools = [];
+  let previewHandler = null;
+
+  const baseSwarm = {
+    swarmId: "sw_review_pf",
+    title: "Review Drawer Preflight Regression",
+    status: "completed",
+    mode: "worktree",
+    workspaceRoot: "/workspace/magpie-agy",
+    worktreesCleanedUp: false,
+    worktreeMergeSummary: null,
+    createdAt: "2026-12-23T00:00:00.000Z",
+    updatedAt: "2026-12-23T00:01:00.000Z",
+    workers: [
+      {
+        name: "core",
+        role: "author",
+        status: "done",
+        phase: 0,
+        dependsOn: [],
+        isolatedWorktree: true,
+        worktreePath: "/tmp/wt/core",
+        filesModified: ["src/core/config.ts"],
+        diffStat: "src/core/config.ts | 4 ++--",
+      },
+      {
+        name: "auth",
+        role: "author",
+        status: "done",
+        phase: 1,
+        dependsOn: ["core"],
+        isolatedWorktree: true,
+        worktreePath: "/tmp/wt/auth",
+        filesModified: ["src/auth/session.ts", "src/api/routes.ts"],
+        diffStat: "src/auth/session.ts | 10 +++++---\nsrc/api/routes.ts | 5 ++---",
+      },
+      {
+        name: "api",
+        role: "author",
+        status: "done",
+        phase: 1,
+        dependsOn: [],
+        isolatedWorktree: true,
+        worktreePath: "/tmp/wt/api",
+        filesModified: ["src/api/routes.ts", "src/api/large.ts"],
+        diffStat: "src/api/routes.ts | 6 +++---\nsrc/api/large.ts | 90 +++",
+      },
+    ],
+    board: [],
+  };
+
+  let nextPollSwarm = baseSwarm;
+  const deferredResponses = [];
+
+  const mockParent = {
+    postMessage(msg) {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.method === "ui/initialize" && msg.id !== undefined) {
+        queueMicrotask(() => {
+          dispatchWindowMessage({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              protocolVersion: "2026-01-26",
+              hostInfo: { name: "magpie-a11y-harness", version: "1.0.0" },
+              hostCapabilities: { serverTools: {}, message: {} },
+              hostContext: { theme: "dark" },
+            },
+          });
+        });
+      } else if (msg.method === "tools/call" && msg.id !== undefined) {
+        const toolName = msg.params?.name;
+        const toolArgs = msg.params?.arguments || {};
+        calledTools.push({ name: toolName, args: toolArgs });
+        if (toolName === "magpie_ui_preview_worktree_diff" && previewHandler) {
+          const out = previewHandler(toolArgs, (result) => {
+            dispatchWindowMessage({
+              jsonrpc: "2.0",
+              id: msg.id,
+              result,
+            });
+          });
+          if (out !== "__DEFERRED__") {
+            queueMicrotask(() => {
+              dispatchWindowMessage({
+                jsonrpc: "2.0",
+                id: msg.id,
+                result: out,
+              });
+            });
+          }
+          return;
+        }
+        queueMicrotask(() => {
+          dispatchWindowMessage({
+            jsonrpc: "2.0",
+            id: msg.id,
+            result: {
+              content: [],
+              structuredContent: {
+                swarm: nextPollSwarm,
+                swarms: [
+                  {
+                    swarmId: nextPollSwarm.swarmId,
+                    title: nextPollSwarm.title,
+                    status: nextPollSwarm.status,
+                    workerCount: nextPollSwarm.workers.length,
+                    doneCount: nextPollSwarm.workers.filter((w) => w.status === "done").length,
+                    boardCount: 0,
+                  },
+                ],
+                gateway: {
+                  online: true,
+                  baseUrl: "http://127.0.0.1:3425",
+                  defaultModel: "codex/gpt-6.1-terra",
+                  models: [{ id: "codex/gpt-6.1-terra", displayName: "GPT-6.1 Terra" }],
+                },
+              },
+            },
+          });
+        });
+      }
+    },
+  };
+
+  const windowObj = {
+    document,
+    parent: mockParent,
+    innerWidth: 1280,
+    innerHeight: 800,
+    _listeners: windowListeners,
+    addEventListener(type, fn) {
+      if (typeof fn !== "function") return;
+      if (!windowListeners.has(type)) windowListeners.set(type, new Set());
+      windowListeners.get(type).add(fn);
+    },
+    removeEventListener(type, fn) {
+      const set = windowListeners.get(type);
+      if (set) set.delete(fn);
+    },
+    dispatchEvent(ev) {
+      const set = windowListeners.get(ev.type);
+      if (set) {
+        for (const fn of Array.from(set)) fn.call(windowObj, ev);
+      }
+      return !ev.defaultPrevented;
+    },
+    matchMedia() {
+      return { matches: true };
+    },
+  };
+  windowObj.window = windowObj;
+  windowObj.self = windowObj;
+  document.defaultView = windowObj;
+
+  function dispatchWindowMessage(data) {
+    windowObj.dispatchEvent(new MiniEvent("message", { data, source: mockParent, origin: "" }));
+  }
+
+  function pushToolResult(structuredContent) {
+    dispatchWindowMessage({
+      jsonrpc: "2.0",
+      method: "ui/notifications/tool-result",
+      params: { content: [], structuredContent },
+    });
+  }
+
+  const sandbox = {
+    window: windowObj,
+    self: windowObj,
+    globalThis: null,
+    document,
+    console: { debug() {}, log() {}, info() {}, warn() {}, error: (...a) => console.error(...a) },
+    Event: MiniEvent,
+    MessageEvent: MiniEvent,
+    KeyboardEvent: MiniEvent,
+    ResizeObserver: class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    },
+    URL,
+    URLSearchParams,
+    setTimeout(fn, ms) {
+      const id = setTimeout(() => {
+        timers.delete(id);
+        fn();
+      }, ms);
+      timers.add(id);
+      return id;
+    },
+    clearTimeout(id) {
+      timers.delete(id);
+      clearTimeout(id);
+    },
+    setInterval(fn, ms) {
+      const entry = { fn, ms, cleared: false };
+      intervalCallbacks.push(entry);
+      const id = setInterval(() => {}, 60_000);
+      entry.id = id;
+      intervals.add(id);
+      return id;
+    },
+    clearInterval(id) {
+      intervals.delete(id);
+      for (const entry of intervalCallbacks) {
+        if (entry.id === id) entry.cleared = true;
+      }
+      clearInterval(id);
+    },
+    requestAnimationFrame(fn) {
+      fn();
+      return 1;
+    },
+    cancelAnimationFrame() {},
+    navigator: { clipboard: { writeText: async () => {} } },
+    HTMLElement: MiniElement,
+    Node: MiniNode,
+  };
+  sandbox.globalThis = sandbox;
+
+  const waitMs = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function makeFullPreview(overrides = {}) {
+    return {
+      ok: false,
+      conflicts: [
+        {
+          file: "src/api/routes.ts",
+          reason: "worker-overlap",
+          workers: ["auth", "api"],
+        },
+      ],
+      totalFiles: 5,
+      truncated: true,
+      workers: [
+        {
+          name: "core",
+          status: "done",
+          diffStat: "src/core/config.ts | 4 ++--",
+          conflicts: [],
+          files: [
+            {
+              path: "src/core/config.ts",
+              status: "modified",
+              binary: false,
+              patch: "--- a/src/core/config.ts\n+++ b/src/core/config.ts\n@@ -1,1 +1,1 @@\n+export const core = true;",
+              truncated: false,
+              omitted: false,
+              conflicts: [],
+            },
+          ],
+        },
+        {
+          name: "auth",
+          status: "done",
+          diffStat: "src/auth/session.ts | 10 +++++---",
+          conflicts: [{ file: "src/api/routes.ts", reason: "worker-overlap", workers: ["auth", "api"] }],
+          files: [
+            {
+              path: "src/auth/session.ts",
+              status: "modified",
+              binary: false,
+              patch: "--- a/src/auth/session.ts\n+++ b/src/auth/session.ts\n@@ -1,1 +1,1 @@\n+validateSession();",
+              truncated: false,
+              omitted: false,
+              conflicts: [],
+            },
+            {
+              path: "src/api/routes.ts",
+              status: "modified",
+              binary: false,
+              patch: "--- a/src/api/routes.ts\n+++ b/src/api/routes.ts\n@@ -1,1 +1,1 @@\n+authRoute();",
+              truncated: false,
+              omitted: false,
+              conflicts: [{ file: "src/api/routes.ts", reason: "worker-overlap", workers: ["auth", "api"] }],
+            },
+          ],
+        },
+        {
+          name: "api",
+          status: "done",
+          diffStat: "src/api/routes.ts | 6 +++---",
+          conflicts: [{ file: "src/api/routes.ts", reason: "worker-overlap", workers: ["auth", "api"] }],
+          files: [
+            {
+              path: "src/api/routes.ts",
+              status: "modified",
+              binary: false,
+              patch: "--- a/src/api/routes.ts\n+++ b/src/api/routes.ts\n@@ -1,1 +1,1 @@\n+apiRoute();",
+              truncated: false,
+              omitted: false,
+              conflicts: [{ file: "src/api/routes.ts", reason: "worker-overlap", workers: ["auth", "api"] }],
+            },
+            {
+              path: "src/api/large.ts",
+              status: "added",
+              binary: false,
+              patch: null,
+              truncated: true,
+              omitted: true,
+              truncationReason: "budget-exhausted",
+              conflicts: [],
+            },
+          ],
+        },
+      ],
+      ...overrides,
+    };
+  }
+
+  function computeMockPreflight(workersList) {
+    const set = new Set(workersList || []);
+    const conflicts = [];
+    if (set.has("auth") && set.has("api")) {
+      conflicts.push({
+        file: "src/api/routes.ts",
+        reason: "worker-overlap",
+        workers: ["auth", "api"],
+      });
+    }
+    if (set.has("auth") && !set.has("core")) {
+      conflicts.push({
+        file: "*",
+        reason: "unmerged-dependency",
+        workers: ["auth"],
+        missingDependencies: ["core"],
+      });
+    }
+    return {
+      ok: conflicts.length === 0,
+      preflightOnly: true,
+      conflicts,
+      totalFiles: 5,
+      truncated: false,
+      workers: Array.from(set).map((name) => ({
+        name,
+        status: "done",
+        diffStat: "",
+        conflicts: conflicts.filter((c) => c.workers.includes(name)),
+        files: [],
+        truncated: false,
+      })),
+    };
+  }
+
+  try {
+    vm.runInNewContext(scriptCode, sandbox, { filename: "swarm-ui-review-preflight.js" });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    pushToolResult({
+      swarm: baseSwarm,
+      swarms: [
+        {
+          swarmId: baseSwarm.swarmId,
+          title: baseSwarm.title,
+          status: baseSwarm.status,
+          workerCount: 3,
+          doneCount: 3,
+          boardCount: 0,
+        },
+      ],
+      gateway: { online: true, baseUrl: "http://127.0.0.1:3425", defaultModel: "codex/gpt-6.1-terra", models: [] },
+    });
+    await flushMicrotasks();
+
+    const drawer = document.getElementById("worktree-review-drawer");
+    const mergeBtn = document.getElementById("btn-merge");
+    assert.ok(drawer && mergeBtn, "Expected #worktree-review-drawer and #btn-merge");
+
+    // 1. Preview load failure: red 预检失败 badge + retry button, NEVER green 预检通过
+    previewHandler = () => ({
+      isError: true,
+      content: [{ type: "text", text: "模拟后端预览超时" }],
+    });
+    mergeBtn.click();
+    await flushMicrotasks();
+    await waitMs(150);
+    await flushMicrotasks();
+
+    const headerSlot = drawer.querySelector('[data-review-slot="header-status"]');
+    assert.ok(headerSlot, "Expected keyed header-status slot");
+    assert.ok(headerSlot.textContent.includes("预检失败"), "Failed preview must render red 预检失败 badge");
+    assert.equal(headerSlot.textContent.includes("预检通过"), false, "Failed preview must never render 预检通过");
+    assert.equal(headerSlot.querySelector(".badge-pass"), null, "Failed preview must not render green .badge-pass");
+    const retryPreviewBtn = drawer.querySelector('[data-action="review-retry-preview"]');
+    assert.ok(retryPreviewBtn, "Failed preview must render an explicit retry button");
+
+    // 2. Retry succeeds -> initial selection [core, auth, api] reports worker-overlap
+    previewHandler = (args) => {
+      if (args.preflightOnly) {
+        return {
+          content: [],
+          structuredContent: { swarm: baseSwarm, diffPreview: computeMockPreflight(args.workers) },
+        };
+      }
+      return { content: [], structuredContent: { swarm: baseSwarm, diffPreview: makeFullPreview() } };
+    };
+    retryPreviewBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    assert.ok(
+      headerSlot.textContent.includes("1 项预检冲突"),
+      "Initial all-worker selection must show 1 overlap conflict",
+    );
+    assert.ok(drawer.querySelector('[data-review-slot="alerts"]')?.textContent.includes("多 Worker 修改重叠"));
+
+    // 3. Uncheck @api -> clears stale worker-overlap and updates badge to 预检通过, keeping @api visible in sidebar
+    const apiCheckbox = drawer.querySelector('input[data-action="review-toggle-worker"][data-worker="api"]');
+    assert.ok(apiCheckbox?.checked, "Expected checked @api checkbox");
+    apiCheckbox.checked = false;
+    apiCheckbox.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    await waitMs(150);
+    await flushMicrotasks();
+
+    assert.ok(
+      calledTools.some(
+        (c) =>
+          c.name === "magpie_ui_preview_worktree_diff" &&
+          c.args.preflightOnly === true &&
+          Array.isArray(c.args.workers) &&
+          c.args.workers.length === 2 &&
+          c.args.workers.includes("core") &&
+          c.args.workers.includes("auth"),
+      ),
+      "Unchecking @api must call preflightOnly for ['core', 'auth']",
+    );
+    assert.ok(headerSlot.textContent.includes("预检通过"), "Unchecking overlapping @api must update badge to 预检通过");
+    assert.ok(headerSlot.querySelector(".badge-pass"), "Badge must be green .badge-pass when selection is clean");
+    assert.equal(
+      drawer.querySelector('[data-review-slot="alerts"]')?.textContent.trim(),
+      "",
+      "Overlap alert must clear",
+    );
+    assert.ok(
+      drawer.querySelector('input[data-action="review-toggle-worker"][data-worker="api"]'),
+      "Unchecked @api worker must remain visible in sidebar",
+    );
+
+    // 4. Uncheck @core -> reports unmerged-dependency for remaining checked @auth
+    const coreCheckbox = drawer.querySelector('input[data-action="review-toggle-worker"][data-worker="core"]');
+    assert.ok(coreCheckbox?.checked, "Expected checked @core checkbox");
+    coreCheckbox.checked = false;
+    coreCheckbox.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    await waitMs(150);
+    await flushMicrotasks();
+
+    assert.ok(headerSlot.textContent.includes("1 项预检冲突"), "Unchecking upstream @core must show 1 conflict");
+    const alertsText = drawer.querySelector('[data-review-slot="alerts"]')?.textContent || "";
+    assert.ok(alertsText.includes("存在未合并的上游依赖"), "Conflict banner must report unmerged-dependency");
+    assert.ok(alertsText.includes("@core"), "Conflict banner must mention missing @core dependency");
+    const checkCoreAction = drawer.querySelector('[data-action="review-check-worker"][data-worker="core"]');
+    assert.ok(checkCoreAction, "Conflict banner must offer quick-action to check @core");
+
+    // 5. Out-of-order stale preflight responses are ignored
+    previewHandler = (args, resolve) => {
+      if (args.preflightOnly) {
+        deferredResponses.push({ args, resolve });
+        return "__DEFERRED__";
+      }
+      return { content: [], structuredContent: { swarm: baseSwarm, diffPreview: makeFullPreview() } };
+    };
+    // Toggle 1: check @core (would be clean)
+    checkCoreAction.click();
+    await waitMs(150);
+    // Toggle 2: check @api (has overlap)
+    const apiCheckbox2 = drawer.querySelector('input[data-action="review-toggle-worker"][data-worker="api"]');
+    apiCheckbox2.checked = true;
+    apiCheckbox2.dispatchEvent(new MiniEvent("click", { bubbles: true }));
+    await waitMs(150);
+    assert.equal(deferredResponses.length, 2, "Expected 2 in-flight preflight requests");
+    // Resolve second (newer) request first, then resolve first (stale) request
+    deferredResponses[1].resolve({
+      content: [],
+      structuredContent: { swarm: baseSwarm, diffPreview: computeMockPreflight(deferredResponses[1].args.workers) },
+    });
+    await flushMicrotasks();
+    assert.ok(headerSlot.textContent.includes("1 项预检冲突"), "Newer response must apply overlap conflict");
+    deferredResponses[0].resolve({
+      content: [],
+      structuredContent: { swarm: baseSwarm, diffPreview: computeMockPreflight(deferredResponses[0].args.workers) },
+    });
+    await flushMicrotasks();
+    assert.ok(
+      headerSlot.textContent.includes("1 项预检冲突"),
+      "Stale earlier preflight response must be ignored and not overwrite newer conflicts",
+    );
+
+    // 6. Incremental slot updates preserve scrollTop and focus across background renderAll() polls
+    const sidebarEl = drawer.querySelector('[data-review-slot="sidebar"]');
+    const diffCodeEl = drawer.querySelector(".review-diff-code");
+    assert.ok(sidebarEl && diffCodeEl, "Expected .review-sidebar and .review-diff-code");
+    sidebarEl.scrollTop = 140;
+    diffCodeEl.scrollTop = 280;
+    diffCodeEl.focus();
+    assert.strictEqual(document.activeElement, diffCodeEl);
+
+    nextPollSwarm = { ...baseSwarm, updatedAt: "2026-12-23T00:02:00.000Z" };
+    pushToolResult({
+      swarm: nextPollSwarm,
+      swarms: [
+        {
+          swarmId: nextPollSwarm.swarmId,
+          title: nextPollSwarm.title,
+          status: nextPollSwarm.status,
+          workerCount: 3,
+          doneCount: 3,
+          boardCount: 0,
+        },
+      ],
+      gateway: { online: true, baseUrl: "http://127.0.0.1:3425", defaultModel: "codex/gpt-6.1-terra", models: [] },
+    });
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.strictEqual(
+      drawer.querySelector('[data-review-slot="sidebar"]'),
+      sidebarEl,
+      "Background poll must keep the same .review-sidebar DOM node",
+    );
+    assert.strictEqual(
+      drawer.querySelector(".review-diff-code"),
+      diffCodeEl,
+      "Background poll must keep the same .review-diff-code DOM node",
+    );
+    assert.equal(sidebarEl.scrollTop, 140, "Background poll must preserve .review-sidebar scrollTop");
+    assert.equal(diffCodeEl.scrollTop, 280, "Background poll must preserve .review-diff-code scrollTop");
+    assert.strictEqual(document.activeElement, diffCodeEl, "Background poll must preserve active keyboard focus");
+
+    // Close drawer before testing deep-link omitted file auto-fetch
+    document.dispatchEvent(new MiniEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }));
+    assert.equal(drawer.classList.contains("hidden"), true);
+
+    // 7. Deep-link to budget-omitted file via review-worktree-file auto-fetches single-file diff, with retry on failure
+    let singleFileAttempts = 0;
+    previewHandler = (args) => {
+      if (args.preflightOnly) {
+        return {
+          content: [],
+          structuredContent: { swarm: baseSwarm, diffPreview: computeMockPreflight(args.workers) },
+        };
+      }
+      if (args.file === "src/api/large.ts") {
+        singleFileAttempts += 1;
+        if (singleFileAttempts === 1) {
+          return { isError: true, content: [{ type: "text", text: "单文件差异读取失败" }] };
+        }
+        return {
+          content: [],
+          structuredContent: {
+            swarm: baseSwarm,
+            diffPreview: {
+              ok: true,
+              conflicts: [],
+              totalFiles: 1,
+              truncated: false,
+              file: "src/api/large.ts",
+              workers: [
+                {
+                  name: "api",
+                  status: "done",
+                  conflicts: [],
+                  files: [
+                    {
+                      path: "src/api/large.ts",
+                      status: "added",
+                      binary: false,
+                      patch:
+                        "--- /dev/null\n+++ b/src/api/large.ts\n@@ -0,0 +1,2 @@\n+export const big = 42;\n+export const ok = true;",
+                      truncated: false,
+                      omitted: false,
+                      conflicts: [],
+                    },
+                  ],
+                },
+              ],
+            },
+          },
+        };
+      }
+      return { content: [], structuredContent: { swarm: baseSwarm, diffPreview: makeFullPreview() } };
+    };
+
+    const largeChip = document.querySelector(
+      '.file-chip[data-action="review-worktree-file"][data-worker-name="api"][data-file-path="src/api/large.ts"]',
+    );
+    assert.ok(largeChip, "Expected review-worktree-file chip for src/api/large.ts");
+    largeChip.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(
+      singleFileAttempts,
+      1,
+      "Deep-linking an omitted file must automatically trigger a single-file diff fetch",
+    );
+    const retryFileBtn = drawer.querySelector('[data-action="review-retry-file"]');
+    assert.ok(retryFileBtn, "Failed single-file diff fetch must render an explicit retry button");
+    retryFileBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.equal(singleFileAttempts, 2, "Clicking retry-file button must re-fetch the omitted file diff");
+    assert.ok(
+      drawer.querySelector('[data-review-slot="diff"]')?.textContent.includes("+export const big = 42;"),
+      "Retried single-file diff must render the returned patch",
+    );
+
+    // Close drawer before testing incomplete/empty/partial/state-mismatched preview & preflight responses
+    document.dispatchEvent(new MiniEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }));
+    assert.equal(drawer.classList.contains("hidden"), true);
+
+    // 8. Empty preview & preflight ({ ok: true, workers: [], conflicts: [], totalFiles: 0 }) with 3 completed worktrees
+    // must NOT reuse stale snapshot state or show green 预检通过 / 已选 3 / 3
+    previewHandler = (args) => ({
+      content: [],
+      structuredContent: {
+        swarm: baseSwarm,
+        diffPreview: {
+          ok: true,
+          ...(args.preflightOnly ? { preflightOnly: true } : {}),
+          workers: [],
+          conflicts: [],
+          totalFiles: 0,
+          truncated: false,
+        },
+      },
+    });
+    mergeBtn.click();
+    await flushMicrotasks();
+    await waitMs(150);
+    await flushMicrotasks();
+
+    const emptyHeaderSlot = drawer.querySelector('[data-review-slot="header-status"]');
+    const emptyAlertsSlot = drawer.querySelector('[data-review-slot="alerts"]');
+    const emptyFooterSlot = drawer.querySelector('[data-review-slot="footer"]');
+    assert.ok(emptyHeaderSlot?.textContent.includes("预检失败"), "Empty preview/preflight must render red 预检失败");
+    assert.equal(
+      emptyHeaderSlot?.textContent.includes("预检通过"),
+      false,
+      "Empty preview/preflight must never render 预检通过",
+    );
+    assert.equal(
+      emptyHeaderSlot?.querySelector(".badge-pass"),
+      null,
+      "Empty preview/preflight must not render .badge-pass",
+    );
+    assert.equal(
+      emptyFooterSlot?.textContent.includes("已选 3 / 3"),
+      false,
+      "Empty preview must not reuse stale snapshot count (已选 3 / 3)",
+    );
+    assert.ok(
+      emptyFooterSlot?.textContent.includes("已选 0 / 0 个工作树（0 个已完成可合并）"),
+      `Empty preview footer must reflect 0 returned worktrees, got: ${emptyFooterSlot?.textContent}`,
+    );
+    assert.equal(
+      drawer.querySelector('[data-action="review-request-merge"]')?.disabled,
+      true,
+      "Merge button must be disabled when preview returns empty workers",
+    );
+    assert.ok(
+      emptyAlertsSlot?.textContent.includes("@core") &&
+        emptyAlertsSlot?.textContent.includes("@auth") &&
+        emptyAlertsSlot?.textContent.includes("@api") &&
+        emptyAlertsSlot?.textContent.includes("刷新"),
+      `Empty preview alert must report missing worktrees and prompt for refresh, got: ${emptyAlertsSlot?.textContent}`,
+    );
+    const emptyRefreshBtn = emptyAlertsSlot?.querySelector('[data-action="review-retry-preview"]');
+    assert.ok(emptyRefreshBtn, "Empty preview alert must provide a refresh action button");
+
+    // 9. Partially missing preflight (full preview has 3 workers, preflight returns only 2: core & auth, missing api)
+    previewHandler = (args) => {
+      if (args.preflightOnly) {
+        return {
+          content: [],
+          structuredContent: {
+            swarm: baseSwarm,
+            diffPreview: {
+              ok: true,
+              preflightOnly: true,
+              conflicts: [],
+              totalFiles: 3,
+              truncated: false,
+              workers: [
+                { name: "core", status: "done", diffStat: "", conflicts: [], files: [], truncated: false },
+                { name: "auth", status: "done", diffStat: "", conflicts: [], files: [], truncated: false },
+              ],
+            },
+          },
+        };
+      }
+      return { content: [], structuredContent: { swarm: baseSwarm, diffPreview: makeFullPreview() } };
+    };
+    emptyRefreshBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.ok(
+      emptyHeaderSlot?.textContent.includes("预检失败"),
+      "Partially missing preflight must render red 预检失败",
+    );
+    assert.equal(
+      emptyHeaderSlot?.textContent.includes("预检通过"),
+      false,
+      "Partially missing preflight must never render 预检通过",
+    );
+    assert.ok(
+      emptyAlertsSlot?.textContent.includes("@api") && emptyAlertsSlot?.textContent.includes("刷新"),
+      `Partially missing preflight alert must name missing @api and prompt for refresh, got: ${emptyAlertsSlot?.textContent}`,
+    );
+    assert.ok(
+      emptyAlertsSlot?.querySelector('[data-action="review-refresh"]'),
+      "Partially missing preflight alert must provide a review-refresh button",
+    );
+    assert.equal(
+      drawer.querySelector('[data-action="review-request-merge"]')?.disabled,
+      true,
+      "Merge button must be disabled when preflight result is incomplete",
+    );
+
+    // 10. Partially missing in BOTH full preview and preflight (only core & auth returned, api missing)
+    const partialFull = makeFullPreview({
+      ok: true,
+      conflicts: [],
+      totalFiles: 3,
+      workers: makeFullPreview().workers.filter((w) => w.name !== "api"),
+    });
+    previewHandler = (args) => {
+      if (args.preflightOnly) {
+        return {
+          content: [],
+          structuredContent: {
+            swarm: baseSwarm,
+            diffPreview: {
+              ok: true,
+              preflightOnly: true,
+              conflicts: [],
+              totalFiles: 3,
+              truncated: false,
+              workers: [
+                { name: "core", status: "done", diffStat: "", conflicts: [], files: [], truncated: false },
+                { name: "auth", status: "done", diffStat: "", conflicts: [], files: [], truncated: false },
+              ],
+            },
+          },
+        };
+      }
+      return { content: [], structuredContent: { swarm: baseSwarm, diffPreview: partialFull } };
+    };
+    const partialRefreshBtn = emptyAlertsSlot?.querySelector('[data-action="review-refresh"]');
+    assert.ok(partialRefreshBtn);
+    partialRefreshBtn.click();
+    await flushMicrotasks();
+    await waitMs(150);
+    await flushMicrotasks();
+
+    assert.ok(
+      emptyHeaderSlot?.textContent.includes("预检失败"),
+      "Partially missing full preview must render red 预检失败",
+    );
+    assert.equal(
+      emptyHeaderSlot?.textContent.includes("预检通过"),
+      false,
+      "Partially missing full preview must never render 预检通过",
+    );
+    assert.equal(
+      emptyFooterSlot?.textContent.includes("已选 3 / 3"),
+      false,
+      "Partially missing full preview must not show stale 已选 3 / 3",
+    );
+    assert.ok(
+      emptyAlertsSlot?.textContent.includes("@api") && emptyAlertsSlot?.textContent.includes("刷新"),
+      `Partially missing full preview alert must mention @api and prompt for refresh, got: ${emptyAlertsSlot?.textContent}`,
+    );
+    assert.equal(
+      drawer.querySelector('[data-action="review-request-merge"]')?.disabled,
+      true,
+      "Merge button must be disabled when full preview is missing expected worktrees",
+    );
+
+    // 11. Worker state mismatch in preflight (api status drifted from done -> failed) must be rejected with refresh prompt
+    previewHandler = (args) => {
+      if (args.preflightOnly) {
+        return {
+          content: [],
+          structuredContent: {
+            swarm: baseSwarm,
+            diffPreview: {
+              ok: true,
+              preflightOnly: true,
+              conflicts: [],
+              totalFiles: 5,
+              truncated: false,
+              workers: [
+                { name: "core", status: "done", diffStat: "", conflicts: [], files: [], truncated: false },
+                { name: "auth", status: "done", diffStat: "", conflicts: [], files: [], truncated: false },
+                { name: "api", status: "failed", diffStat: "", conflicts: [], files: [], truncated: false },
+              ],
+            },
+          },
+        };
+      }
+      return { content: [], structuredContent: { swarm: baseSwarm, diffPreview: makeFullPreview() } };
+    };
+    const stateRetryBtn = emptyAlertsSlot?.querySelector('[data-action="review-retry-preview"]');
+    assert.ok(stateRetryBtn, "Expected review-retry-preview button on incomplete full preview");
+    stateRetryBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.ok(
+      emptyHeaderSlot?.textContent.includes("预检失败"),
+      "Worker status drift in preflight must render red 预检失败",
+    );
+    assert.equal(
+      emptyHeaderSlot?.textContent.includes("预检通过"),
+      false,
+      "Worker status drift in preflight must never render 预检通过",
+    );
+    assert.ok(
+      emptyAlertsSlot?.textContent.includes("@api") &&
+        emptyAlertsSlot?.textContent.includes("done -> failed") &&
+        emptyAlertsSlot?.textContent.includes("刷新"),
+      `Worker status drift alert must report state change and prompt for refresh, got: ${emptyAlertsSlot?.textContent}`,
+    );
+    assert.equal(
+      drawer.querySelector('[data-action="review-request-merge"]')?.disabled,
+      true,
+      "Merge button must be disabled when worker status drifted in preflight",
+    );
+  } finally {
+    for (const id of timers) clearTimeout(id);
+    for (const id of intervals) clearInterval(id);
+    timers.clear();
+    intervals.clear();
+  }
+}
+
 if (process.argv[1] && path.resolve(process.argv[1]) === __filename) {
   runSwarmUiKeyboardRegressionTest()
     .then(() => runSwarmUiMergeStateRegressionTest())
     .then(() => runSwarmUiVerifyDrawerRegressionTest())
+    .then(() => runSwarmUiReviewDrawerPreflightRegressionTest())
     .then(() => {
       console.log(
-        "[ui-a11y-test] OK: polling reorder focus/expansion, member removal focus fallback, Escape drawer focus return, preset undo, clone permission preservation, merge state/banner alignment, and inline verification log drawer verified.",
+        "[ui-a11y-test] OK: polling reorder focus/expansion, member removal focus fallback, Escape drawer focus return, preset undo, clone permission preservation, merge state/banner alignment, inline verification log drawer, and review drawer selection preflight/slot updates verified.",
       );
     })
     .catch((err) => {

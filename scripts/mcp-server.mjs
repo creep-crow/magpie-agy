@@ -1633,6 +1633,11 @@ const TOOL_DEFINITIONS = [
           type: "integer",
           description: "Optional maximum byte budget for returned unified diffs.",
         },
+        preflightOnly: {
+          type: "boolean",
+          description:
+            "Optional. When true, run conflict and DAG dependency preflight over requested workers without computing file patches.",
+        },
       },
       required: ["swarmId"],
     },
@@ -1957,10 +1962,12 @@ class MagpieMcpServer {
     const workers = normalizeOptionalWorkerFilterArg(args.workers);
     const file = typeof args.file === "string" && args.file.trim() ? args.file.trim() : undefined;
     const maxBytes = Number.isFinite(Number(args.maxBytes)) ? Number(args.maxBytes) : undefined;
+    const preflightOnly = Boolean(args.preflightOnly);
     const { snapshot, diffPreview } = await previewMagpieSwarmWorktrees(swarmId, process.env, {
       ...(workers !== undefined ? { workers } : {}),
       ...(file ? { file } : {}),
       ...(maxBytes !== undefined ? { maxBytes } : {}),
+      ...(preflightOnly ? { preflightOnly: true } : {}),
     });
     return {
       text: formatWorktreeDiffMarkdown(snapshot, diffPreview),

@@ -951,6 +951,7 @@ test("mergeSwarmWorktrees detects HEAD drift (main-advanced) and aborts atomical
 test("mergeSwarmWorktrees rolls back all prior file writes, deletes, and created dirs on mid-apply I/O failure", async () => {
   const { repoDir, dataDir } = await initTempGitRepo("magpie-wt-rollback-");
   const worktrees = [];
+  const originalCopyFile = fsp.copyFile;
   try {
     await fsp.writeFile(path.join(repoDir, "a.txt"), "original-a\n", "utf8");
     await fsp.writeFile(path.join(repoDir, "b.txt"), "original-b\n", "utf8");
@@ -968,14 +969,23 @@ test("mergeSwarmWorktrees rolls back all prior file writes, deletes, and created
     worktrees.push(wt);
 
     // Worker modifies a.txt, deletes b.txt, adds newdir/nested/c.txt, and replaces directory z-dir with a regular file.
-    // Because plannedOperations are sorted by path, a.txt, b.txt, and newdir/nested/c.txt are applied BEFORE z-dir,
-    // where copyFile(src, repoDir/z-dir) fails deterministically with EISDIR (even as root).
+    // Simulate a deterministic mid-apply I/O failure on z-dir after earlier operations have already been applied.
     await fsp.writeFile(path.join(wt.worktreePath, "a.txt"), "worker-modified-a\n", "utf8");
     await fsp.rm(path.join(wt.worktreePath, "b.txt"));
     await fsp.mkdir(path.join(wt.worktreePath, "newdir", "nested"), { recursive: true });
     await fsp.writeFile(path.join(wt.worktreePath, "newdir", "nested", "c.txt"), "worker-new-c\n", "utf8");
     await fsp.rm(path.join(wt.worktreePath, "z-dir"), { recursive: true, force: true });
     await fsp.writeFile(path.join(wt.worktreePath, "z-dir"), "worker-file-replacing-dir\n", "utf8");
+
+    const targetZPath = path.join(repoDir, "z-dir");
+    fsp.copyFile = async (src, dest, ...rest) => {
+      if (path.resolve(String(dest)) === path.resolve(targetZPath)) {
+        const err = new Error("EACCES: simulated mid-apply copy failure for z-dir");
+        err.code = "EACCES";
+        throw err;
+      }
+      return originalCopyFile.call(fsp, src, dest, ...rest);
+    };
 
     await assert.rejects(
       () =>
@@ -994,6 +1004,7 @@ test("mergeSwarmWorktrees rolls back all prior file writes, deletes, and created
     assert.equal(await fsp.readFile(path.join(repoDir, "z-dir", "placeholder.txt"), "utf8"), "keep-me\n");
     assert.equal(runGitSync(["status", "--porcelain"], repoDir), "");
   } finally {
+    fsp.copyFile = originalCopyFile;
     if (worktrees.length > 0) {
       await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
     }
@@ -1029,7 +1040,13 @@ test("mergeSwarmWorktrees records unrecoverable rollback paths and preserves the
     await fsp.writeFile(path.join(wt.worktreePath, "z-dir"), "worker-file-replacing-dir\n", "utf8");
 
     const targetAPath = path.join(repoDir, "a.txt");
+    const targetZPath = path.join(repoDir, "z-dir");
     fsp.copyFile = async (src, dest, ...rest) => {
+      if (path.resolve(String(dest)) === path.resolve(targetZPath)) {
+        const err = new Error("EACCES: simulated mid-apply copy failure for z-dir");
+        err.code = "EACCES";
+        throw err;
+      }
       if (
         typeof src === "string" &&
         src.includes("magpie-merge-backup-") &&

@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { mapWithConcurrency } from "./concurrency.mjs";
 import { getSessionsDir, isTosBlockedModel, normalizeBlockedProviders, resolveRuntimeConfig } from "./config.mjs";
 import { buildUserMessageContent, materializeContextForModel, preloadRawContextSpecs } from "./context-loader.mjs";
 import { enforcePersistedHistoryBudget } from "./history-budget.mjs";
@@ -1174,43 +1175,34 @@ export async function runMagpieBatch(params = {}, env = process.env) {
   const sharedCwd = params.cwd || process.cwd();
   const startedAt = Date.now();
 
-  const results = new Array(items.length);
-  let cursor = 0;
-
-  async function worker() {
-    while (true) {
-      const idx = cursor++;
-      if (idx >= items.length) return;
-      const item = items[idx] || {};
-      const label = item.name || `task_${idx + 1}`;
-      try {
-        const res = await askMagpieModel(
-          {
-            prompt: item.prompt,
-            model: item.model || params.defaultModel,
-            system: item.system || params.system,
-            files: Array.isArray(item.files) ? item.files : [],
-            cwd: item.cwd || sharedCwd,
-            reasoningEffort: item.reasoningEffort ?? params.reasoningEffort,
-            serviceTier: item.serviceTier ?? params.serviceTier,
-            saveToFile: item.saveToFile,
-            maxTokens: item.maxTokens || params.maxTokens,
-            endpoint: item.endpoint || params.endpoint,
-          },
-          env,
-        );
-        results[idx] = { ok: true, name: label, ...res };
-      } catch (err) {
-        results[idx] = {
-          ok: false,
-          name: label,
-          error: err instanceof Error ? err.message : String(err),
-        };
-      }
+  const results = await mapWithConcurrency(items, concurrency, async (rawItem, idx) => {
+    const item = rawItem || {};
+    const label = item.name || `task_${idx + 1}`;
+    try {
+      const res = await askMagpieModel(
+        {
+          prompt: item.prompt,
+          model: item.model || params.defaultModel,
+          system: item.system || params.system,
+          files: Array.isArray(item.files) ? item.files : [],
+          cwd: item.cwd || sharedCwd,
+          reasoningEffort: item.reasoningEffort ?? params.reasoningEffort,
+          serviceTier: item.serviceTier ?? params.serviceTier,
+          saveToFile: item.saveToFile,
+          maxTokens: item.maxTokens || params.maxTokens,
+          endpoint: item.endpoint || params.endpoint,
+        },
+        env,
+      );
+      return { ok: true, name: label, ...res };
+    } catch (err) {
+      return {
+        ok: false,
+        name: label,
+        error: err instanceof Error ? err.message : String(err),
+      };
     }
-  }
-
-  await Promise.all(Array.from({ length: Math.min(concurrency, items.length) }, () => worker()));
+  });
 
   return {
     wallTimeMs: Date.now() - startedAt,

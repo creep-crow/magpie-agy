@@ -1247,6 +1247,244 @@ test("failed upstream verifyCommand blocks downstream and merge, then explicit r
   }
 });
 
+test("fan-in createWorkerWorktree rejects symlink-blocked and unresolved-base-commit upstreams without creating stale worktree or branch", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-stage-fanin-blocked-");
+  const outsideDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-stage-fanin-outside-"));
+  const worktrees = [];
+
+  try {
+    const secretFile = path.join(outsideDir, "secret.txt");
+    await fsp.writeFile(secretFile, "TOP_SECRET", "utf8");
+
+    const wtA = await createWorkerWorktree({
+      swarmId: "swarm-fanin-blocked",
+      workerName: "upA",
+      workspaceRoot: repoDir,
+      dataDir,
+    });
+    worktrees.push(wtA);
+    await fsp.writeFile(path.join(wtA.worktreePath, "a.txt"), "from-a\n", "utf8");
+
+    const wtB = await createWorkerWorktree({
+      swarmId: "swarm-fanin-blocked",
+      workerName: "upB",
+      workspaceRoot: repoDir,
+      dataDir,
+    });
+    worktrees.push(wtB);
+    await fsp.writeFile(path.join(wtB.worktreePath, "b.txt"), "from-b\n", "utf8");
+    await fsp.symlink(secretFile, path.join(wtB.worktreePath, "evil_link.txt"));
+
+    // 1. Fan-in with symlink-blocked upstream must fail before creating worktree or branch
+    await assert.rejects(
+      () =>
+        createWorkerWorktree({
+          swarmId: "swarm-fanin-blocked",
+          workerName: "fanin-symlink",
+          workspaceRoot: repoDir,
+          dataDir,
+          upstreamWorktrees: [
+            {
+              name: "upA",
+              worktreePath: wtA.worktreePath,
+              baseCommit: wtA.baseCommit,
+              dependsOn: [],
+            },
+            {
+              name: "upB",
+              worktreePath: wtB.worktreePath,
+              baseCommit: wtB.baseCommit,
+              dependsOn: [],
+            },
+          ],
+        }),
+      (err) => {
+        assert.equal(err?.code, "WORKTREE_STAGING_CONFLICT");
+        assert.deepEqual(err?.conflicts, [
+          {
+            file: "evil_link.txt",
+            reason: "symlink-blocked",
+            workers: ["upB"],
+          },
+        ]);
+        return true;
+      },
+    );
+
+    const symlinkWorktreeDir = path.join(dataDir, "worktrees", "swarm-fanin-blocked", "fanin-symlink");
+    assert.equal(fs.existsSync(symlinkWorktreeDir), false, "Failed fan-in must not leave a stale worktree directory");
+    assert.equal(
+      runGitSync(["branch", "--list", "magpie-swarm/swarm-fanin-blocked/fanin-symlink"], repoDir),
+      "",
+      "Failed fan-in must not leave a stale git branch",
+    );
+
+    // 2. Remove symlink and verify unresolved-base-commit upstream is also rejected cleanly
+    await fsp.rm(path.join(wtB.worktreePath, "evil_link.txt"), { force: true });
+
+    await assert.rejects(
+      () =>
+        createWorkerWorktree({
+          swarmId: "swarm-fanin-blocked",
+          workerName: "fanin-bad-base",
+          workspaceRoot: repoDir,
+          dataDir,
+          upstreamWorktrees: [
+            {
+              name: "upA",
+              worktreePath: wtA.worktreePath,
+              baseCommit: wtA.baseCommit,
+              dependsOn: [],
+            },
+            {
+              name: "upB",
+              worktreePath: wtB.worktreePath,
+              baseCommit: "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef",
+              dependsOn: [],
+            },
+          ],
+        }),
+      (err) => {
+        assert.equal(err?.code, "WORKTREE_STAGING_CONFLICT");
+        assert.deepEqual(err?.conflicts, [
+          {
+            file: "*",
+            reason: "unresolved-base-commit",
+            workers: ["upB"],
+          },
+        ]);
+        return true;
+      },
+    );
+
+    const badBaseWorktreeDir = path.join(dataDir, "worktrees", "swarm-fanin-blocked", "fanin-bad-base");
+    assert.equal(fs.existsSync(badBaseWorktreeDir), false, "Failed fan-in must not leave a stale worktree directory");
+    assert.equal(
+      runGitSync(["branch", "--list", "magpie-swarm/swarm-fanin-blocked/fanin-bad-base"], repoDir),
+      "",
+      "Failed fan-in must not leave a stale git branch",
+    );
+
+    const clean = await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees });
+    assert.deepEqual(clean.errors, []);
+    assert.equal(runGitSync(["branch", "--list", "magpie-swarm/*"], repoDir), "");
+  } finally {
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(outsideDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("startMagpieSwarm fails worker with structured stagingConflicts when snapshot detects blocked symlink", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-stage-snapshot-blocked-");
+  const outsideDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-stage-snapshot-outside-"));
+  const stepCounts = new Map();
+  let consumerCalls = 0;
+
+  const secretFile = path.join(outsideDir, "secret.txt");
+  await fsp.writeFile(secretFile, "TOP_SECRET", "utf8");
+
+  const gateway = await startScriptedGateway(async ({ workerName }) => {
+    const step = (stepCounts.get(workerName) || 0) + 1;
+    stepCounts.set(workerName, step);
+
+    if (workerName === "producer") {
+      if (step === 1) {
+        return makeToolCallResponse([{ name: "write_file", arguments: { path: "legit.txt", content: "safe\n" } }]);
+      }
+      // Plant a blocked symlink in the isolated producer worktree right before finish_task triggers snapshotting
+      const worktreesBase = path.join(dataDir, "worktrees");
+      const swarmDirs = await fsp.readdir(worktreesBase);
+      for (const sDir of swarmDirs) {
+        const producerWt = path.join(worktreesBase, sDir, "producer");
+        if (fs.existsSync(producerWt)) {
+          await fsp.symlink(secretFile, path.join(producerWt, "evil_link.txt"));
+          break;
+        }
+      }
+      return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Producer done" } }]);
+    }
+
+    if (workerName === "consumer") {
+      consumerCalls++;
+      return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Consumer done" } }]);
+    }
+
+    return makeToolCallResponse([{ name: "finish_task", arguments: { summary: "Done" } }]);
+  });
+
+  try {
+    const baseEnv = { ...process.env, PLUGIN_DATA: dataDir };
+
+    const { snapshot: snap } = await startMagpieSwarm(
+      {
+        title: "Reject blocked snapshot changes",
+        model: "mock/test-model",
+        endpoint: "chat",
+        workspaceRoot: repoDir,
+        isolatedWorktree: true,
+        autoMergeWorktrees: true,
+        configOverrides: { baseUrl: gateway.baseUrl, stream: false, apiKey: "test-key" },
+        workers: [
+          {
+            name: "producer",
+            role: "author",
+            allowWrite: true,
+            task: "Write legit.txt and finish",
+          },
+          {
+            name: "consumer",
+            role: "author",
+            allowWrite: true,
+            dependsOn: ["producer"],
+            task: "Consume producer output",
+          },
+        ],
+      },
+      baseEnv,
+    );
+
+    assert.equal(snap.status, "failed");
+    const producer = snap.workers.find((w) => w.name === "producer");
+    const consumer = snap.workers.find((w) => w.name === "consumer");
+
+    assert.equal(producer?.status, "failed");
+    assert.match(String(producer?.error || ""), /evil_link\.txt.*symlink-blocked/);
+    assert.deepEqual(producer?.stagingConflicts, [
+      {
+        file: "evil_link.txt",
+        reason: "symlink-blocked",
+        workers: ["producer"],
+      },
+    ]);
+    assert.equal(
+      producer?.snapshotCommit,
+      producer?.baseCommit,
+      "Blocked snapshot must not advance worker.snapshotCommit",
+    );
+
+    assert.equal(consumer?.status, "failed");
+    assert.match(String(consumer?.error || ""), /Skipped because upstream dependency "producer" failed/);
+    assert.equal(consumerCalls, 0, "Downstream consumer must not run when upstream snapshot is blocked");
+    assert.equal(fs.existsSync(path.join(repoDir, "legit.txt")), false, "Blocked worker edits must not merge to main");
+    assert.equal(fs.existsSync(path.join(repoDir, "evil_link.txt")), false);
+
+    if (producer?.worktreePath) {
+      const clean = await cleanupSwarmWorktrees({
+        workspaceRoot: repoDir,
+        worktrees: [{ worktreePath: producer.worktreePath, branch: producer.branch }],
+      });
+      assert.deepEqual(clean.errors, []);
+    }
+    assert.equal(runGitSync(["branch", "--list", "magpie-swarm/*"], repoDir), "");
+  } finally {
+    await gateway.close();
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(outsideDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
 test("mergeSwarmWorktrees handles single-level and nested directory-to-file replacements without EISDIR", async () => {
   const { repoDir, dataDir } = await initTempGitRepo("magpie-dir-to-file-merge-");
   const worktrees = [];

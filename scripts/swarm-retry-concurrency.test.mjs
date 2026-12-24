@@ -884,3 +884,70 @@ test("explicit partial merge blocks concurrent retryFailedWorkers across await p
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
 });
+
+test("postToMagpieSwarm rejects waking a worker while an active manual merge holds the lock, preventing worktree loss", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-merge-vs-post-");
+  const mergeEntered = createDeferred();
+  const releaseMerge = createDeferred();
+
+  const { swarmId, env, gateway, failedSnap } = await setupFailedDagWithStaleDownstreamWorktree(repoDir, dataDir, {
+    includeDoneWorker: true,
+    doneWorkerIsolatedWorktree: true,
+  });
+
+  const doneWorker = failedSnap.workers.find((w) => w.name === "workerDone");
+  assert.ok(doneWorker?.worktreePath, "Expected workerDone to have an isolated worktree on disk");
+  await fsp.writeFile(path.join(doneWorker.worktreePath, "done-artifact.txt"), "done worker output\n", "utf8");
+
+  let mergePromise = null;
+  try {
+    mergePromise = mergeMagpieSwarmWorktrees(swarmId, env, {
+      allowPartialFinalize: true,
+      _mergeWorktrees: async (args) => {
+        mergeEntered.resolve(args);
+        await releaseMerge.promise;
+        return mergeSwarmWorktrees(args);
+      },
+    });
+
+    await mergeEntered.promise;
+
+    // While the manual merge holds the lock and is in progress, waking @workerDone must reject
+    await assert.rejects(
+      postToMagpieSwarm(
+        swarmId,
+        { from: "coordinator", to: ["@workerDone"], text: "Wake workerDone during active merge" },
+        env,
+      ),
+      /worktree merge is in progress/i,
+    );
+
+    // workerDone must not have been redispatched and its worktree must remain intact until merge completes
+    assert.equal(gateway.getCalls("workerDone"), 1, "workerDone must not be redispatched while merge is in progress");
+    await fsp.access(doneWorker.worktreePath);
+    const midSnap = await getMagpieSwarmSnapshot(swarmId, env);
+    assert.equal(midSnap.status, "failed");
+    assert.equal(
+      midSnap.board.filter((m) => m.text.includes("Wake workerDone during active merge")).length,
+      0,
+      "Rejected postToMagpieSwarm must not append board messages",
+    );
+
+    // Releasing the merge completes cleanly without deleting a worktree from under a running worker
+    releaseMerge.resolve();
+    const { snapshot: finalizedSnap, mergeResult } = await mergePromise;
+    assert.equal(mergeResult.ok, true);
+    assert.equal(mergeResult.partialMergeFinalized, true);
+    assert.equal(finalizedSnap.partialMergeFinalized, true);
+    assert.equal(finalizedSnap.canRetryLive, false);
+    assert.equal(gateway.getCalls("workerDone"), 1, "workerDone must still have only its initial turn");
+    const mergedContent = await fsp.readFile(path.join(repoDir, "done-artifact.txt"), "utf8");
+    assert.equal(mergedContent, "done worker output\n");
+  } finally {
+    releaseMerge.resolve();
+    await mergePromise?.catch(() => {});
+    await waitForSwarmInactive(swarmId, env);
+    await gateway.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});

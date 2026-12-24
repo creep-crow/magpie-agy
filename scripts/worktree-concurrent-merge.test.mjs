@@ -376,6 +376,122 @@ for (const firstFinisher of ["w1", "w2"]) {
   });
 }
 
+test("concurrent identical ordinary worker selection via Promise.allSettled coalesces without rejecting", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-live-sel-coalesce-");
+
+  const gateway = await createMockGateway(async ({ workerName, callNumber }) => {
+    if (callNumber === 1) {
+      const toolCalls = [];
+      for (let i = 1; i <= 15; i++) {
+        toolCalls.push({
+          id: `tc-${workerName}-${i}`,
+          type: "function",
+          function: {
+            name: "write_file",
+            arguments: JSON.stringify({
+              path: `${workerName}-file-${i}.txt`,
+              content: `${workerName} payload ${i}\n`,
+            }),
+          },
+        });
+      }
+      return { toolCalls };
+    }
+    return {
+      toolCalls: [
+        {
+          id: `tc-done-${workerName}`,
+          type: "function",
+          function: {
+            name: "finish_task",
+            arguments: JSON.stringify({ summary: `${workerName} wrote 15 files` }),
+          },
+        },
+      ],
+    };
+  });
+
+  const env = {
+    ...process.env,
+    MAGPIE_BRIDGE_DATA_DIR: dataDir,
+  };
+
+  let swarmId = null;
+  try {
+    const started = await startMagpieSwarm(
+      {
+        title: "Concurrent identical ordinary selection",
+        workspaceRoot: repoDir,
+        model: LIVE_TEST_MODEL_ID,
+        endpoint: "chat",
+        allowWrite: true,
+        isolatedWorktree: true,
+        autoMergeWorktrees: false,
+        inheritWorkspaceRules: false,
+        background: false,
+        configOverrides: { baseUrl: gateway.baseUrl, apiKey: "mock-key" },
+        workers: [
+          {
+            name: "w1",
+            role: "author",
+            task: "Create 15 files for w1.",
+            allowWrite: true,
+            isolatedWorktree: true,
+          },
+          {
+            name: "w2",
+            role: "author",
+            task: "Create 15 files for w2.",
+            allowWrite: true,
+            isolatedWorktree: true,
+          },
+        ],
+      },
+      env,
+    );
+    swarmId = started.swarmId;
+
+    assert.equal(started.snapshot.status, "completed");
+    assert.ok(started.snapshot.workers.every((w) => w.status === "done" && Boolean(w.worktreePath)));
+
+    const settled = await Promise.allSettled([
+      mergeMagpieSwarmWorktrees(started.swarmId, env, { workers: ["w1"] }),
+      mergeMagpieSwarmWorktrees(started.swarmId, env, { workers: ["w1"] }),
+    ]);
+
+    assert.equal(settled[0].status, "fulfilled", `first call rejected: ${settled[0].reason}`);
+    assert.equal(settled[1].status, "fulfilled", `second call rejected: ${settled[1].reason}`);
+
+    const resA = settled[0].value;
+    const resB = settled[1].value;
+    assert.equal(resA.mergeResult.ok, true);
+    assert.equal(resB.mergeResult.ok, true);
+    assert.deepEqual(resA.mergeResult.mergedWorkers, ["w1"]);
+    assert.deepEqual(resB.mergeResult.mergedWorkers, ["w1"]);
+    assert.equal(resA.mergeResult.filesApplied.length, 15);
+    assert.equal(resB.mergeResult.filesApplied.length, 15);
+    assert.notStrictEqual(resA.mergeResult, resB.mergeResult);
+
+    for (const snap of [resA.snapshot, resB.snapshot]) {
+      assert.equal(snap.workers.find((w) => w.name === "w1").worktreePath, null);
+      assert.ok(snap.workers.find((w) => w.name === "w2").worktreePath, "unselected w2 worktree must remain");
+      const mergeMsgs = (snap.board || []).filter((m) =>
+        String(m.text || "").startsWith("Merged isolated worktrees cleanly:"),
+      );
+      assert.equal(mergeMsgs.length, 1, "expected exactly one merge board message for coalesced selection");
+    }
+
+    for (let i = 1; i <= 15; i++) {
+      assert.equal(fs.existsSync(path.join(repoDir, `w1-file-${i}.txt`)), true);
+      assert.equal(fs.existsSync(path.join(repoDir, `w2-file-${i}.txt`)), false);
+    }
+  } finally {
+    await waitForSwarmInactive(swarmId, env);
+    await gateway.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
 test("concurrent mergeMagpieSwarmWorktrees on evicted disk-only snapshot preserves all 30 files and returns fresh post-merge snapshots", async () => {
   const { tmpRoot, repoDir, dataDir, baseCommit } = await initTempGitRepo("magpie-disk-conc-");
   const env = { ...process.env, MAGPIE_BRIDGE_DATA_DIR: dataDir };

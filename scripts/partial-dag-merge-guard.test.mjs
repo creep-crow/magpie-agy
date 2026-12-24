@@ -986,10 +986,16 @@ for (const firstOrder of ["true-first", "false-first"]) {
 
       // Run both concurrent merges in a separate Node process with _localOnly: true
       // so there is no live runtime in memory and the disk entry point is exercised directly.
+      // Hold the .worktree-merge lock while issuing the first call so its pre-lock disk read
+      // completes and registers in worktreeMergeInFlight before the second call arrives,
+      // deterministically exercising both true-first and false-first overlap without libuv read races.
       const diskConcurrentScript = `
+        import path from "node:path";
         const { mergeMagpieSwarmWorktrees } = await import(${JSON.stringify(SWARM_ENGINE_URL)});
+        const { withJsonFileLock } = await import(${JSON.stringify(new URL("./json-store.mjs", import.meta.url).href)});
         const swarmId = process.env.TEST_SWARM_ID;
         const firstOrder = process.env.TEST_FIRST_ORDER;
+        const lockTarget = path.join(process.env.PLUGIN_DATA, "swarms", \`\${swarmId}.json.worktree-merge\`);
         const selection = ["A", "B"];
         const reqTrue = () => mergeMagpieSwarmWorktrees(swarmId, process.env, {
           workers: selection,
@@ -1001,9 +1007,23 @@ for (const firstOrder of ["true-first", "false-first"]) {
           allowPartialFinalize: false,
           _localOnly: true,
         });
-        const [resTrue, resFalse] = firstOrder === "true-first"
-          ? await Promise.all([reqTrue(), reqFalse()])
-          : (await Promise.all([reqFalse(), reqTrue()])).reverse();
+        let releaseLock;
+        const lockGate = new Promise((resolve) => { releaseLock = resolve; });
+        let lockAcquired;
+        const lockReady = new Promise((resolve) => { lockAcquired = resolve; });
+        const holder = withJsonFileLock(lockTarget, async () => {
+          lockAcquired();
+          await lockGate;
+        });
+        await lockReady;
+        const firstPromise = firstOrder === "true-first" ? reqTrue() : reqFalse();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        const secondPromise = firstOrder === "true-first" ? reqFalse() : reqTrue();
+        await new Promise((resolve) => setTimeout(resolve, 40));
+        releaseLock();
+        await holder;
+        const [firstRes, secondRes] = await Promise.all([firstPromise, secondPromise]);
+        const [resTrue, resFalse] = firstOrder === "true-first" ? [firstRes, secondRes] : [secondRes, firstRes];
         process.stdout.write(JSON.stringify({ resTrue, resFalse }));
       `;
 

@@ -4176,6 +4176,9 @@ export async function postToMagpieSwarm(
   const live = active && active.dataDir === dataDir ? active : getRecentRecoverableRuntime(dataDir, safeId);
 
   if (live) {
+    if (live._mergeInProgress) {
+      throw new Error(`Cannot post or wake workers in swarm "${safeId}" while a worktree merge is in progress.`);
+    }
     const entry = appendBoardMessage(live, { from, to, kind, text: cleanText });
 
     if (live.status !== "stopped") {

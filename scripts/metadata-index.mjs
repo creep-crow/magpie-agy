@@ -1,5 +1,6 @@
 import fsp from "node:fs/promises";
 import path from "node:path";
+import { mapWithConcurrency } from "./concurrency.mjs";
 
 const INDEX_VERSION = 2;
 const DEFAULT_REBUILD_CONCURRENCY = 32;
@@ -51,19 +52,6 @@ export async function writeJsonAtomic(filePath, data, { compact = false } = {}) 
       await fsp.rm(tmpPath, { force: true }).catch(() => {});
     }
   }
-}
-
-async function mapWithConcurrency(items, concurrency, worker) {
-  if (items.length === 0) return;
-  const limit = Math.max(1, Math.min(concurrency, items.length));
-  let nextIndex = 0;
-  const runners = Array.from({ length: limit }, async () => {
-    while (nextIndex < items.length) {
-      const idx = nextIndex++;
-      await worker(items[idx], idx);
-    }
-  });
-  await Promise.all(runners);
 }
 
 function toFileStatTuple(stat) {

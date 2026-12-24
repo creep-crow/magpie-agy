@@ -3,6 +3,7 @@ import fs from "node:fs";
 import fsp from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
+import { mapWithConcurrency } from "./concurrency.mjs";
 import { canonicalizeExistingPath, isSameOrInside } from "./workspace-paths.mjs";
 
 const GIT_MAX_BUFFER = 10 * 1024 * 1024;
@@ -192,24 +193,6 @@ async function hasStagedChanges(worktreePath) {
     if (err && err.exitCode === 1) return true;
     throw err;
   }
-}
-
-async function mapWithConcurrency(items, concurrency, fn) {
-  const list = Array.isArray(items) ? items : [];
-  if (list.length === 0) return [];
-  const limit = Math.max(1, Math.min(list.length, Number(concurrency) || DEFAULT_WORKTREE_CONCURRENCY));
-  const results = new Array(list.length);
-  let nextIndex = 0;
-
-  async function worker() {
-    while (nextIndex < list.length) {
-      const idx = nextIndex++;
-      results[idx] = await fn(list[idx], idx);
-    }
-  }
-
-  await Promise.all(Array.from({ length: limit }, () => worker()));
-  return results;
 }
 
 function sanitizeSegment(raw, fallback = "item") {

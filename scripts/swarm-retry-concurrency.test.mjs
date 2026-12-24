@@ -7,6 +7,7 @@ import path from "node:path";
 import test from "node:test";
 import {
   getActiveSwarmIds,
+  getMagpieSwarmDeltaSnapshot,
   getMagpieSwarmLiveMeta,
   getMagpieSwarmSnapshot,
   postToMagpieSwarm,
@@ -309,9 +310,13 @@ test("concurrent retryFailedWorkers reserves ownership synchronously, rejects du
     await cleanupEntered.promise;
     assert.equal(cleanupCalls, 1);
 
-    // While first retry is awaiting worktree cleanup, live meta must report canRetryLive: false
+    // While first retry is awaiting worktree cleanup, live meta, snapshots, and deltas must report canRetryLive: false
     const midMeta = getMagpieSwarmLiveMeta(swarmId, env);
     assert.equal(midMeta?.canRetryLive, false);
+    const midSnap = await getMagpieSwarmSnapshot(swarmId, env);
+    assert.equal(midSnap?.canRetryLive, false);
+    const midDelta = getMagpieSwarmDeltaSnapshot(swarmId, 0, env);
+    assert.equal(midDelta?.delta?.canRetryLive, false);
 
     // Second concurrent retry must reject immediately without mutating board or worktrees
     await assert.rejects(
@@ -514,6 +519,14 @@ test("failure inside cleanupSwarmWorktrees releases retry reservation and leaves
     const snapAfterFail = await getMagpieSwarmSnapshot(swarmId, env);
     assert.equal(snapAfterFail.status, "failed");
     assert.equal(snapAfterFail.canRetryLive, true, "Swarm must remain retryable after cleanup failure");
+    const metaAfterFail = getMagpieSwarmLiveMeta(swarmId, env);
+    assert.equal(metaAfterFail?.canRetryLive, true, "Live meta must report canRetryLive=true after cleanup failure");
+    const deltaAfterFail = getMagpieSwarmDeltaSnapshot(swarmId, 0, env);
+    assert.equal(
+      deltaAfterFail?.delta?.canRetryLive,
+      true,
+      "Delta must report canRetryLive=true after cleanup failure",
+    );
     assert.equal(
       snapAfterFail.workers.find((w) => w.name === "workerB").status,
       "failed",

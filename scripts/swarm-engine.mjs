@@ -3648,7 +3648,7 @@ function resolveInMemorySwarmSource(swarmId, env = process.env) {
     return {
       source: recent,
       board: Array.isArray(recent.board) ? recent.board : [],
-      canRetryLive: recent.status === "failed" && hasLiveRecoverableRuntime(dataDir, safeId),
+      canRetryLive: recent.status === "failed" && isRuntimeRetryableLive(dataDir, safeId),
       wallTimeMs: recent.wallTimeMs ?? 0,
     };
   }

@@ -1078,8 +1078,9 @@ function bumpRevision(runtime) {
   return runtime.revision;
 }
 
-function buildWorkerSnapshots(runtime) {
-  return runtime.workers.map((w) => ({
+function buildWorkerSnapshots(runtimeOrSnapshot) {
+  if (!Array.isArray(runtimeOrSnapshot?.workers)) return [];
+  return runtimeOrSnapshot.workers.map((w) => ({
     name: w.name,
     role: w.role,
     model: w.model,
@@ -1090,7 +1091,7 @@ function buildWorkerSnapshots(runtime) {
     allowedCommands: [...(w.allowedCommands || [])],
     deniedCommands: [...(w.deniedCommands || [])],
     protocolsUsed: [...(w.protocolsUsed || [])],
-    dependsOn: [...w.dependsOn],
+    dependsOn: [...(w.dependsOn || [])],
     phase: w.phase,
     status: w.status,
     isolatedWorktree: Boolean(w.isolatedWorktree),
@@ -1105,8 +1106,8 @@ function buildWorkerSnapshots(runtime) {
     wakeups: w.wakeups,
     maxBudgetUsd: w.maxBudgetUsd ?? null,
     exhaustedBudget: Boolean(w.exhaustedBudget),
-    filesRead: [...w.filesRead],
-    filesModified: [...w.filesModified],
+    filesRead: [...(w.filesRead || [])],
+    filesModified: [...(w.filesModified || [])],
     diffStat: typeof w.diffStat === "string" ? w.diffStat : "",
     verifyResult: w.verifyResult ? { ...w.verifyResult } : null,
     tokens: buildWorkerTokensFromUsage(w.tokens),
@@ -3468,11 +3469,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
   };
 }
 
-/**
- * Returns lightweight live metadata (revision, updatedAt, status, board bounds) for an active
- * in-memory swarm without cloning workers or board entries, or null if not live in memory.
- */
-export function getMagpieSwarmLiveMeta(swarmId, env = process.env) {
+function resolveInMemorySwarmSource(swarmId, env = process.env) {
   if (!swarmId) return null;
   let safeId;
   try {
@@ -3483,34 +3480,111 @@ export function getMagpieSwarmLiveMeta(swarmId, env = process.env) {
   const dataDir = resolveDataDir(env);
   const live = activeSwarms.get(safeId);
   if (live && live.dataDir === dataDir) {
-    const boardLen = live.board.length;
+    const isRunning = live.status === "running";
+    const wallTimeMs = isRunning
+      ? Date.now() - live.startedAtMs
+      : (live.finalWallTimeMs ?? Date.now() - live.startedAtMs);
     return {
-      swarmId: live.swarmId,
-      revision: Number.isInteger(live.revision) ? live.revision : 1,
-      updatedAt: live.updatedAt,
-      status: live.status,
+      source: live,
+      board: Array.isArray(live.board) ? live.board : [],
       canRetryLive: live.status === "failed" && !live._evicted && !isSwarmStopped(live),
-      boardLength: boardLen,
-      firstBoardSeq: boardLen > 0 ? live.board[0].seq : 0,
-      lastBoardSeq: boardLen > 0 ? live.board[boardLen - 1].seq : 0,
+      wallTimeMs,
     };
   }
   const recent = getRecentTerminalSnapshot(dataDir, safeId);
   if (recent) {
-    const board = Array.isArray(recent.board) ? recent.board : [];
-    const boardLen = board.length;
     return {
-      swarmId: recent.swarmId,
-      revision: Number.isInteger(recent.revision) ? recent.revision : 1,
-      updatedAt: recent.updatedAt,
-      status: recent.status,
+      source: recent,
+      board: Array.isArray(recent.board) ? recent.board : [],
       canRetryLive: recent.status === "failed" && hasLiveRecoverableRuntime(dataDir, safeId),
-      boardLength: boardLen,
-      firstBoardSeq: boardLen > 0 ? board[0].seq : 0,
-      lastBoardSeq: boardLen > 0 ? board[boardLen - 1].seq : 0,
+      wallTimeMs: recent.wallTimeMs ?? 0,
     };
   }
   return null;
+}
+
+function computeBoardBounds(board) {
+  const boardLen = board.length;
+  return {
+    boardLen,
+    firstBoardSeq: boardLen > 0 ? board[0].seq : 0,
+    lastBoardSeq: boardLen > 0 ? board[boardLen - 1].seq : 0,
+  };
+}
+
+function getBoardDeltaBounds(board, sinceSeq) {
+  const bounds = computeBoardBounds(board);
+  // Reject invalid/out-of-range cursors or sequence gaps caused by trimming
+  if (sinceSeq > bounds.lastBoardSeq) return null;
+  if (bounds.boardLen > 0 && sinceSeq > 0 && bounds.firstBoardSeq > sinceSeq + 1) return null;
+  return bounds;
+}
+
+function buildSwarmLiveMeta(resolved) {
+  const { source, board, canRetryLive } = resolved;
+  const { boardLen, firstBoardSeq, lastBoardSeq } = computeBoardBounds(board);
+  return {
+    swarmId: source.swarmId,
+    revision: Number.isInteger(source.revision) ? source.revision : 1,
+    updatedAt: source.updatedAt,
+    status: source.status,
+    canRetryLive,
+    boardLength: boardLen,
+    firstBoardSeq,
+    lastBoardSeq,
+  };
+}
+
+function buildSwarmDeltaPayload(resolved, sinceSeq) {
+  const { source, board, canRetryLive, wallTimeMs } = resolved;
+  const bounds = getBoardDeltaBounds(board, sinceSeq);
+  if (!bounds) return null;
+
+  const { boardLen, firstBoardSeq, lastBoardSeq } = bounds;
+  const revision = Number.isInteger(source.revision) ? source.revision : 1;
+  const newEntries = board.filter((m) => m.seq > sinceSeq);
+  const workers = buildWorkerSnapshots(source);
+  const swarmUsage = source.usage ?? aggregateUsageSummaries(workers.map((w) => w.tokens));
+
+  return {
+    revision,
+    firstBoardSeq,
+    lastBoardSeq,
+    boardTotalCount: boardLen,
+    delta: {
+      swarmId: source.swarmId,
+      title: source.title,
+      status: source.status,
+      canRetryLive,
+      revision,
+      workspaceRoot: source.workspaceRoot,
+      createdAt: source.createdAt,
+      updatedAt: source.updatedAt,
+      wallTimeMs,
+      usage: swarmUsage,
+      estimatedCostUsd: source.estimatedCostUsd ?? swarmUsage.estimatedCostUsd ?? null,
+      maxBudgetUsd: source.maxBudgetUsd ?? null,
+      budgetExceeded: Boolean(source.budgetExceeded),
+      budgetStopReason: source.budgetStopReason || null,
+      budgetWarning: source.budgetWarning || computeSwarmBudgetWarning(source, swarmUsage, workers),
+      boardDelta: cloneBoardEntries(newEntries),
+      boardTotalCount: boardLen,
+      workers,
+      overlappingFiles: computeOverlappingFiles(workers),
+      worktreesCleanedUp: Boolean(source.worktreesCleanedUp),
+      worktreeCleanupErrors: [...(source.worktreeCleanupErrors || [])],
+      worktreeMergeSummary: buildMergeSummarySnapshot(source.worktreeMergeSummary),
+    },
+  };
+}
+
+/**
+ * Returns lightweight live metadata (revision, updatedAt, status, board bounds) for an active
+ * in-memory swarm without cloning workers or board entries, or null if not live in memory.
+ */
+export function getMagpieSwarmLiveMeta(swarmId, env = process.env) {
+  const resolved = resolveInMemorySwarmSource(swarmId, env);
+  return resolved ? buildSwarmLiveMeta(resolved) : null;
 }
 
 /**
@@ -3521,117 +3595,8 @@ export function getMagpieSwarmLiveMeta(swarmId, env = process.env) {
 export function getMagpieSwarmDeltaSnapshot(swarmId, sinceSeq, env = process.env) {
   if (!swarmId) return null;
   if (!Number.isInteger(sinceSeq) || sinceSeq < 0) return null;
-  let safeId;
-  try {
-    safeId = sanitizeSwarmId(swarmId);
-  } catch {
-    return null;
-  }
-  const dataDir = resolveDataDir(env);
-  const live = activeSwarms.get(safeId);
-  if (live && live.dataDir === dataDir) {
-    const boardLen = live.board.length;
-    const firstBoardSeq = boardLen > 0 ? live.board[0].seq : 0;
-    const lastBoardSeq = boardLen > 0 ? live.board[boardLen - 1].seq : 0;
-
-    // Reject invalid/out-of-range cursors or sequence gaps caused by trimming
-    if (sinceSeq > lastBoardSeq) return null;
-    if (boardLen > 0 && sinceSeq > 0 && firstBoardSeq > sinceSeq + 1) return null;
-
-    const isRunning = live.status === "running";
-    const wallTimeMs = isRunning
-      ? Date.now() - live.startedAtMs
-      : (live.finalWallTimeMs ?? Date.now() - live.startedAtMs);
-
-    const newEntries = live.board.filter((m) => m.seq > sinceSeq);
-    const workers = buildWorkerSnapshots(live);
-    const swarmUsage = aggregateUsageSummaries(workers.map((w) => w.tokens));
-
-    return {
-      revision: Number.isInteger(live.revision) ? live.revision : 1,
-      firstBoardSeq,
-      lastBoardSeq,
-      boardTotalCount: boardLen,
-      delta: {
-        swarmId: live.swarmId,
-        title: live.title,
-        status: live.status,
-        canRetryLive: live.status === "failed" && !live._evicted && !isSwarmStopped(live),
-        revision: Number.isInteger(live.revision) ? live.revision : 1,
-        workspaceRoot: live.workspaceRoot,
-        createdAt: live.createdAt,
-        updatedAt: live.updatedAt,
-        wallTimeMs,
-        usage: swarmUsage,
-        estimatedCostUsd: swarmUsage.estimatedCostUsd,
-        maxBudgetUsd: live.maxBudgetUsd ?? null,
-        budgetExceeded: Boolean(live.budgetExceeded),
-        budgetStopReason: live.budgetStopReason || null,
-        budgetWarning: computeSwarmBudgetWarning(live, swarmUsage, workers),
-        boardDelta: cloneBoardEntries(newEntries),
-        boardTotalCount: boardLen,
-        workers,
-        overlappingFiles: computeOverlappingFiles(workers),
-        worktreesCleanedUp: Boolean(live.worktreesCleanedUp),
-        worktreeCleanupErrors: [...(live.worktreeCleanupErrors || [])],
-        worktreeMergeSummary: buildMergeSummarySnapshot(live.worktreeMergeSummary),
-      },
-    };
-  }
-
-  const recent = getRecentTerminalSnapshot(dataDir, safeId);
-  if (!recent) return null;
-  const board = Array.isArray(recent.board) ? recent.board : [];
-  const boardLen = board.length;
-  const firstBoardSeq = boardLen > 0 ? board[0].seq : 0;
-  const lastBoardSeq = boardLen > 0 ? board[boardLen - 1].seq : 0;
-  if (sinceSeq > lastBoardSeq) return null;
-  if (boardLen > 0 && sinceSeq > 0 && firstBoardSeq > sinceSeq + 1) return null;
-
-  const newEntries = board.filter((m) => m.seq > sinceSeq);
-  const workers = Array.isArray(recent.workers)
-    ? recent.workers.map((w) => ({
-        ...w,
-        protocolsUsed: [...(w.protocolsUsed || [])],
-        dependsOn: [...(w.dependsOn || [])],
-        filesRead: [...(w.filesRead || [])],
-        filesModified: [...(w.filesModified || [])],
-        verifyResult: w.verifyResult ? { ...w.verifyResult } : null,
-        tokens: w.tokens ? { ...w.tokens } : { prompt: 0, completion: 0 },
-      }))
-    : [];
-
-  const recentUsage = recent.usage ?? aggregateUsageSummaries(workers.map((w) => w.tokens));
-  return {
-    revision: Number.isInteger(recent.revision) ? recent.revision : 1,
-    firstBoardSeq,
-    lastBoardSeq,
-    boardTotalCount: boardLen,
-    delta: {
-      swarmId: recent.swarmId,
-      title: recent.title,
-      status: recent.status,
-      canRetryLive: recent.status === "failed" && hasLiveRecoverableRuntime(dataDir, safeId),
-      revision: Number.isInteger(recent.revision) ? recent.revision : 1,
-      workspaceRoot: recent.workspaceRoot,
-      createdAt: recent.createdAt,
-      updatedAt: recent.updatedAt,
-      wallTimeMs: recent.wallTimeMs ?? 0,
-      usage: recentUsage,
-      estimatedCostUsd: recent.estimatedCostUsd ?? null,
-      maxBudgetUsd: recent.maxBudgetUsd ?? null,
-      budgetExceeded: Boolean(recent.budgetExceeded),
-      budgetStopReason: recent.budgetStopReason || null,
-      budgetWarning: recent.budgetWarning || computeSwarmBudgetWarning(recent, recentUsage, workers),
-      boardDelta: cloneBoardEntries(newEntries),
-      boardTotalCount: boardLen,
-      workers,
-      overlappingFiles: computeOverlappingFiles(workers),
-      worktreesCleanedUp: Boolean(recent.worktreesCleanedUp),
-      worktreeCleanupErrors: [...(recent.worktreeCleanupErrors || [])],
-      worktreeMergeSummary: buildMergeSummarySnapshot(recent.worktreeMergeSummary),
-    },
-  };
+  const resolved = resolveInMemorySwarmSource(swarmId, env);
+  return resolved ? buildSwarmDeltaPayload(resolved, sinceSeq) : null;
 }
 
 /**

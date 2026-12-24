@@ -1484,3 +1484,450 @@ test("startMagpieSwarm fails worker with structured stagingConflicts when snapsh
     await fsp.rm(outsideDir, { recursive: true, force: true }).catch(() => {});
   }
 });
+
+test("mergeSwarmWorktrees handles single-level and nested directory-to-file replacements without EISDIR", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-dir-to-file-merge-");
+  const worktrees = [];
+
+  try {
+    await fsp.mkdir(path.join(repoDir, "foo"), { recursive: true });
+    await fsp.writeFile(path.join(repoDir, "foo", "bar.txt"), "tracked-single\n", "utf8");
+    await fsp.mkdir(path.join(repoDir, "nested", "sub", "deep"), { recursive: true });
+    await fsp.writeFile(path.join(repoDir, "nested", "sub", "deep", "leaf.txt"), "tracked-deep\n", "utf8");
+    await fsp.writeFile(path.join(repoDir, "nested", "sibling.txt"), "tracked-sibling\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "add tracked directories"], repoDir);
+
+    const wt = await createWorkerWorktree({
+      swarmId: "swarm-dir-to-file",
+      workerName: "replacer",
+      workspaceRoot: repoDir,
+      dataDir,
+    });
+    worktrees.push(wt);
+
+    // Replace both single-level `foo/` and nested `nested/` directories with regular files
+    await fsp.rm(path.join(wt.worktreePath, "foo"), { recursive: true, force: true });
+    await fsp.writeFile(path.join(wt.worktreePath, "foo"), "replaced-single-file\n", "utf8");
+    await fsp.rm(path.join(wt.worktreePath, "nested"), { recursive: true, force: true });
+    await fsp.writeFile(path.join(wt.worktreePath, "nested"), "replaced-nested-file\n", "utf8");
+
+    const mergeRes = await mergeSwarmWorktrees({
+      workspaceRoot: repoDir,
+      workers: [
+        {
+          name: "replacer",
+          worktreePath: wt.worktreePath,
+          branch: wt.branch,
+          baseCommit: wt.baseCommit,
+          mainBaseCommit: wt.mainBaseCommit,
+          dependsOn: [],
+        },
+      ],
+    });
+
+    assert.equal(mergeRes.ok, true);
+    assert.deepEqual(mergeRes.conflicts, []);
+    assert.deepEqual(mergeRes.mergedWorkers, ["replacer"]);
+    assert.deepEqual(mergeRes.filesApplied, [
+      "foo",
+      "foo/bar.txt",
+      "nested",
+      "nested/sibling.txt",
+      "nested/sub/deep/leaf.txt",
+    ]);
+
+    assert.equal((await fsp.lstat(path.join(repoDir, "foo"))).isFile(), true);
+    assert.equal(await fsp.readFile(path.join(repoDir, "foo"), "utf8"), "replaced-single-file\n");
+    assert.equal((await fsp.lstat(path.join(repoDir, "nested"))).isFile(), true);
+    assert.equal(await fsp.readFile(path.join(repoDir, "nested"), "utf8"), "replaced-nested-file\n");
+  } finally {
+    if (worktrees.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("fan-in createWorkerWorktree stages single-level and nested directory-to-file replacements cleanly", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-dir-to-file-fanin-");
+  const worktrees = [];
+
+  try {
+    await fsp.mkdir(path.join(repoDir, "foo"), { recursive: true });
+    await fsp.writeFile(path.join(repoDir, "foo", "bar.txt"), "single-v0\n", "utf8");
+    await fsp.mkdir(path.join(repoDir, "nested", "a", "b"), { recursive: true });
+    await fsp.writeFile(path.join(repoDir, "nested", "a", "b", "leaf.txt"), "nested-v0\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "baseline dirs"], repoDir);
+
+    const wtLeft = await createWorkerWorktree({
+      swarmId: "swarm-fanin-d2f",
+      workerName: "left",
+      workspaceRoot: repoDir,
+      dataDir,
+    });
+    worktrees.push(wtLeft);
+
+    const wtRight = await createWorkerWorktree({
+      swarmId: "swarm-fanin-d2f",
+      workerName: "right",
+      workspaceRoot: repoDir,
+      dataDir,
+    });
+    worktrees.push(wtRight);
+
+    // Left replaces `foo/` and `nested/` directories with regular files; right writes an independent file
+    await fsp.rm(path.join(wtLeft.worktreePath, "foo"), { recursive: true, force: true });
+    await fsp.writeFile(path.join(wtLeft.worktreePath, "foo"), "foo-file-from-left\n", "utf8");
+    await fsp.rm(path.join(wtLeft.worktreePath, "nested"), { recursive: true, force: true });
+    await fsp.writeFile(path.join(wtLeft.worktreePath, "nested"), "nested-file-from-left\n", "utf8");
+    await fsp.writeFile(path.join(wtRight.worktreePath, "right.txt"), "from-right\n", "utf8");
+
+    const snapLeft = await snapshotWorkerWorktree({
+      worktreePath: wtLeft.worktreePath,
+      baseCommit: wtLeft.baseCommit,
+      workerName: "left",
+    });
+    const snapRight = await snapshotWorkerWorktree({
+      worktreePath: wtRight.worktreePath,
+      baseCommit: wtRight.baseCommit,
+      workerName: "right",
+    });
+
+    const wtFanIn = await createWorkerWorktree({
+      swarmId: "swarm-fanin-d2f",
+      workerName: "integrator",
+      workspaceRoot: repoDir,
+      dataDir,
+      upstreamWorktrees: [
+        {
+          name: "left",
+          worktreePath: wtLeft.worktreePath,
+          baseCommit: wtLeft.baseCommit,
+          mainBaseCommit: wtLeft.mainBaseCommit,
+          snapshotCommit: snapLeft.snapshotCommit,
+          dependsOn: [],
+        },
+        {
+          name: "right",
+          worktreePath: wtRight.worktreePath,
+          baseCommit: wtRight.baseCommit,
+          mainBaseCommit: wtRight.mainBaseCommit,
+          snapshotCommit: snapRight.snapshotCommit,
+          dependsOn: [],
+        },
+      ],
+    });
+    worktrees.push(wtFanIn);
+
+    // Fan-in worktree must have committed both directory-to-file replacements cleanly
+    assert.equal((await fsp.lstat(path.join(wtFanIn.worktreePath, "foo"))).isFile(), true);
+    assert.equal(await fsp.readFile(path.join(wtFanIn.worktreePath, "foo"), "utf8"), "foo-file-from-left\n");
+    assert.equal((await fsp.lstat(path.join(wtFanIn.worktreePath, "nested"))).isFile(), true);
+    assert.equal(await fsp.readFile(path.join(wtFanIn.worktreePath, "nested"), "utf8"), "nested-file-from-left\n");
+    assert.equal(await fsp.readFile(path.join(wtFanIn.worktreePath, "right.txt"), "utf8"), "from-right\n");
+    assert.equal(runGitSync(["status", "--porcelain"], wtFanIn.worktreePath), "");
+
+    // Downstream integrator edits `foo` and merges everything cleanly into main repo
+    await fsp.writeFile(path.join(wtFanIn.worktreePath, "foo"), "foo-refined-by-integrator\n", "utf8");
+    const mergeRes = await mergeSwarmWorktrees({
+      workspaceRoot: repoDir,
+      workers: [
+        {
+          name: "left",
+          worktreePath: wtLeft.worktreePath,
+          branch: wtLeft.branch,
+          baseCommit: wtLeft.baseCommit,
+          mainBaseCommit: wtLeft.mainBaseCommit,
+          dependsOn: [],
+        },
+        {
+          name: "right",
+          worktreePath: wtRight.worktreePath,
+          branch: wtRight.branch,
+          baseCommit: wtRight.baseCommit,
+          mainBaseCommit: wtRight.mainBaseCommit,
+          dependsOn: [],
+        },
+        {
+          name: "integrator",
+          worktreePath: wtFanIn.worktreePath,
+          branch: wtFanIn.branch,
+          baseCommit: wtFanIn.baseCommit,
+          mainBaseCommit: wtFanIn.mainBaseCommit,
+          dependsOn: ["left", "right"],
+        },
+      ],
+    });
+
+    assert.equal(mergeRes.ok, true);
+    assert.deepEqual(mergeRes.conflicts, []);
+    assert.equal((await fsp.lstat(path.join(repoDir, "foo"))).isFile(), true);
+    assert.equal(await fsp.readFile(path.join(repoDir, "foo"), "utf8"), "foo-refined-by-integrator\n");
+    assert.equal((await fsp.lstat(path.join(repoDir, "nested"))).isFile(), true);
+    assert.equal(await fsp.readFile(path.join(repoDir, "nested"), "utf8"), "nested-file-from-left\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "right.txt"), "utf8"), "from-right\n");
+  } finally {
+    if (worktrees.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("mergeSwarmWorktrees preserves untracked files and rolls back replaced directories on mid-merge failure", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-dir-to-file-rollback-");
+  const worktrees = [];
+  const prevUmask = process.platform !== "win32" ? process.umask(0o022) : null;
+
+  try {
+    await fsp.mkdir(path.join(repoDir, "foo"), { recursive: true });
+    await fsp.writeFile(path.join(repoDir, "foo", "bar.txt"), "original-bar\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "baseline foo/bar.txt"], repoDir);
+
+    const wt = await createWorkerWorktree({
+      swarmId: "swarm-d2f-rollback",
+      workerName: "worker",
+      workspaceRoot: repoDir,
+      dataDir,
+    });
+    worktrees.push(wt);
+
+    // Worker replaces `foo/` with regular file `foo`, creates regular file `empty-dir`, and creates regular file `zzz`
+    await fsp.rm(path.join(wt.worktreePath, "foo"), { recursive: true, force: true });
+    await fsp.writeFile(path.join(wt.worktreePath, "foo"), "new-file-foo\n", "utf8");
+    await fsp.writeFile(path.join(wt.worktreePath, "empty-dir"), "new-file-empty-dir\n", "utf8");
+    await fsp.writeFile(path.join(wt.worktreePath, "zzz"), "new-file-zzz\n", "utf8");
+
+    // In main repo: pre-existing empty directory tree at `empty-dir/`, plus non-empty directory `zzz/` with untracked file
+    await fsp.mkdir(path.join(repoDir, "empty-dir", "nested-empty"), { recursive: true });
+    await fsp.mkdir(path.join(repoDir, "zzz"), { recursive: true });
+    await fsp.writeFile(path.join(repoDir, "zzz", "keep-untracked.txt"), "do-not-delete\n", "utf8");
+
+    if (process.platform !== "win32") {
+      await fsp.chmod(path.join(repoDir, "foo"), 0o700);
+      await fsp.chmod(path.join(repoDir, "empty-dir"), 0o700);
+      await fsp.chmod(path.join(repoDir, "empty-dir", "nested-empty"), 0o750);
+    }
+
+    await assert.rejects(
+      () =>
+        mergeSwarmWorktrees({
+          workspaceRoot: repoDir,
+          workers: [
+            {
+              name: "worker",
+              worktreePath: wt.worktreePath,
+              branch: wt.branch,
+              baseCommit: wt.baseCommit,
+              mainBaseCommit: wt.mainBaseCommit,
+              dependsOn: [],
+            },
+          ],
+        }),
+      (err) => err && err.code === "ENOTEMPTY" && !err.rollbackFailures,
+    );
+
+    // Untracked file in `zzz/` must be preserved untouched
+    assert.equal((await fsp.lstat(path.join(repoDir, "zzz"))).isDirectory(), true);
+    assert.equal(await fsp.readFile(path.join(repoDir, "zzz", "keep-untracked.txt"), "utf8"), "do-not-delete\n");
+
+    // Replaced `foo/` directory and deleted `foo/bar.txt` must be fully restored with original directory mode
+    const fooStat = await fsp.lstat(path.join(repoDir, "foo"));
+    assert.equal(fooStat.isDirectory(), true);
+    assert.equal(await fsp.readFile(path.join(repoDir, "foo", "bar.txt"), "utf8"), "original-bar\n");
+
+    // Replaced pre-existing empty directory tree at `empty-dir/` must be restored with original modes
+    const emptyDirStat = await fsp.lstat(path.join(repoDir, "empty-dir"));
+    const nestedEmptyStat = await fsp.lstat(path.join(repoDir, "empty-dir", "nested-empty"));
+    assert.equal(emptyDirStat.isDirectory(), true);
+    assert.equal(nestedEmptyStat.isDirectory(), true);
+
+    if (process.platform !== "win32") {
+      assert.equal(fooStat.mode & 0o777, 0o700);
+      assert.equal(emptyDirStat.mode & 0o777, 0o700);
+      assert.equal(nestedEmptyStat.mode & 0o777, 0o750);
+    }
+  } finally {
+    if (prevUmask !== null) {
+      process.umask(prevUmask);
+    }
+    if (worktrees.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("mergeSwarmWorktrees restores nested directory modes on rollback when empty-dir removal fails partway through", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-dir-partial-rmdir-rollback-");
+  const worktrees = [];
+  const originalRmdir = fsp.rmdir;
+  const prevUmask = process.platform !== "win32" ? process.umask(0o022) : null;
+
+  try {
+    await fsp.mkdir(path.join(repoDir, "deep", "mid"), { recursive: true });
+    await fsp.writeFile(path.join(repoDir, "deep", "mid", "leaf.txt"), "original-leaf\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "baseline deep/mid/leaf.txt"], repoDir);
+
+    const wt = await createWorkerWorktree({
+      swarmId: "swarm-partial-rmdir",
+      workerName: "worker",
+      workspaceRoot: repoDir,
+      dataDir,
+    });
+    worktrees.push(wt);
+
+    // Worker deletes `deep/mid/leaf.txt` and replaces both `deep/` and `empty-tree/` with regular files
+    await fsp.rm(path.join(wt.worktreePath, "deep"), { recursive: true, force: true });
+    await fsp.writeFile(path.join(wt.worktreePath, "deep"), "file-replacing-deep\n", "utf8");
+    await fsp.writeFile(path.join(wt.worktreePath, "empty-tree"), "file-replacing-empty-tree\n", "utf8");
+
+    // Pre-existing nested empty directory tree at `empty-tree/`
+    await fsp.mkdir(path.join(repoDir, "empty-tree", "a", "inner"), { recursive: true });
+    await fsp.mkdir(path.join(repoDir, "empty-tree", "b"), { recursive: true });
+
+    if (process.platform !== "win32") {
+      await fsp.chmod(path.join(repoDir, "deep", "mid"), 0o710);
+      await fsp.chmod(path.join(repoDir, "deep"), 0o700);
+      await fsp.chmod(path.join(repoDir, "empty-tree", "a", "inner"), 0o750);
+      await fsp.chmod(path.join(repoDir, "empty-tree", "a"), 0o710);
+      await fsp.chmod(path.join(repoDir, "empty-tree", "b"), 0o700);
+      await fsp.chmod(path.join(repoDir, "empty-tree"), 0o700);
+    }
+
+    // Let the first rmdir inside `empty-tree/` succeed, then fail the second rmdir inside `empty-tree/`
+    const emptyTreeRoot = path.resolve(path.join(repoDir, "empty-tree"));
+    let emptyTreeRmdirCount = 0;
+    fsp.rmdir = async (target, ...rest) => {
+      const resolved = path.resolve(String(target));
+      if (resolved === emptyTreeRoot || resolved.startsWith(`${emptyTreeRoot}${path.sep}`)) {
+        emptyTreeRmdirCount += 1;
+        if (emptyTreeRmdirCount === 2) {
+          const err = new Error(`EACCES: simulated partway rmdir failure at ${resolved}`);
+          err.code = "EACCES";
+          throw err;
+        }
+      }
+      return originalRmdir.call(fsp, target, ...rest);
+    };
+
+    await assert.rejects(
+      () =>
+        mergeSwarmWorktrees({
+          workspaceRoot: repoDir,
+          workers: [
+            {
+              name: "worker",
+              worktreePath: wt.worktreePath,
+              branch: wt.branch,
+              baseCommit: wt.baseCommit,
+              mainBaseCommit: wt.mainBaseCommit,
+              dependsOn: [],
+            },
+          ],
+        }),
+      (err) => err && err.code === "EACCES" && !err.rollbackFailures,
+    );
+
+    assert.equal(emptyTreeRmdirCount, 2);
+
+    // Pruned nested parent directories and deleted file must be fully restored with original modes
+    const deepStat = await fsp.lstat(path.join(repoDir, "deep"));
+    const midStat = await fsp.lstat(path.join(repoDir, "deep", "mid"));
+    assert.equal(deepStat.isDirectory(), true);
+    assert.equal(midStat.isDirectory(), true);
+    assert.equal(await fsp.readFile(path.join(repoDir, "deep", "mid", "leaf.txt"), "utf8"), "original-leaf\n");
+
+    // Partially removed nested empty directory tree must be fully restored with original modes
+    const emptyTreeStat = await fsp.lstat(path.join(repoDir, "empty-tree"));
+    const emptyAStat = await fsp.lstat(path.join(repoDir, "empty-tree", "a"));
+    const emptyInnerStat = await fsp.lstat(path.join(repoDir, "empty-tree", "a", "inner"));
+    const emptyBStat = await fsp.lstat(path.join(repoDir, "empty-tree", "b"));
+    assert.equal(emptyTreeStat.isDirectory(), true);
+    assert.equal(emptyAStat.isDirectory(), true);
+    assert.equal(emptyInnerStat.isDirectory(), true);
+    assert.equal(emptyBStat.isDirectory(), true);
+
+    if (process.platform !== "win32") {
+      assert.equal(deepStat.mode & 0o777, 0o700);
+      assert.equal(midStat.mode & 0o777, 0o710);
+      assert.equal(emptyTreeStat.mode & 0o777, 0o700);
+      assert.equal(emptyAStat.mode & 0o777, 0o710);
+      assert.equal(emptyInnerStat.mode & 0o777, 0o750);
+      assert.equal(emptyBStat.mode & 0o777, 0o700);
+    }
+  } finally {
+    fsp.rmdir = originalRmdir;
+    if (prevUmask !== null) {
+      process.umask(prevUmask);
+    }
+    if (worktrees.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("mergeSwarmWorktrees refuses to overwrite directory containing untracked file and restores deleted sibling", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-dir-untracked-preserve-");
+  const worktrees = [];
+
+  try {
+    await fsp.mkdir(path.join(repoDir, "foo"), { recursive: true });
+    await fsp.writeFile(path.join(repoDir, "foo", "bar.txt"), "tracked-bar\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "baseline foo/bar.txt"], repoDir);
+
+    const wt = await createWorkerWorktree({
+      swarmId: "swarm-untracked",
+      workerName: "worker",
+      workspaceRoot: repoDir,
+      dataDir,
+    });
+    worktrees.push(wt);
+
+    // Worker deletes `foo/bar.txt` and creates regular file `foo`
+    await fsp.rm(path.join(wt.worktreePath, "foo"), { recursive: true, force: true });
+    await fsp.writeFile(path.join(wt.worktreePath, "foo"), "file-foo\n", "utf8");
+
+    // User has an untracked file inside `foo/` in the main repo
+    await fsp.writeFile(path.join(repoDir, "foo", "untracked.txt"), "precious-untracked\n", "utf8");
+
+    await assert.rejects(
+      () =>
+        mergeSwarmWorktrees({
+          workspaceRoot: repoDir,
+          workers: [
+            {
+              name: "worker",
+              worktreePath: wt.worktreePath,
+              branch: wt.branch,
+              baseCommit: wt.baseCommit,
+              mainBaseCommit: wt.mainBaseCommit,
+              dependsOn: [],
+            },
+          ],
+        }),
+      (err) => err && err.code === "ENOTEMPTY" && !err.rollbackFailures,
+    );
+
+    // Both the untracked file and the rolled-back tracked file must remain intact
+    assert.equal((await fsp.lstat(path.join(repoDir, "foo"))).isDirectory(), true);
+    assert.equal(await fsp.readFile(path.join(repoDir, "foo", "untracked.txt"), "utf8"), "precious-untracked\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "foo", "bar.txt"), "utf8"), "tracked-bar\n");
+  } finally {
+    if (worktrees.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});

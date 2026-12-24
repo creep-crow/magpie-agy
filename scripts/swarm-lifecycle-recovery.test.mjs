@@ -14,6 +14,7 @@ import {
   getMagpieSwarmSnapshot,
   isProcessAlive,
   listMagpieSwarms,
+  mergeMagpieSwarmWorktrees,
   postToMagpieSwarm,
   retryFailedWorkers,
   startMagpieSwarm,
@@ -1016,7 +1017,7 @@ test("evicted failed swarm remains recoverable via retryFailedWorkers and re-evi
   }
 });
 
-test("post-merge wakeup clears stale worktree metadata, promotes swarm to running before dispatch, and recreates worktree without ENOENT", async () => {
+test("post-merge wakeup preserves applied files without copying unrelated dirty files, clears stale merge state, promotes swarm before dispatch, and completes a second merge", async () => {
   const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-post-merge-wakeup-"));
   let modelCallCount = 0;
   let readFileToolOutput = null;
@@ -1026,6 +1027,12 @@ test("post-merge wakeup clears stale worktree metadata, promotes swarm to runnin
   let statusAtSecondWorktreeCreate = null;
   let ownerPidAtSecondWorktreeCreate = null;
   let activeAtSecondWorktreeCreate = false;
+  let mergeSummaryAtSecondWorktreeCreate = "unset";
+  let mergedWorkersAtSecondWorktreeCreate = null;
+  let authorWorktreeMergedAtSecondCreate = null;
+  let secondWorktreeHadMergedNote = false;
+  let secondWorktreeHadUnrelatedDirty = true;
+  let secondWorktreeReadmeContent = null;
   let swarmIdRef = null;
   let envRef = null;
 
@@ -1098,14 +1105,32 @@ test("post-merge wakeup clears stale worktree metadata, promotes swarm to runnin
               type: "function",
               function: {
                 name: "read_file",
-                arguments: JSON.stringify({ path: "README.md" }),
+                arguments: JSON.stringify({ path: "merged-note.txt" }),
+              },
+            },
+          ],
+        };
+      } else if (modelCallCount === 4) {
+        const lastTool = toolMsgs[toolMsgs.length - 1];
+        readFileToolOutput = typeof lastTool?.content === "string" ? lastTool.content : JSON.stringify(lastTool);
+        message = {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_write_2",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({
+                  path: "merged-note.txt",
+                  content: "merged content ok\nsecond turn edit\n",
+                }),
               },
             },
           ],
         };
       } else {
-        const lastTool = toolMsgs[toolMsgs.length - 1];
-        readFileToolOutput = typeof lastTool?.content === "string" ? lastTool.content : JSON.stringify(lastTool);
         message = {
           role: "assistant",
           content: null,
@@ -1115,7 +1140,7 @@ test("post-merge wakeup clears stale worktree metadata, promotes swarm to runnin
               type: "function",
               function: {
                 name: "finish_task",
-                arguments: JSON.stringify({ summary: "Verified README.md after wakeup" }),
+                arguments: JSON.stringify({ summary: "Read and updated merged-note.txt after wakeup" }),
               },
             },
           ],
@@ -1170,10 +1195,19 @@ test("post-merge wakeup clears stale worktree metadata, promotes swarm to runnin
             const liveSnap = await getMagpieSwarmSnapshot(swarmIdRef, envRef);
             statusAtSecondWorktreeCreate = liveSnap?.status ?? null;
             ownerPidAtSecondWorktreeCreate = liveSnap?.ownerPid ?? null;
+            mergeSummaryAtSecondWorktreeCreate = liveSnap?.worktreeMergeSummary ?? null;
+            mergedWorkersAtSecondWorktreeCreate = liveSnap?.mergedWorktreeWorkers ?? null;
+            authorWorktreeMergedAtSecondCreate =
+              liveSnap?.workers?.find((w) => w.name === "author")?.worktreeMerged ?? null;
           }
           const wt = await createWorkerWorktree(args);
           if (worktreeCreateCount === 1) firstWorktreePath = wt.worktreePath;
-          if (worktreeCreateCount === 2) secondWorktreePath = wt.worktreePath;
+          if (worktreeCreateCount === 2) {
+            secondWorktreePath = wt.worktreePath;
+            secondWorktreeHadMergedNote = fs.existsSync(path.join(wt.worktreePath, "merged-note.txt"));
+            secondWorktreeHadUnrelatedDirty = fs.existsSync(path.join(wt.worktreePath, "unrelated-dirty.txt"));
+            secondWorktreeReadmeContent = await fsp.readFile(path.join(wt.worktreePath, "README.md"), "utf8");
+          }
           return wt;
         },
       },
@@ -1183,6 +1217,7 @@ test("post-merge wakeup clears stale worktree metadata, promotes swarm to runnin
 
     assert.equal(completed.status, "completed");
     assert.equal(completed.worktreeMergeSummary?.ok, true);
+    assert.deepEqual(completed.mergedWorktreeWorkers, ["author"]);
     assert.equal(worktreeCreateCount, 1);
     assert.ok(firstWorktreePath && !fs.existsSync(firstWorktreePath), "Merged worktree should be deleted on disk");
     assert.equal(await fsp.readFile(path.join(repoDir, "merged-note.txt"), "utf8"), "merged content ok\n");
@@ -1191,6 +1226,11 @@ test("post-merge wakeup clears stale worktree metadata, promotes swarm to runnin
     assert.equal(mergedWorker.worktreePath, null);
     assert.equal(mergedWorker.branch, null);
     assert.equal(mergedWorker.worktreeMerged, true);
+    assert.deepEqual(mergedWorker.mergedFilesApplied, ["merged-note.txt"]);
+
+    // Add unrelated dirty files in the main repo before reopening @author; these must NOT be copied into the new worktree
+    await fsp.writeFile(path.join(repoDir, "unrelated-dirty.txt"), "do not copy me\n", "utf8");
+    await fsp.writeFile(path.join(repoDir, "README.md"), "# dirty readme in main\n", "utf8");
 
     // Posting to @coordinator wakes zero workers and must NOT promote completed swarm to running
     const coordPost = await postToMagpieSwarm(
@@ -1201,34 +1241,289 @@ test("post-merge wakeup clears stale worktree metadata, promotes swarm to runnin
     assert.equal(coordPost.status, "completed");
     assert.equal(getActiveSwarmIds().includes(swarmId), false);
 
-    // Waking @author must promote swarm to running before dispatch and recreate the deleted worktree
+    // Waking @author must promote swarm to running before dispatch, clear stale merge state,
+    // recreate the worktree with merged-note.txt (and no unrelated dirty files), and complete a second merge
     await postToMagpieSwarm(
       swarmId,
-      { from: "coordinator", to: ["@author"], text: "Read merged-note.txt and confirm its contents." },
+      { from: "coordinator", to: ["@author"], text: "Read merged-note.txt, append a second line, and finish." },
       env,
     );
 
     const reopenedFinal = await waitForCondition(
       async () => {
         const snap = await getMagpieSwarmSnapshot(swarmId, env);
-        return snap?.status === "completed" && !getActiveSwarmIds().includes(swarmId) && modelCallCount >= 4
+        return snap?.status === "completed" && !getActiveSwarmIds().includes(swarmId) && modelCallCount >= 5
           ? snap
           : null;
       },
       10_000,
-      "post-merge wakeup turn completion",
+      "post-merge wakeup turn and second auto-merge completion",
     );
 
     assert.equal(worktreeCreateCount, 2, "Expected isolated worktree to be recreated on post-merge wakeup");
     assert.equal(activeAtSecondWorktreeCreate, true, "Swarm must be restored to activeSwarms before worker dispatch");
     assert.equal(statusAtSecondWorktreeCreate, "running", "Swarm status must be promoted to running before dispatch");
     assert.equal(ownerPidAtSecondWorktreeCreate, process.pid, "Swarm ownerPid must be restored before dispatch");
+    assert.equal(mergeSummaryAtSecondWorktreeCreate, null, "Stale worktreeMergeSummary must be cleared on reopen");
+    assert.deepEqual(
+      mergedWorkersAtSecondWorktreeCreate,
+      [],
+      "Reopened author must be removed from mergedWorktreeWorkers before dispatch",
+    );
+    assert.equal(authorWorktreeMergedAtSecondCreate, false);
+    assert.equal(secondWorktreeHadMergedNote, true, "Reopened worktree must include author's previously merged file");
+    assert.equal(
+      secondWorktreeHadUnrelatedDirty,
+      false,
+      "Reopened worktree must NOT copy unrelated dirty files from main repo",
+    );
+    assert.equal(
+      secondWorktreeReadmeContent,
+      "# recovery test\n",
+      "Reopened worktree must keep HEAD content for unrelated dirty tracked files",
+    );
     assert.ok(readFileToolOutput, "Expected read_file tool output on wakeup turn");
     assert.doesNotMatch(readFileToolOutput, /ENOENT/i);
-    assert.match(readFileToolOutput, /# recovery test/);
+    assert.match(readFileToolOutput, /merged content ok/);
     assert.equal(reopenedFinal.status, "completed");
-    assert.ok(secondWorktreePath && fs.existsSync(secondWorktreePath));
+    assert.equal(reopenedFinal.worktreeMergeSummary?.ok, true, "Second auto-merge must succeed");
+    assert.deepEqual(reopenedFinal.worktreeMergeSummary?.filesApplied, ["merged-note.txt"]);
+    assert.deepEqual(reopenedFinal.mergedWorktreeWorkers, ["author"]);
     assert.equal(reopenedFinal.workers[0].status, "done");
+    assert.equal(reopenedFinal.workers[0].worktreeMerged, true);
+    assert.equal(reopenedFinal.workers[0].worktreePath, null);
+    assert.ok(secondWorktreePath && !fs.existsSync(secondWorktreePath), "Second merged worktree should be cleaned up");
+    assert.equal(
+      await fsp.readFile(path.join(repoDir, "merged-note.txt"), "utf8"),
+      "merged content ok\nsecond turn edit\n",
+    );
+    assert.equal(await fsp.readFile(path.join(repoDir, "unrelated-dirty.txt"), "utf8"), "do not copy me\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "README.md"), "utf8"), "# dirty readme in main\n");
+  } finally {
+    await new Promise((resolve) => {
+      server.close(resolve);
+      server.closeAllConnections?.();
+    }).catch(() => {});
+    await fsp.rm(tmpRoot, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("reopened merged worker without autoMerge clears stale merge summary until manual second merge and blocks concurrent main edits", async () => {
+  const tmpRoot = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-manual-remerge-"));
+  let modelCallCount = 0;
+  let readFileToolOutput = null;
+
+  const server = http.createServer((req, res) => {
+    if (req.url?.includes("/v1/models")) {
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          data: [
+            {
+              id: "codex/gpt-6.2-astra",
+              owned_by: "codex",
+              display_name: "GPT-6.2 Astra",
+              tool_call: true,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+
+    let body = "";
+    req.on("data", (chunk) => {
+      body += chunk.toString("utf8");
+    });
+    req.on("end", () => {
+      modelCallCount++;
+      const parsed = body ? JSON.parse(body) : {};
+      const messages = Array.isArray(parsed.messages) ? parsed.messages : [];
+      const toolMsgs = messages.filter((m) => m.role === "tool");
+
+      let message;
+      if (modelCallCount === 1) {
+        message = {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_write_1",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({ path: "merged-note.txt", content: "v1\n" }),
+              },
+            },
+          ],
+        };
+      } else if (modelCallCount === 2) {
+        message = {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_finish_1",
+              type: "function",
+              function: {
+                name: "finish_task",
+                arguments: JSON.stringify({ summary: "Created merged-note.txt v1" }),
+              },
+            },
+          ],
+        };
+      } else if (modelCallCount === 3) {
+        message = {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_read_2",
+              type: "function",
+              function: {
+                name: "read_file",
+                arguments: JSON.stringify({ path: "merged-note.txt" }),
+              },
+            },
+          ],
+        };
+      } else if (modelCallCount === 4) {
+        const lastTool = toolMsgs[toolMsgs.length - 1];
+        readFileToolOutput = typeof lastTool?.content === "string" ? lastTool.content : JSON.stringify(lastTool);
+        message = {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_write_2",
+              type: "function",
+              function: {
+                name: "write_file",
+                arguments: JSON.stringify({ path: "merged-note.txt", content: "v1\nv2\n" }),
+              },
+            },
+          ],
+        };
+      } else {
+        message = {
+          role: "assistant",
+          content: null,
+          tool_calls: [
+            {
+              id: "call_finish_2",
+              type: "function",
+              function: {
+                name: "finish_task",
+                arguments: JSON.stringify({ summary: "Updated merged-note.txt to v2" }),
+              },
+            },
+          ],
+        };
+      }
+
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          choices: [
+            {
+              message,
+              finish_reason: message.tool_calls ? "tool_calls" : "stop",
+            },
+          ],
+          usage: { prompt_tokens: 20, completion_tokens: 10 },
+        }),
+      );
+    });
+  });
+
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const { port } = server.address();
+  const baseUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const { repoDir, dataDir } = await initTempGitRepo(tmpRoot);
+    const env = {
+      ...process.env,
+      PLUGIN_DATA: dataDir,
+      MAGPIE_BASE_URL: baseUrl,
+      MAGPIE_API_KEY: "test-key",
+    };
+
+    const { swarmId } = await startMagpieSwarm(
+      {
+        title: "Manual Re-Merge Recovery Test",
+        workspaceRoot: repoDir,
+        model: "codex/gpt-6.2-astra",
+        endpoint: "chat",
+        allowWrite: true,
+        isolatedWorktree: true,
+        autoMergeWorktrees: false,
+        inheritWorkspaceRules: false,
+        background: false,
+        workers: [{ name: "author", task: "Create merged-note.txt v1", allowWrite: true, isolatedWorktree: true }],
+      },
+      env,
+    );
+
+    const firstMerge = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(firstMerge.mergeResult.ok, true);
+    assert.deepEqual(firstMerge.snapshot.mergedWorktreeWorkers, ["author"]);
+    assert.equal(firstMerge.snapshot.worktreeMergeSummary?.ok, true);
+    assert.equal(await fsp.readFile(path.join(repoDir, "merged-note.txt"), "utf8"), "v1\n");
+
+    await fsp.writeFile(path.join(repoDir, "unrelated.txt"), "keep out\n", "utf8");
+
+    await postToMagpieSwarm(
+      swarmId,
+      { from: "coordinator", to: ["@author"], text: "Read merged-note.txt and update it to v2." },
+      env,
+    );
+
+    const unmergedReopened = await waitForCondition(
+      async () => {
+        const snap = await getMagpieSwarmSnapshot(swarmId, env);
+        return snap?.status === "completed" && !getActiveSwarmIds().includes(swarmId) && modelCallCount >= 5
+          ? snap
+          : null;
+      },
+      10_000,
+      "reopened manual-merge turn completion",
+    );
+
+    assert.match(readFileToolOutput || "", /v1/);
+    assert.equal(unmergedReopened.workers[0].worktreeMerged, false);
+    assert.deepEqual(
+      unmergedReopened.mergedWorktreeWorkers,
+      [],
+      "Unmerged reopened author must not remain in mergedWorktreeWorkers",
+    );
+    assert.equal(
+      unmergedReopened.worktreeMergeSummary,
+      null,
+      "Stale worktreeMergeSummary must remain cleared when worktreeMerged=false",
+    );
+    assert.ok(unmergedReopened.workers[0].worktreePath && fs.existsSync(unmergedReopened.workers[0].worktreePath));
+    assert.equal(fs.existsSync(path.join(unmergedReopened.workers[0].worktreePath, "unrelated.txt")), false);
+
+    // Concurrent external modification in main repo must still trigger dirty-main conflict
+    await fsp.writeFile(path.join(repoDir, "merged-note.txt"), "human concurrent edit\n", "utf8");
+    const blockedMerge = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(blockedMerge.mergeResult.ok, false);
+    assert.equal(blockedMerge.mergeResult.conflicts[0]?.file, "merged-note.txt");
+    assert.equal(blockedMerge.mergeResult.conflicts[0]?.reason, "dirty-main");
+    assert.equal(await fsp.readFile(path.join(repoDir, "merged-note.txt"), "utf8"), "human concurrent edit\n");
+
+    // Once main matches the seeded v1 baseline again, the second merge succeeds cleanly
+    await fsp.writeFile(path.join(repoDir, "merged-note.txt"), "v1\n", "utf8");
+    const secondMerge = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(secondMerge.mergeResult.ok, true);
+    assert.deepEqual(secondMerge.mergeResult.filesApplied, ["merged-note.txt"]);
+    assert.deepEqual(secondMerge.snapshot.mergedWorktreeWorkers, ["author"]);
+    assert.equal(secondMerge.snapshot.worktreeMergeSummary?.ok, true);
+    assert.equal(secondMerge.snapshot.workers[0].worktreeMerged, true);
+    assert.equal(secondMerge.snapshot.workers[0].worktreePath, null);
+    assert.equal(await fsp.readFile(path.join(repoDir, "merged-note.txt"), "utf8"), "v1\nv2\n");
+    assert.equal(await fsp.readFile(path.join(repoDir, "unrelated.txt"), "utf8"), "keep out\n");
   } finally {
     await new Promise((resolve) => {
       server.close(resolve);

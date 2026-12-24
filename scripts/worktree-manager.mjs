@@ -690,6 +690,7 @@ export async function createWorkerWorktree({
   baseCommit: requestedBaseCommit = null,
   mainBaseCommit: requestedMainBaseCommit = null,
   upstreamWorktrees = [],
+  seedFromWorkspaceFiles = [],
   signal = null,
 }) {
   throwIfAborted(signal);
@@ -937,6 +938,81 @@ export async function createWorkerWorktree({
     throw createWorktreeAbortError();
   }
 
+  const seededPaths = new Set();
+  const normalizedSeedFiles = Array.from(
+    new Set(
+      (Array.isArray(seedFromWorkspaceFiles) ? seedFromWorkspaceFiles : [])
+        .map((p) => normalizePosixRel(p))
+        .filter(Boolean),
+    ),
+  ).sort((a, b) => a.localeCompare(b));
+
+  if (normalizedSeedFiles.length > 0) {
+    try {
+      throwIfAborted(signal);
+      for (const rel of normalizedSeedFiles) {
+        throwIfAborted(signal);
+        const srcCheck = await validateConfinedWorktreePath(gitInfo.repoRoot, rel, {
+          requireRegularFile: false,
+        });
+        const destCheck = await validateConfinedWorktreePath(canonicalWorktree, rel, {
+          requireRegularFile: false,
+        });
+        if (!srcCheck.ok || !destCheck.ok) {
+          continue;
+        }
+        if (srcCheck.exists && srcCheck.isFile) {
+          await fsp.mkdir(path.dirname(destCheck.absPath), { recursive: true });
+          await fsp.copyFile(srcCheck.absPath, destCheck.absPath);
+          seededPaths.add(rel);
+        } else if (!srcCheck.exists) {
+          if (destCheck.exists) {
+            await fsp.rm(destCheck.absPath, { force: true });
+          }
+          seededPaths.add(rel);
+        }
+      }
+
+      if (seededPaths.size > 0) {
+        throwIfAborted(signal);
+        const { stdout: seedStatusOut } = await runGit(
+          ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-uall", "-z"],
+          canonicalWorktree,
+        );
+        const seedStatusPaths = Array.from(parsePorcelainZ(seedStatusOut).keys())
+          .filter((rel) => seededPaths.has(rel))
+          .sort((a, b) => a.localeCompare(b));
+
+        if (seedStatusPaths.length > 0) {
+          await stagePathsInBatches(canonicalWorktree, seedStatusPaths);
+          throwIfAborted(signal);
+          if (await hasStagedChanges(canonicalWorktree)) {
+            throwIfAborted(signal);
+            await runGit(
+              [
+                ...SNAPSHOT_GIT_AUTHOR_ARGS,
+                "commit",
+                "-m",
+                `magpie-swarm reopened base: ${safeWorkerName}`,
+                "--no-verify",
+                "--no-gpg-sign",
+              ],
+              canonicalWorktree,
+            );
+            const { stdout: reopenedHead } = await runGit(["rev-parse", "HEAD"], canonicalWorktree);
+            effectiveBaseCommit = reopenedHead.trim() || effectiveBaseCommit;
+          }
+        }
+      }
+    } catch (err) {
+      await runGit(["worktree", "remove", "--force", canonicalWorktree], gitInfo.repoRoot).catch(() => {});
+      await fsp.rm(canonicalWorktree, { recursive: true, force: true }).catch(() => {});
+      await runGit(["worktree", "prune"], gitInfo.repoRoot).catch(() => {});
+      await runGit(["branch", "-D", branch], gitInfo.repoRoot).catch(() => {});
+      throw err;
+    }
+  }
+
   const effectiveWorkdir = gitInfo.relSubPath
     ? path.join(canonicalWorktree, ...gitInfo.relSubPath.split("/"))
     : canonicalWorktree;
@@ -948,6 +1024,7 @@ export async function createWorkerWorktree({
     mainBaseCommit: effectiveMainBaseCommit,
     repoRoot: gitInfo.repoRoot,
     effectiveWorkdir,
+    seededFiles: Array.from(seededPaths).sort((a, b) => a.localeCompare(b)),
   };
 }
 
@@ -1224,6 +1301,34 @@ async function buildWorkerFileDiff(entry, rel, action, maxBytes, maxLines) {
   };
 }
 
+async function doesMainFileMatchSeededBase(repoRoot, baseCommit, rel) {
+  if (!baseCommit || !rel) return false;
+  const destCheck = await validateConfinedWorktreePath(repoRoot, rel, { requireRegularFile: false });
+  if (!destCheck.ok) return false;
+
+  let baseBlobHash = null;
+  try {
+    const { stdout } = await runGit(["rev-parse", "--verify", `${baseCommit}:${rel}`], repoRoot);
+    baseBlobHash = stdout.trim() || null;
+  } catch {
+    baseBlobHash = null;
+  }
+
+  if (!destCheck.exists) {
+    return baseBlobHash === null;
+  }
+  if (!destCheck.isFile || baseBlobHash === null) {
+    return false;
+  }
+
+  try {
+    const { stdout } = await runGit(["hash-object", "--", destCheck.absPath], repoRoot);
+    return stdout.trim() === baseBlobHash;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Runs read-only preflight analysis across worker worktrees: collects changes, resolves
  * DAG ancestor-descendant edits, and checks for worker-overlap, dirty-main, main-advanced,
@@ -1372,6 +1477,9 @@ async function analyzeSwarmWorktrees({ workspaceRoot, workers = [] }) {
         };
       }
     }
+    const seededFiles = new Set(
+      (Array.isArray(w.seededFiles) ? w.seededFiles : []).map((p) => normalizePosixRel(p)).filter(Boolean),
+    );
     return {
       name: workerName,
       worktreePath: absWt,
@@ -1379,6 +1487,7 @@ async function analyzeSwarmWorktrees({ workspaceRoot, workers = [] }) {
       baseCommit: resolvedBaseCommit,
       mainBaseCommit: resolvedMainBaseCommit,
       dependsOn,
+      seededFiles,
       changes,
       blocked,
       mainAdvancedFiles,
@@ -1416,11 +1525,27 @@ async function analyzeSwarmWorktrees({ workspaceRoot, workers = [] }) {
         workers: maximalWorkers,
       });
     } else if (mainDirtyFiles.has(rel)) {
-      dirtyMainConflicts.push({
-        file: rel,
-        reason: "dirty-main",
-        workers: maximalWorkers,
-      });
+      const winnerEntry = maximalWorkers.length === 1 ? workerEntryByName.get(maximalWorkers[0]) : null;
+      const matchesSeededBase =
+        Boolean(winnerEntry?.seededFiles?.has(rel)) &&
+        (await doesMainFileMatchSeededBase(repoRoot, winnerEntry.baseCommit, rel));
+      if (!matchesSeededBase) {
+        dirtyMainConflicts.push({
+          file: rel,
+          reason: "dirty-main",
+          workers: maximalWorkers,
+        });
+      } else {
+        const hasMainAdvanced = touchingWorkers.some((name) =>
+          workerEntryByName.get(name)?.mainAdvancedFiles?.has(rel),
+        );
+        singleWorkerCandidates.push({
+          rel,
+          entry: winnerEntry,
+          action: winnerEntry.changes.get(rel),
+          hasMainAdvanced,
+        });
+      }
     } else if (maximalWorkers.length === 1) {
       const winnerEntry = workerEntryByName.get(maximalWorkers[0]);
       const hasMainAdvanced = touchingWorkers.some((name) => workerEntryByName.get(name)?.mainAdvancedFiles?.has(rel));
@@ -1472,6 +1597,7 @@ async function analyzeSwarmWorktrees({ workspaceRoot, workers = [] }) {
         kind: "apply",
         rel,
         action,
+        workerName: entry.name,
         srcPath,
         destPath: destCheck.absPath,
       };
@@ -1673,12 +1799,17 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
       mergedWorkers: [],
       conflicts,
       filesApplied: [],
+      appliedFilesByWorker: {},
     };
   }
 
   // 5. Apply all validated operations into repoRoot with transactional rollback on mid-apply I/O failure
   plannedOperations.sort((a, b) => a.rel.localeCompare(b.rel));
   const filesApplied = [];
+  const appliedFilesByWorker = {};
+  for (const entry of workerEntries) {
+    appliedFilesByWorker[entry.name] = [];
+  }
   const rollbackEntries = [];
   let backupDir = null;
   let backupCounter = 0;
@@ -1733,6 +1864,12 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
         await fsp.copyFile(op.srcPath, op.destPath);
       }
       filesApplied.push(op.rel);
+      if (op.workerName) {
+        if (!appliedFilesByWorker[op.workerName]) {
+          appliedFilesByWorker[op.workerName] = [];
+        }
+        appliedFilesByWorker[op.workerName].push(op.rel);
+      }
     }
   } catch (applyErr) {
     const rollbackFailures = [];
@@ -1795,6 +1932,7 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
     mergedWorkers: workerEntries.map((entry) => entry.name),
     conflicts: [],
     filesApplied,
+    appliedFilesByWorker,
   };
 }
 

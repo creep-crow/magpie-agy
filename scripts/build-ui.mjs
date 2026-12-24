@@ -2396,6 +2396,7 @@ const state = {
     fileErrorKey: null,
     fileError: null,
     error: null,
+    previewNeedsRefresh: false,
     preview: null,
     selectedWorkers: new Set(),
     activeWorker: null,
@@ -2407,6 +2408,7 @@ const state = {
       conflicts: [],
       workerConflicts: {},
       error: null,
+      needsRefresh: false,
       checkedWorkers: [],
       requestId: 0,
       timerId: null,
@@ -7525,6 +7527,7 @@ function resetReviewDrawerState() {
   state.reviewDrawer.fileErrorKey = null;
   state.reviewDrawer.fileError = null;
   state.reviewDrawer.error = null;
+  state.reviewDrawer.previewNeedsRefresh = false;
   state.reviewDrawer.preview = null;
   state.reviewDrawer.selectedWorkers = new Set();
   state.reviewDrawer.activeWorker = null;
@@ -7536,6 +7539,7 @@ function resetReviewDrawerState() {
   state.reviewDrawer.preflight.conflicts = [];
   state.reviewDrawer.preflight.workerConflicts = {};
   state.reviewDrawer.preflight.error = null;
+  state.reviewDrawer.preflight.needsRefresh = false;
   state.reviewDrawer.preflight.checkedWorkers = [];
   resetReviewSlotSignatures();
 }
@@ -7614,7 +7618,7 @@ function renderUnifiedDiffHtml(fileObj, workerName) {
 
 function getReviewDrawerWorkers(sw) {
   const preview = state.reviewDrawer.preview;
-  if (preview && Array.isArray(preview.workers) && preview.workers.length > 0) {
+  if (preview && Array.isArray(preview.workers)) {
     return preview.workers;
   }
   const workers = sw && Array.isArray(sw.workers) ? sw.workers : [];
@@ -7639,6 +7643,57 @@ function getReviewDrawerWorkers(sw) {
           }))
         : [],
     }));
+}
+
+function validatePreviewWorkers(dp, expectedWorkers) {
+  const dpWorkers = dp && Array.isArray(dp.workers) ? dp.workers : [];
+  const returnedByName = new Map();
+  for (const w of dpWorkers) {
+    if (w && typeof w.name === "string" && w.name) {
+      returnedByName.set(w.name, w);
+    }
+  }
+  const missingWorkers = [];
+  const mismatchedStates = [];
+  for (const exp of expectedWorkers) {
+    if (!exp || !exp.name) continue;
+    const returned = returnedByName.get(exp.name);
+    if (!returned) {
+      missingWorkers.push(exp.name);
+      continue;
+    }
+    const actualStatus = typeof returned.status === "string" ? returned.status.trim() : "";
+    if (!actualStatus || (exp.status && actualStatus !== exp.status)) {
+      mismatchedStates.push({
+        name: exp.name,
+        expected: exp.status || "unknown",
+        actual: actualStatus || "unknown",
+      });
+    }
+  }
+  return {
+    ok: missingWorkers.length === 0 && mismatchedStates.length === 0,
+    missingWorkers,
+    mismatchedStates,
+    returnedByName,
+  };
+}
+
+function formatIncompletePreviewMessage(prefix, validation) {
+  const reasons = [];
+  if (validation.missingWorkers.length > 0) {
+    reasons.push("缺少工作树（" + validation.missingWorkers.map((n) => "@" + n).join("、") + "）");
+  }
+  if (validation.mismatchedStates.length > 0) {
+    reasons.push(
+      "状态已变更（" +
+        validation.mismatchedStates
+          .map((m) => "@" + m.name + ": " + m.expected + " -> " + m.actual)
+          .join("、") +
+        "）"
+    );
+  }
+  return prefix + "：" + reasons.join("；") + "，工作树目录可能已移除或快照已过期，请刷新差异后重试。";
 }
 
 function buildWorkerConflictsMap(dp) {
@@ -7680,10 +7735,21 @@ async function runSelectionPreflight(reqId, workerNames) {
     state.reviewDrawer.preflight.conflicts = [];
     state.reviewDrawer.preflight.workerConflicts = {};
     state.reviewDrawer.preflight.error = null;
+    state.reviewDrawer.preflight.needsRefresh = false;
     state.reviewDrawer.preflight.checkedWorkers = [];
     renderWorktreeReviewDrawer();
     return;
   }
+
+  const currentWorkers = getReviewDrawerWorkers(state.activeSwarm);
+  const currentByName = new Map(currentWorkers.map((w) => [w.name, w]));
+  const snapshotWorkers =
+    state.activeSwarm && Array.isArray(state.activeSwarm.workers) ? state.activeSwarm.workers : [];
+  const snapshotByName = new Map(snapshotWorkers.map((w) => [w.name, w]));
+  const expectedWorkers = cleanWorkers.map((name) => {
+    const w = currentByName.get(name) || snapshotByName.get(name);
+    return { name, status: w && typeof w.status === "string" ? w.status : "" };
+  });
 
   try {
     const res = await callServerToolSafe("magpie_ui_preview_worktree_diff", {
@@ -7701,6 +7767,7 @@ async function runSelectionPreflight(reqId, workerNames) {
     if (res && res.isError) {
       state.reviewDrawer.preflight.status = "error";
       state.reviewDrawer.preflight.error = extractTextFromResult(res) || "工作树预检失败";
+      state.reviewDrawer.preflight.needsRefresh = false;
       state.reviewDrawer.preflight.conflicts = [];
       state.reviewDrawer.preflight.workerConflicts = {};
       renderWorktreeReviewDrawer();
@@ -7711,6 +7778,17 @@ async function runSelectionPreflight(reqId, workerNames) {
     if (!dp) {
       state.reviewDrawer.preflight.status = "error";
       state.reviewDrawer.preflight.error = "工作树预检响应缺少 diffPreview 数据";
+      state.reviewDrawer.preflight.needsRefresh = false;
+      state.reviewDrawer.preflight.conflicts = [];
+      state.reviewDrawer.preflight.workerConflicts = {};
+      renderWorktreeReviewDrawer();
+      return;
+    }
+    const validation = validatePreviewWorkers(dp, expectedWorkers);
+    if (!validation.ok) {
+      state.reviewDrawer.preflight.status = "error";
+      state.reviewDrawer.preflight.error = formatIncompletePreviewMessage("工作树预检结果不完整", validation);
+      state.reviewDrawer.preflight.needsRefresh = true;
       state.reviewDrawer.preflight.conflicts = [];
       state.reviewDrawer.preflight.workerConflicts = {};
       renderWorktreeReviewDrawer();
@@ -7718,16 +7796,22 @@ async function runSelectionPreflight(reqId, workerNames) {
     }
     const conflicts = Array.isArray(dp.conflicts) ? dp.conflicts : [];
     const workerConflicts = buildWorkerConflictsMap(dp);
-    const workers = getReviewDrawerWorkers(state.activeSwarm);
-    const checkedSet = new Set(cleanWorkers);
-    const selectedDoneCount = workers.filter((w) => checkedSet.has(w.name) && w.status === "done").length;
+    const selectedDoneCount = cleanWorkers.filter((name) => {
+      const rw = validation.returnedByName.get(name);
+      return rw && rw.status === "done";
+    }).length;
 
     state.reviewDrawer.preflight.conflicts = conflicts;
     state.reviewDrawer.preflight.workerConflicts = workerConflicts;
     state.reviewDrawer.preflight.error = null;
+    state.reviewDrawer.preflight.needsRefresh = false;
     state.reviewDrawer.preflight.checkedWorkers = cleanWorkers.slice();
     if (conflicts.length > 0) {
       state.reviewDrawer.preflight.status = "conflicts";
+    } else if (dp.ok === false) {
+      state.reviewDrawer.preflight.status = "error";
+      state.reviewDrawer.preflight.error = "工作树预检未通过，请刷新差异后重试。";
+      state.reviewDrawer.preflight.needsRefresh = true;
     } else if (selectedDoneCount === 0) {
       state.reviewDrawer.preflight.status = "no-selection";
     } else {
@@ -7744,6 +7828,7 @@ async function runSelectionPreflight(reqId, workerNames) {
     }
     state.reviewDrawer.preflight.status = "error";
     state.reviewDrawer.preflight.error = "工作树预检失败：" + err.message;
+    state.reviewDrawer.preflight.needsRefresh = false;
     state.reviewDrawer.preflight.conflicts = [];
     state.reviewDrawer.preflight.workerConflicts = {};
     renderWorktreeReviewDrawer();
@@ -7767,6 +7852,7 @@ function scheduleSelectionPreflight(opts) {
     state.reviewDrawer.preflight.conflicts = [];
     state.reviewDrawer.preflight.workerConflicts = {};
     state.reviewDrawer.preflight.error = null;
+    state.reviewDrawer.preflight.needsRefresh = false;
     state.reviewDrawer.preflight.checkedWorkers = [];
     renderWorktreeReviewDrawer();
     return;
@@ -7774,6 +7860,7 @@ function scheduleSelectionPreflight(opts) {
 
   state.reviewDrawer.preflight.status = "loading";
   state.reviewDrawer.preflight.error = null;
+  state.reviewDrawer.preflight.needsRefresh = false;
   state.reviewDrawer.preflight.checkedWorkers = selectedNames.slice();
   renderWorktreeReviewDrawer();
 
@@ -7822,6 +7909,7 @@ async function loadWorktreeDiffPreview(opts) {
   } else {
     state.reviewDrawer.loading = true;
     state.reviewDrawer.error = null;
+    state.reviewDrawer.previewNeedsRefresh = false;
     state.reviewDrawer.fileErrorKey = null;
     state.reviewDrawer.fileError = null;
   }
@@ -7838,6 +7926,20 @@ async function loadWorktreeDiffPreview(opts) {
     payload.file = o.file;
   }
 
+  const snapshotWorkersForPreview =
+    state.activeSwarm && Array.isArray(state.activeSwarm.workers) ? state.activeSwarm.workers : [];
+  const snapshotByNameForPreview = new Map(snapshotWorkersForPreview.map((w) => [w.name, w]));
+  const expectedPreviewWorkers = !isSingleFile
+    ? Array.isArray(o.workers) && o.workers.length > 0
+      ? o.workers.filter(Boolean).map((name) => {
+          const swW = snapshotByNameForPreview.get(name);
+          return { name, status: swW && typeof swW.status === "string" ? swW.status : "" };
+        })
+      : getRemainingWorktreeWorkers(state.activeSwarm)
+          .filter((w) => w && w.isolatedWorktree && w.worktreePath)
+          .map((w) => ({ name: w.name, status: typeof w.status === "string" ? w.status : "" }))
+    : [];
+
   let autoFetchTarget = null;
   let selectionPruned = false;
 
@@ -7851,11 +7953,13 @@ async function loadWorktreeDiffPreview(opts) {
         state.reviewDrawer.fileError = "加载文件差异失败：" + errMsg;
       } else {
         state.reviewDrawer.error = errMsg;
+        state.reviewDrawer.previewNeedsRefresh = false;
       }
       return;
     }
     const sc = res && res.structuredContent ? res.structuredContent : null;
     if (sc && sc.diffPreview) {
+      let previewIncomplete = false;
       if (isSingleFile && state.reviewDrawer.preview && Array.isArray(state.reviewDrawer.preview.workers)) {
         const incomingW = (sc.diffPreview.workers || []).find((w) => w && w.name === o.worker);
         const incomingF =
@@ -7870,17 +7974,28 @@ async function loadWorktreeDiffPreview(opts) {
           } else {
             existingW.files.push(incomingF);
           }
+        } else {
+          state.reviewDrawer.fileErrorKey = singleFileKey;
+          state.reviewDrawer.fileError = "加载文件差异失败：未返回该文件的差异数据，请刷新差异后重试。";
         }
       } else {
         state.reviewDrawer.preview = sc.diffPreview;
+        const previewValidation = validatePreviewWorkers(sc.diffPreview, expectedPreviewWorkers);
+        if (!previewValidation.ok) {
+          previewIncomplete = true;
+          state.reviewDrawer.error = formatIncompletePreviewMessage("工作树差异预览不完整", previewValidation);
+          state.reviewDrawer.previewNeedsRefresh = true;
+        }
       }
 
       const workers = getReviewDrawerWorkers(state.activeSwarm);
       const workerNames = new Set(workers.map((w) => w.name));
-      for (const sel of Array.from(state.reviewDrawer.selectedWorkers)) {
-        if (!workerNames.has(sel)) {
-          state.reviewDrawer.selectedWorkers.delete(sel);
-          selectionPruned = true;
+      if (!previewIncomplete) {
+        for (const sel of Array.from(state.reviewDrawer.selectedWorkers)) {
+          if (!workerNames.has(sel)) {
+            state.reviewDrawer.selectedWorkers.delete(sel);
+            selectionPruned = true;
+          }
         }
       }
       if (!state.reviewDrawer.activeWorker || !workerNames.has(state.reviewDrawer.activeWorker)) {
@@ -7941,7 +8056,7 @@ async function loadWorktreeDiffPreview(opts) {
   }
 
   if (requestEpoch === swarmEpoch && state.reviewDrawer.open) {
-    if (!isSingleFile && (o.refreshPreflight || selectionPruned)) {
+    if (!isSingleFile && !state.reviewDrawer.error && (o.refreshPreflight || selectionPruned)) {
       scheduleSelectionPreflight({ immediate: Boolean(o.refreshPreflight) });
     }
     if (autoFetchTarget && state.reviewDrawer.fileLoadingKey !== autoFetchTarget.worker + "::" + autoFetchTarget.file) {
@@ -7987,6 +8102,8 @@ function openWorktreeReviewDrawer(opts) {
   clearReviewPreflightTimer();
   state.reviewDrawer.open = true;
   state.reviewDrawer.initialMode = mode;
+  state.reviewDrawer.preview = null;
+  state.reviewDrawer.previewNeedsRefresh = false;
   state.reviewDrawer.selectedWorkers = selected;
   state.reviewDrawer.confirmAction = null;
   state.reviewDrawer.error = null;
@@ -7998,6 +8115,7 @@ function openWorktreeReviewDrawer(opts) {
   state.reviewDrawer.preflight.conflicts = [];
   state.reviewDrawer.preflight.workerConflicts = {};
   state.reviewDrawer.preflight.error = null;
+  state.reviewDrawer.preflight.needsRefresh = false;
   state.reviewDrawer.preflight.checkedWorkers = Array.from(selected);
 
   renderHeader();
@@ -8176,19 +8294,26 @@ function renderWorktreeReviewDrawer(opts) {
         "</span>" +
         '<button type="button" class="btn btn-sm" data-action="review-retry-preview"' +
         (busy || state.reviewDrawer.loading ? " disabled" : "") +
-        ">重试</button>" +
+        ">" +
+        (state.reviewDrawer.previewNeedsRefresh ? "刷新差异" : "重试") +
+        "</button>" +
         "</div></div>"
     );
   } else if (preflightErrMsg) {
+    const needsRefresh = Boolean(state.reviewDrawer.preflight.needsRefresh);
     alertsParts.push(
       '<div class="review-conflicts-box" role="alert">' +
         '<div class="review-error-row">' +
         "<span>" +
         escapeHtml(preflightErrMsg) +
         "</span>" +
-        '<button type="button" class="btn btn-sm" data-action="review-retry-preflight"' +
-        (busy ? " disabled" : "") +
-        ">重试预检</button>" +
+        (needsRefresh
+          ? '<button type="button" class="btn btn-sm" data-action="review-refresh"' +
+            (busy || state.reviewDrawer.loading ? " disabled" : "") +
+            ">刷新差异</button>"
+          : '<button type="button" class="btn btn-sm" data-action="review-retry-preflight"' +
+            (busy ? " disabled" : "") +
+            ">重试预检</button>") +
         "</div></div>"
     );
   }
@@ -8472,7 +8597,7 @@ function renderWorktreeReviewDrawer(opts) {
     " 个已完成可合并）</span>" +
     '<div class="review-foot-actions">' +
     '<button type="button" class="btn btn-sm btn-success" data-action="review-request-merge"' +
-    (busy || selectedDoneList.length === 0 ? " disabled" : "") +
+    (busy || selectedDoneList.length === 0 || preflightState === "error" ? " disabled" : "") +
     ">合并所选 (" +
     selectedDoneList.length +
     ")</button>" +

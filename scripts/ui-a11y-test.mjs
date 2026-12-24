@@ -4499,6 +4499,230 @@ export async function runSwarmUiReviewDrawerPreflightRegressionTest(htmlPath = D
       drawer.querySelector('[data-review-slot="diff"]')?.textContent.includes("+export const big = 42;"),
       "Retried single-file diff must render the returned patch",
     );
+
+    // Close drawer before testing incomplete/empty/partial/state-mismatched preview & preflight responses
+    document.dispatchEvent(new MiniEvent("keydown", { bubbles: true, cancelable: true, key: "Escape" }));
+    assert.equal(drawer.classList.contains("hidden"), true);
+
+    // 8. Empty preview & preflight ({ ok: true, workers: [], conflicts: [], totalFiles: 0 }) with 3 completed worktrees
+    // must NOT reuse stale snapshot state or show green 预检通过 / 已选 3 / 3
+    previewHandler = (args) => ({
+      content: [],
+      structuredContent: {
+        swarm: baseSwarm,
+        diffPreview: {
+          ok: true,
+          ...(args.preflightOnly ? { preflightOnly: true } : {}),
+          workers: [],
+          conflicts: [],
+          totalFiles: 0,
+          truncated: false,
+        },
+      },
+    });
+    mergeBtn.click();
+    await flushMicrotasks();
+    await waitMs(150);
+    await flushMicrotasks();
+
+    const emptyHeaderSlot = drawer.querySelector('[data-review-slot="header-status"]');
+    const emptyAlertsSlot = drawer.querySelector('[data-review-slot="alerts"]');
+    const emptyFooterSlot = drawer.querySelector('[data-review-slot="footer"]');
+    assert.ok(emptyHeaderSlot?.textContent.includes("预检失败"), "Empty preview/preflight must render red 预检失败");
+    assert.equal(
+      emptyHeaderSlot?.textContent.includes("预检通过"),
+      false,
+      "Empty preview/preflight must never render 预检通过",
+    );
+    assert.equal(
+      emptyHeaderSlot?.querySelector(".badge-pass"),
+      null,
+      "Empty preview/preflight must not render .badge-pass",
+    );
+    assert.equal(
+      emptyFooterSlot?.textContent.includes("已选 3 / 3"),
+      false,
+      "Empty preview must not reuse stale snapshot count (已选 3 / 3)",
+    );
+    assert.ok(
+      emptyFooterSlot?.textContent.includes("已选 0 / 0 个工作树（0 个已完成可合并）"),
+      `Empty preview footer must reflect 0 returned worktrees, got: ${emptyFooterSlot?.textContent}`,
+    );
+    assert.equal(
+      drawer.querySelector('[data-action="review-request-merge"]')?.disabled,
+      true,
+      "Merge button must be disabled when preview returns empty workers",
+    );
+    assert.ok(
+      emptyAlertsSlot?.textContent.includes("@core") &&
+        emptyAlertsSlot?.textContent.includes("@auth") &&
+        emptyAlertsSlot?.textContent.includes("@api") &&
+        emptyAlertsSlot?.textContent.includes("刷新"),
+      `Empty preview alert must report missing worktrees and prompt for refresh, got: ${emptyAlertsSlot?.textContent}`,
+    );
+    const emptyRefreshBtn = emptyAlertsSlot?.querySelector('[data-action="review-retry-preview"]');
+    assert.ok(emptyRefreshBtn, "Empty preview alert must provide a refresh action button");
+
+    // 9. Partially missing preflight (full preview has 3 workers, preflight returns only 2: core & auth, missing api)
+    previewHandler = (args) => {
+      if (args.preflightOnly) {
+        return {
+          content: [],
+          structuredContent: {
+            swarm: baseSwarm,
+            diffPreview: {
+              ok: true,
+              preflightOnly: true,
+              conflicts: [],
+              totalFiles: 3,
+              truncated: false,
+              workers: [
+                { name: "core", status: "done", diffStat: "", conflicts: [], files: [], truncated: false },
+                { name: "auth", status: "done", diffStat: "", conflicts: [], files: [], truncated: false },
+              ],
+            },
+          },
+        };
+      }
+      return { content: [], structuredContent: { swarm: baseSwarm, diffPreview: makeFullPreview() } };
+    };
+    emptyRefreshBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.ok(
+      emptyHeaderSlot?.textContent.includes("预检失败"),
+      "Partially missing preflight must render red 预检失败",
+    );
+    assert.equal(
+      emptyHeaderSlot?.textContent.includes("预检通过"),
+      false,
+      "Partially missing preflight must never render 预检通过",
+    );
+    assert.ok(
+      emptyAlertsSlot?.textContent.includes("@api") && emptyAlertsSlot?.textContent.includes("刷新"),
+      `Partially missing preflight alert must name missing @api and prompt for refresh, got: ${emptyAlertsSlot?.textContent}`,
+    );
+    assert.ok(
+      emptyAlertsSlot?.querySelector('[data-action="review-refresh"]'),
+      "Partially missing preflight alert must provide a review-refresh button",
+    );
+    assert.equal(
+      drawer.querySelector('[data-action="review-request-merge"]')?.disabled,
+      true,
+      "Merge button must be disabled when preflight result is incomplete",
+    );
+
+    // 10. Partially missing in BOTH full preview and preflight (only core & auth returned, api missing)
+    const partialFull = makeFullPreview({
+      ok: true,
+      conflicts: [],
+      totalFiles: 3,
+      workers: makeFullPreview().workers.filter((w) => w.name !== "api"),
+    });
+    previewHandler = (args) => {
+      if (args.preflightOnly) {
+        return {
+          content: [],
+          structuredContent: {
+            swarm: baseSwarm,
+            diffPreview: {
+              ok: true,
+              preflightOnly: true,
+              conflicts: [],
+              totalFiles: 3,
+              truncated: false,
+              workers: [
+                { name: "core", status: "done", diffStat: "", conflicts: [], files: [], truncated: false },
+                { name: "auth", status: "done", diffStat: "", conflicts: [], files: [], truncated: false },
+              ],
+            },
+          },
+        };
+      }
+      return { content: [], structuredContent: { swarm: baseSwarm, diffPreview: partialFull } };
+    };
+    const partialRefreshBtn = emptyAlertsSlot?.querySelector('[data-action="review-refresh"]');
+    assert.ok(partialRefreshBtn);
+    partialRefreshBtn.click();
+    await flushMicrotasks();
+    await waitMs(150);
+    await flushMicrotasks();
+
+    assert.ok(
+      emptyHeaderSlot?.textContent.includes("预检失败"),
+      "Partially missing full preview must render red 预检失败",
+    );
+    assert.equal(
+      emptyHeaderSlot?.textContent.includes("预检通过"),
+      false,
+      "Partially missing full preview must never render 预检通过",
+    );
+    assert.equal(
+      emptyFooterSlot?.textContent.includes("已选 3 / 3"),
+      false,
+      "Partially missing full preview must not show stale 已选 3 / 3",
+    );
+    assert.ok(
+      emptyAlertsSlot?.textContent.includes("@api") && emptyAlertsSlot?.textContent.includes("刷新"),
+      `Partially missing full preview alert must mention @api and prompt for refresh, got: ${emptyAlertsSlot?.textContent}`,
+    );
+    assert.equal(
+      drawer.querySelector('[data-action="review-request-merge"]')?.disabled,
+      true,
+      "Merge button must be disabled when full preview is missing expected worktrees",
+    );
+
+    // 11. Worker state mismatch in preflight (api status drifted from done -> failed) must be rejected with refresh prompt
+    previewHandler = (args) => {
+      if (args.preflightOnly) {
+        return {
+          content: [],
+          structuredContent: {
+            swarm: baseSwarm,
+            diffPreview: {
+              ok: true,
+              preflightOnly: true,
+              conflicts: [],
+              totalFiles: 5,
+              truncated: false,
+              workers: [
+                { name: "core", status: "done", diffStat: "", conflicts: [], files: [], truncated: false },
+                { name: "auth", status: "done", diffStat: "", conflicts: [], files: [], truncated: false },
+                { name: "api", status: "failed", diffStat: "", conflicts: [], files: [], truncated: false },
+              ],
+            },
+          },
+        };
+      }
+      return { content: [], structuredContent: { swarm: baseSwarm, diffPreview: makeFullPreview() } };
+    };
+    const stateRetryBtn = emptyAlertsSlot?.querySelector('[data-action="review-retry-preview"]');
+    assert.ok(stateRetryBtn, "Expected review-retry-preview button on incomplete full preview");
+    stateRetryBtn.click();
+    await flushMicrotasks();
+    await flushMicrotasks();
+
+    assert.ok(
+      emptyHeaderSlot?.textContent.includes("预检失败"),
+      "Worker status drift in preflight must render red 预检失败",
+    );
+    assert.equal(
+      emptyHeaderSlot?.textContent.includes("预检通过"),
+      false,
+      "Worker status drift in preflight must never render 预检通过",
+    );
+    assert.ok(
+      emptyAlertsSlot?.textContent.includes("@api") &&
+        emptyAlertsSlot?.textContent.includes("done -> failed") &&
+        emptyAlertsSlot?.textContent.includes("刷新"),
+      `Worker status drift alert must report state change and prompt for refresh, got: ${emptyAlertsSlot?.textContent}`,
+    );
+    assert.equal(
+      drawer.querySelector('[data-action="review-request-merge"]')?.disabled,
+      true,
+      "Merge button must be disabled when worker status drifted in preflight",
+    );
   } finally {
     for (const id of timers) clearTimeout(id);
     for (const id of intervals) clearInterval(id);

@@ -9,12 +9,13 @@ import {
   getActiveSwarmIds,
   getMagpieSwarmLiveMeta,
   getMagpieSwarmSnapshot,
+  mergeMagpieSwarmWorktrees,
   postToMagpieSwarm,
   retryFailedWorkers,
   startMagpieSwarm,
   stopMagpieSwarm,
 } from "./swarm-engine.mjs";
-import { cleanupSwarmWorktrees } from "./worktree-manager.mjs";
+import { cleanupSwarmWorktrees, mergeSwarmWorktrees } from "./worktree-manager.mjs";
 
 const TEST_MODEL_ID = "openai/mock-retry-concurrency-model";
 
@@ -198,7 +199,7 @@ async function waitForSwarmInactive(swarmId, env, timeoutMs = 10_000) {
 async function setupFailedDagWithStaleDownstreamWorktree(
   repoDir,
   dataDir,
-  { includeDoneWorker = false, onRetryTurn } = {},
+  { includeDoneWorker = false, doneWorkerIsolatedWorktree = false, onRetryTurn } = {},
 ) {
   const env = { ...process.env, PLUGIN_DATA: dataDir };
   const gateway = await createMockSwarmGateway(async (ctx) => {
@@ -226,7 +227,15 @@ async function setupFailedDagWithStaleDownstreamWorktree(
 
   const workers = [
     ...(includeDoneWorker
-      ? [{ name: "workerDone", role: "author", allowWrite: false, task: "Finish immediately and stay done." }]
+      ? [
+          {
+            name: "workerDone",
+            role: "author",
+            allowWrite: doneWorkerIsolatedWorktree,
+            ...(doneWorkerIsolatedWorktree ? { isolatedWorktree: true } : {}),
+            task: "Finish immediately and stay done.",
+          },
+        ]
       : []),
     { name: "workerA", role: "author", allowWrite: true, isolatedWorktree: true, task: "Produce upstream artifact." },
     {
@@ -305,6 +314,10 @@ test("concurrent retryFailedWorkers reserves ownership synchronously, rejects du
       },
       env,
     );
+
+    // Synchronously right after starting retry (before any await), canRetryLive must already be false
+    const immediateMeta = getMagpieSwarmLiveMeta(swarmId, env);
+    assert.equal(immediateMeta?.canRetryLive, false);
 
     await cleanupEntered.promise;
     assert.equal(cleanupCalls, 1);
@@ -730,6 +743,209 @@ test("partial worktree cleanup failure aborts before invalidating actors or disp
     assert.equal(gateway.getCalls("workerB"), 2);
     assert.equal(gateway.getCalls("workerC"), 2);
   } finally {
+    await waitForSwarmInactive(swarmId, env);
+    await gateway.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("retryFailedWorkers reserves synchronously and blocks explicit partial merge across await points", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-retry-vs-merge-");
+  const cleanupEntered = createDeferred();
+  const releaseCleanup = createDeferred();
+
+  const { swarmId, env, gateway, failedSnap } = await setupFailedDagWithStaleDownstreamWorktree(repoDir, dataDir, {
+    includeDoneWorker: true,
+    doneWorkerIsolatedWorktree: true,
+  });
+
+  const doneWorker = failedSnap.workers.find((w) => w.name === "workerDone");
+  assert.ok(doneWorker?.worktreePath, "Expected workerDone to have an isolated worktree on disk");
+  await fsp.writeFile(path.join(doneWorker.worktreePath, "done-artifact.txt"), "done worker output\n", "utf8");
+
+  try {
+    const retryPromise = retryFailedWorkers(
+      swarmId,
+      {
+        text: "Retry before explicit partial merge",
+        _cleanupWorktrees: async (args) => {
+          cleanupEntered.resolve(args);
+          await releaseCleanup.promise;
+          return cleanupSwarmWorktrees(args);
+        },
+      },
+      env,
+    );
+
+    // Synchronously after starting retry (before any await), live meta must report canRetryLive: false
+    const immediateMeta = getMagpieSwarmLiveMeta(swarmId, env);
+    assert.equal(immediateMeta?.canRetryLive, false, "canRetryLive must flip to false synchronously on retry start");
+
+    // Attempting an explicit partial merge immediately (before cleanup even starts) must reject
+    await assert.rejects(mergeMagpieSwarmWorktrees(swarmId, env, { allowPartialFinalize: true }), /retry in progress/i);
+
+    await cleanupEntered.promise;
+
+    // Attempting an explicit partial merge while retry is paused in _cleanupWorktrees must also reject
+    await assert.rejects(mergeMagpieSwarmWorktrees(swarmId, env, { allowPartialFinalize: true }), /retry in progress/i);
+
+    // Ensure the done worker's file was NOT merged and partialMergeFinalized was NOT set
+    await assert.rejects(fsp.access(path.join(repoDir, "done-artifact.txt")));
+    const midSnap = await getMagpieSwarmSnapshot(swarmId, env);
+    assert.equal(midSnap.partialMergeFinalized, false);
+
+    // Release cleanup and verify retry resumes cleanly as running with partialMergeFinalized: false
+    releaseCleanup.resolve();
+    const retrySnap = await retryPromise;
+    assert.equal(retrySnap.status, "running");
+    assert.equal(retrySnap.partialMergeFinalized, false);
+
+    const finalSnap = await waitForSwarmStatus(swarmId, env, ["completed", "failed"]);
+    assert.equal(finalSnap.status, "completed");
+    assert.equal(finalSnap.partialMergeFinalized, false);
+    assert.equal(gateway.getCalls("workerA"), 3);
+    assert.equal(gateway.getCalls("workerB"), 2);
+    assert.equal(gateway.getCalls("workerDone"), 1);
+  } finally {
+    releaseCleanup.resolve();
+    await waitForSwarmInactive(swarmId, env);
+    await gateway.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("explicit partial merge blocks concurrent retryFailedWorkers across await points and coalesces identical merge requests", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-merge-vs-retry-");
+  const mergeEntered = createDeferred();
+  const releaseMerge = createDeferred();
+
+  const { swarmId, env, gateway, failedSnap } = await setupFailedDagWithStaleDownstreamWorktree(repoDir, dataDir, {
+    includeDoneWorker: true,
+    doneWorkerIsolatedWorktree: true,
+  });
+
+  const doneWorker = failedSnap.workers.find((w) => w.name === "workerDone");
+  assert.ok(doneWorker?.worktreePath, "Expected workerDone to have an isolated worktree on disk");
+  await fsp.writeFile(path.join(doneWorker.worktreePath, "done-artifact.txt"), "done worker output\n", "utf8");
+
+  let mergePromise = null;
+  let coalescedMergePromise = null;
+  try {
+    mergePromise = mergeMagpieSwarmWorktrees(swarmId, env, {
+      allowPartialFinalize: true,
+      _mergeWorktrees: async (args) => {
+        mergeEntered.resolve(args);
+        await releaseMerge.promise;
+        return mergeSwarmWorktrees(args);
+      },
+    });
+
+    await mergeEntered.promise;
+
+    // While merge holds the lock and awaits _mergeWorktrees, live meta must report canRetryLive: false
+    const inFlightMeta = getMagpieSwarmLiveMeta(swarmId, env);
+    assert.equal(inFlightMeta?.canRetryLive, false, "canRetryLive must be false while merge is in progress");
+
+    // Concurrent retryFailedWorkers while merge is awaiting must reject immediately
+    await assert.rejects(
+      retryFailedWorkers(swarmId, { text: "Concurrent retry during merge" }, env),
+      /worktree merge is in progress/i,
+    );
+
+    // Concurrent second merge with identical selection and allowPartialFinalize: true coalesces per #61
+    coalescedMergePromise = mergeMagpieSwarmWorktrees(swarmId, env, { allowPartialFinalize: true });
+
+    // Release merge and verify partial finalization completes cleanly for both callers
+    releaseMerge.resolve();
+    const [{ snapshot: finalizedSnap, mergeResult }, coalescedRes] = await Promise.all([
+      mergePromise,
+      coalescedMergePromise,
+    ]);
+    assert.equal(mergeResult.ok, true);
+    assert.equal(mergeResult.partialMergeFinalized, true);
+    assert.equal(coalescedRes.mergeResult.ok, true);
+    assert.equal(coalescedRes.mergeResult.partialMergeFinalized, true);
+    assert.notStrictEqual(mergeResult, coalescedRes.mergeResult);
+    assert.equal(finalizedSnap.partialMergeFinalized, true);
+    assert.equal(finalizedSnap.canRetryLive, false);
+    const mergedContent = await fsp.readFile(path.join(repoDir, "done-artifact.txt"), "utf8");
+    assert.equal(mergedContent, "done worker output\n");
+
+    // Subsequent retry must now reject due to finalized partial merge
+    await assert.rejects(retryFailedWorkers(swarmId, {}, env), /finalized partial merge/i);
+    assert.equal(gateway.getCalls("workerA"), 2, "workerA must not have been retried");
+    assert.equal(gateway.getCalls("workerB"), 1, "workerB must not have been retried");
+  } finally {
+    releaseMerge.resolve();
+    await mergePromise?.catch(() => {});
+    await coalescedMergePromise?.catch(() => {});
+    await waitForSwarmInactive(swarmId, env);
+    await gateway.close();
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("postToMagpieSwarm rejects waking a worker while an active manual merge holds the lock, preventing worktree loss", async () => {
+  const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-merge-vs-post-");
+  const mergeEntered = createDeferred();
+  const releaseMerge = createDeferred();
+
+  const { swarmId, env, gateway, failedSnap } = await setupFailedDagWithStaleDownstreamWorktree(repoDir, dataDir, {
+    includeDoneWorker: true,
+    doneWorkerIsolatedWorktree: true,
+  });
+
+  const doneWorker = failedSnap.workers.find((w) => w.name === "workerDone");
+  assert.ok(doneWorker?.worktreePath, "Expected workerDone to have an isolated worktree on disk");
+  await fsp.writeFile(path.join(doneWorker.worktreePath, "done-artifact.txt"), "done worker output\n", "utf8");
+
+  let mergePromise = null;
+  try {
+    mergePromise = mergeMagpieSwarmWorktrees(swarmId, env, {
+      allowPartialFinalize: true,
+      _mergeWorktrees: async (args) => {
+        mergeEntered.resolve(args);
+        await releaseMerge.promise;
+        return mergeSwarmWorktrees(args);
+      },
+    });
+
+    await mergeEntered.promise;
+
+    // While the manual merge holds the lock and is in progress, waking @workerDone must reject
+    await assert.rejects(
+      postToMagpieSwarm(
+        swarmId,
+        { from: "coordinator", to: ["@workerDone"], text: "Wake workerDone during active merge" },
+        env,
+      ),
+      /worktree merge is in progress/i,
+    );
+
+    // workerDone must not have been redispatched and its worktree must remain intact until merge completes
+    assert.equal(gateway.getCalls("workerDone"), 1, "workerDone must not be redispatched while merge is in progress");
+    await fsp.access(doneWorker.worktreePath);
+    const midSnap = await getMagpieSwarmSnapshot(swarmId, env);
+    assert.equal(midSnap.status, "failed");
+    assert.equal(
+      midSnap.board.filter((m) => m.text.includes("Wake workerDone during active merge")).length,
+      0,
+      "Rejected postToMagpieSwarm must not append board messages",
+    );
+
+    // Releasing the merge completes cleanly without deleting a worktree from under a running worker
+    releaseMerge.resolve();
+    const { snapshot: finalizedSnap, mergeResult } = await mergePromise;
+    assert.equal(mergeResult.ok, true);
+    assert.equal(mergeResult.partialMergeFinalized, true);
+    assert.equal(finalizedSnap.partialMergeFinalized, true);
+    assert.equal(finalizedSnap.canRetryLive, false);
+    assert.equal(gateway.getCalls("workerDone"), 1, "workerDone must still have only its initial turn");
+    const mergedContent = await fsp.readFile(path.join(repoDir, "done-artifact.txt"), "utf8");
+    assert.equal(mergedContent, "done worker output\n");
+  } finally {
+    releaseMerge.resolve();
+    await mergePromise?.catch(() => {});
     await waitForSwarmInactive(swarmId, env);
     await gateway.close();
     await fsp.rm(tmpRoot, { recursive: true, force: true });

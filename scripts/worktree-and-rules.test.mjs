@@ -1475,8 +1475,24 @@ test("mergeMagpieSwarmWorktrees merges only done workers in a mixed swarm and pr
     assert.ok(goodWorker?.worktreePath && fs.existsSync(goodWorker.worktreePath));
     assert.ok(crasherWorker?.worktreePath && fs.existsSync(crasherWorker.worktreePath));
 
-    const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, env);
+    // Without allowPartialFinalize, partial merge is blocked while retryable failed worker remains
+    const blocked = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(blocked.mergeResult.ok, false);
+    assert.equal(blocked.mergeResult.partialMergeBlocked, true);
+    assert.deepEqual(blocked.mergeResult.mergedWorkers, []);
+    assert.deepEqual(blocked.mergeResult.filesApplied, []);
+    assert.match(blocked.mergeResult.reason, /crasher/i);
+    assert.equal(blocked.snapshot.worktreeMergeSummary, null);
+    assert.equal(fs.existsSync(path.join(repoDir, "good.txt")), false);
+    assert.equal(fs.existsSync(goodWorker.worktreePath), true);
+    assert.equal(fs.existsSync(crasherWorker.worktreePath), true);
+
+    // With explicit allowPartialFinalize: true, only done worker is merged and retries are disabled
+    const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, env, { allowPartialFinalize: true });
     assert.equal(mergeResult.ok, true);
+    assert.equal(mergeResult.partialMergeFinalized, true);
+    assert.equal(snapshot.partialMergeFinalized, true);
+    assert.equal(snapshot.canRetryLive, false);
     assert.deepEqual(mergeResult.mergedWorkers, ["good"]);
     assert.deepEqual(mergeResult.filesApplied, ["good.txt"]);
     assert.deepEqual(mergeResult.conflicts, []);

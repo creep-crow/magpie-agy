@@ -128,6 +128,14 @@ function normalizeOptionalWorkerFilterArg(rawWorkers) {
   throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
 }
 
+function normalizeOptionalBooleanArg(rawValue, fieldName) {
+  if (rawValue === undefined) return undefined;
+  if (typeof rawValue !== "boolean") {
+    throw new Error(`'${fieldName}' must be a boolean (true or false).`);
+  }
+  return rawValue;
+}
+
 function normalizeObjectArrayArg(val, fieldName) {
   if (Array.isArray(val)) return val;
   if (typeof val === "string" && val.trim().startsWith("[")) {
@@ -903,9 +911,11 @@ function formatWorktreeMergeMarkdown(snapshot, mergeResult) {
   const reason = typeof mergeResult?.reason === "string" && mergeResult.reason.trim() ? mergeResult.reason.trim() : "";
   const resultLabel = ok
     ? "✅ Clean merge succeeded"
-    : conflicts.length > 0
-      ? "⚠️ Merge blocked by conflicts"
-      : "⚠️ Merge skipped (no eligible completed workers)";
+    : mergeResult?.partialMergeBlocked
+      ? "⚠️ Partial merge blocked (retryable workers remain)"
+      : conflicts.length > 0
+        ? "⚠️ Merge blocked by conflicts"
+        : "⚠️ Merge skipped (no eligible completed workers)";
   const formatSkippedWorker = (w) => {
     if (typeof w === "string") return `\`${w}\``;
     const name = w?.name || "unknown";
@@ -1286,6 +1296,11 @@ const TOOL_DEFINITIONS = [
           description:
             "Whether to delete temporary isolated git worktrees for action='stop' (defaults to true when omitted; pass false to preserve unmerged worktrees).",
         },
+        allowPartialFinalize: {
+          type: "boolean",
+          description:
+            "For action='merge' on a failed swarm with retryable incomplete/failed workers: set true to explicitly merge completed worktrees and permanently disable retries.",
+        },
         sinceSeq: { type: "integer", description: "Return board messages with seq > sinceSeq for action='board'." },
       },
       required: ["action"],
@@ -1587,6 +1602,11 @@ const TOOL_DEFINITIONS = [
           type: "array",
           items: { type: "string" },
           description: "Optional list of completed worker names to merge selectively.",
+        },
+        allowPartialFinalize: {
+          type: "boolean",
+          description:
+            "Set true to explicitly merge completed worktrees on a failed swarm with retryable incomplete/failed workers and permanently disable retries.",
         },
       },
       required: ["swarmId"],
@@ -1923,11 +1943,12 @@ class MagpieMcpServer {
 
   async #mergeSwarmWorktrees(swarmId, args = {}) {
     const workers = normalizeOptionalWorkerFilterArg(args.workers);
-    const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(
-      swarmId,
-      process.env,
-      workers !== undefined ? { workers } : {},
-    );
+    const allowPartialFinalize = normalizeOptionalBooleanArg(args.allowPartialFinalize, "allowPartialFinalize");
+    const mergeOptions = {
+      ...(workers !== undefined ? { workers } : {}),
+      ...(allowPartialFinalize !== undefined ? { allowPartialFinalize } : {}),
+    };
+    const { snapshot, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, process.env, mergeOptions);
     return {
       text: formatWorktreeMergeMarkdown(snapshot, mergeResult),
       structuredContent: {

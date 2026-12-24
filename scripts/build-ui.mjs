@@ -1726,10 +1726,19 @@ html[data-surface="inline"] .pane-board .pane-scroll {
 .checks-row {
   display: flex;
   flex-wrap: wrap;
-  gap: 12px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 14px;
   margin-bottom: 10px;
   font-size: 12px;
   color: var(--tx-1);
+}
+
+.checks-group {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
 }
 
 .check-label {
@@ -1737,6 +1746,153 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   align-items: center;
   gap: 5px;
   cursor: pointer;
+}
+
+.shell-mode-wrap {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.shell-mode-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tx-2);
+}
+
+.shell-mode-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--bd-1);
+  background: var(--bg-2);
+}
+
+.shell-mode-btn {
+  border: none;
+  background: transparent;
+  color: var(--tx-2);
+  font-family: var(--sans);
+  font-size: 11px;
+  font-weight: 500;
+  padding: 4px 9px;
+  border-radius: calc(var(--r-md) - 2px);
+  cursor: pointer;
+  line-height: 1.3;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.shell-mode-btn:hover {
+  color: var(--tx-1);
+  background: var(--bg-3);
+}
+
+.shell-mode-btn.is-active {
+  background: var(--fb-accent);
+  color: var(--fb-accent-text);
+  font-weight: 600;
+}
+
+.shell-mode-btn.is-active:hover {
+  background: var(--fb-accent-hover);
+  color: var(--fb-accent-text);
+}
+
+.shell-policy-panel {
+  margin-bottom: 10px;
+  padding: 10px 12px;
+  border-radius: var(--r-md);
+  border: 1px solid var(--bd-1);
+  background: var(--bg-2);
+}
+
+.shell-policy-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  align-items: start;
+}
+
+.shell-policy-grid.single-col {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+@media (max-width: 720px) {
+  .shell-policy-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+.shell-field-hint {
+  font-size: 11px;
+  color: var(--tx-3);
+  line-height: 1.35;
+}
+
+.shell-denylist-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.shell-guard-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.shell-guard-title {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--tx-2);
+}
+
+.shell-guard-toggle {
+  font-size: 11px;
+  color: var(--tx-2);
+}
+
+.shell-guard-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+}
+
+.shell-guard-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--bd-1);
+  background: var(--bg-1);
+  color: var(--tx-2);
+  font-family: var(--mono);
+  font-size: 11px;
+  line-height: 1.3;
+}
+
+.shell-guard-chips.is-disabled .shell-guard-chip {
+  opacity: 0.45;
+  text-decoration: line-through;
+}
+
+.shell-extra-deny-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.shell-extra-deny-label {
+  flex-shrink: 0;
+  font-size: 11px;
+  font-weight: 500;
+  color: var(--tx-2);
 }
 
 .preset-row {
@@ -1864,16 +2020,41 @@ html[data-surface="inline"] .pane-board .pane-scroll {
   line-height: 1;
 }
 
+.verify-shell-warning-code {
+  font-family: var(--mono);
+  font-size: 11px;
+  padding: 1px 5px;
+  border-radius: var(--r-sm);
+  border: 1px solid var(--bd-warning);
+  background: var(--bg-1);
+  color: var(--tx-1);
+}
+
+.verify-shell-warning-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.verify-shell-prefix-btn {
+  flex-shrink: 0;
+}
+
 .verify-shell-enable-btn {
   flex-shrink: 0;
-  border-color: var(--bd-warning);
-  background: var(--bg-1);
-  color: var(--tx-warning);
+  border: none;
+  background: transparent;
+  color: var(--fb-accent);
+  font-weight: 500;
+  padding: 3px 4px;
 }
 
 .verify-shell-enable-btn:hover {
-  border-color: var(--tx-warning);
-  background: var(--bg-warning);
+  border: none;
+  background: transparent;
+  text-decoration: underline;
 }
 
 .form-error-summary {
@@ -2347,6 +2528,12 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps/app-with-deps";
+import {
+  DEFAULT_DENIED_COMMANDS,
+  evaluateShellPolicy,
+  parseShellCommand,
+  resolveShellPolicy,
+} from "@magpie/shell-policy";
 
 // Standard Schema v1 + Zod-like safeParse schema for Antigravity toggle-aux-pane extension
 const TOGGLE_AUX_PANE_RESULT_SCHEMA = {
@@ -2445,9 +2632,11 @@ const state = {
     workspaceRoot: "",
     maxBudgetUsd: "",
     allowWrite: true,
+    shellMode: "disabled",
     allowShell: false,
     allowedCommands: "",
     deniedCommands: "",
+    keepDefaultDenied: true,
     isolatedWorktree: false,
     workers: [
       {
@@ -3713,8 +3902,150 @@ function parseCmdPrefixes(raw) {
     .filter(Boolean);
 }
 
-function hasDraftShellAccess(allowShell, allowedCommands) {
-  return Boolean(allowShell) || parseCmdPrefixes(allowedCommands).length > 0;
+function normalizeShellMode(shellMode, allowShell, allowedCommands) {
+  if (shellMode === "disabled" || shellMode === "scoped" || shellMode === "full") {
+    return shellMode;
+  }
+  if (parseCmdPrefixes(allowedCommands).length > 0) return "scoped";
+  return allowShell ? "full" : "disabled";
+}
+
+function getEffectiveDeniedCommands(deniedCommandsRaw, keepDefaultDenied) {
+  const custom = parseCmdPrefixes(deniedCommandsRaw);
+  if (keepDefaultDenied !== false) {
+    return normalizeCmdList([...DEFAULT_DENIED_COMMANDS, ...custom]);
+  }
+  return normalizeCmdList(custom);
+}
+
+function buildDraftShellPolicy(draft) {
+  const d = draft || state.draft;
+  const mode = normalizeShellMode(d.shellMode, d.allowShell, d.allowedCommands);
+  const keepDefaults = d.keepDefaultDenied !== false;
+  const deniedCommands = getEffectiveDeniedCommands(d.deniedCommands, keepDefaults);
+  if (mode === "disabled") {
+    return {
+      draftMode: "disabled",
+      policy: resolveShellPolicy({ allowShell: false, allowedCommands: [], deniedCommands }),
+    };
+  }
+  if (mode === "scoped") {
+    return {
+      draftMode: "scoped",
+      policy: resolveShellPolicy({
+        allowShell: false,
+        allowedCommands: parseCmdPrefixes(d.allowedCommands),
+        deniedCommands,
+      }),
+    };
+  }
+  return {
+    draftMode: "full",
+    policy: resolveShellPolicy({ allowShell: true, allowedCommands: [], deniedCommands }),
+  };
+}
+
+function extractSuggestedAllowPrefixes(verifyCommand, policy, decision, draftMode) {
+  const parsed = parseShellCommand(verifyCommand, { scoped: true });
+  if (!parsed.ok || !Array.isArray(parsed.segments) || parsed.segments.length === 0) {
+    return [];
+  }
+  let candidates = [];
+  if (decision.reason === "shell_disabled") {
+    candidates = normalizeCmdList(parsed.segments);
+  } else if (decision.reason === "not_in_allowlist") {
+    const uncovered = parsed.segments.filter((seg) => {
+      const res = evaluateShellPolicy(seg, policy, { purpose: "verify" });
+      return !res.allowed && res.reason === "not_in_allowlist";
+    });
+    candidates = normalizeCmdList(uncovered.length > 0 ? uncovered : decision.segment ? [decision.segment] : []);
+  }
+  if (candidates.length === 0) return [];
+  if (candidates.some((c) => /[\r\n,]/.test(c))) {
+    return [];
+  }
+  const baseAllowed = draftMode === "scoped" ? policy.allowedCommands || [] : [];
+  const roundTrippedAllowed = parseCmdPrefixes(
+    normalizeCmdList([...baseAllowed, ...candidates]).join(", ")
+  );
+  const simulatedPolicy = resolveShellPolicy({
+    allowShell: false,
+    allowedCommands: roundTrippedAllowed,
+    deniedCommands: policy.deniedCommands || [],
+  });
+  const simulatedDecision = evaluateShellPolicy(verifyCommand, simulatedPolicy, { purpose: "verify" });
+  return simulatedDecision.allowed ? candidates : [];
+}
+
+function evaluateVerifyCommandForDraft(verifyCommand, policyCtx) {
+  const ctx = policyCtx || buildDraftShellPolicy(state.draft);
+  const { draftMode, policy } = ctx;
+  const cmd = String(verifyCommand || "").trim();
+  if (!cmd) {
+    if (draftMode === "disabled") {
+      return {
+        state: "note",
+        reason: "shell_disabled",
+        key: "note:disabled",
+        decision: null,
+        suggestedPrefixes: [],
+        draftMode,
+      };
+    }
+    if (draftMode === "scoped" && policy.allowedCommands.length === 0) {
+      return {
+        state: "note",
+        reason: "empty_allowlist",
+        key: "note:empty_allowlist",
+        decision: null,
+        suggestedPrefixes: [],
+        draftMode,
+      };
+    }
+    return {
+      state: "enabled",
+      reason: "empty",
+      key: "enabled",
+      decision: null,
+      suggestedPrefixes: [],
+      draftMode,
+    };
+  }
+  const decision = evaluateShellPolicy(cmd, policy, { purpose: "verify" });
+  if (decision.allowed) {
+    return {
+      state: "enabled",
+      reason: decision.reason,
+      key: "enabled",
+      decision,
+      suggestedPrefixes: [],
+      draftMode,
+    };
+  }
+  const canSuggestPrefix =
+    decision.reason === "shell_disabled" || decision.reason === "not_in_allowlist";
+  const suggestedPrefixes = canSuggestPrefix
+    ? extractSuggestedAllowPrefixes(cmd, policy, decision, draftMode)
+    : [];
+  const key =
+    "warn:" +
+    draftMode +
+    ":" +
+    decision.reason +
+    ":" +
+    (decision.segment || cmd) +
+    ":" +
+    (decision.matchedRule || "") +
+    ":" +
+    suggestedPrefixes.join(",");
+  return {
+    state: "warn",
+    reason: decision.reason,
+    key,
+    decision,
+    suggestedPrefixes,
+    draftMode,
+  };
 }
 
 function normalizeCmdList(list) {
@@ -3788,9 +4119,34 @@ function handleCloneSwarm(triggerEl) {
       : "";
   state.draft.isolatedWorktree = hasIsolatedWorktrees(sw);
   state.draft.allowWrite = writePerm.value;
-  state.draft.allowShell = effectiveAllowShell;
+  state.draft.shellMode =
+    effectiveAllowedCommands.length > 0
+      ? "scoped"
+      : effectiveAllowShell
+      ? "full"
+      : "disabled";
+  state.draft.allowShell = state.draft.shellMode === "full";
   state.draft.allowedCommands = effectiveAllowedCommands.join(", ");
-  state.draft.deniedCommands = deniedCmdsPerm.value.join(", ");
+  const clonedDenied = deniedCmdsPerm.value;
+  if (clonedDenied.length === 0) {
+    state.draft.keepDefaultDenied = true;
+    state.draft.deniedCommands = "";
+  } else {
+    const clonedLower = new Set(clonedDenied.map((s) => s.toLowerCase()));
+    const hasAllDefaults = DEFAULT_DENIED_COMMANDS.every((def) =>
+      clonedLower.has(def.toLowerCase())
+    );
+    if (hasAllDefaults) {
+      const defaultLower = new Set(DEFAULT_DENIED_COMMANDS.map((def) => def.toLowerCase()));
+      state.draft.keepDefaultDenied = true;
+      state.draft.deniedCommands = clonedDenied
+        .filter((s) => !defaultLower.has(s.toLowerCase()))
+        .join(", ");
+    } else {
+      state.draft.keepDefaultDenied = false;
+      state.draft.deniedCommands = clonedDenied.join(", ");
+    }
+  }
   state.draft.model = (workers[0] && workers[0].model) || state.draft.model || "";
   let clearedVerifyCount = 0;
   if (workers.length > 0) {
@@ -4198,9 +4554,11 @@ function cloneDraft(draft) {
     workspaceRoot: String(d.workspaceRoot || ""),
     maxBudgetUsd: String(d.maxBudgetUsd || ""),
     allowWrite: Boolean(d.allowWrite),
-    allowShell: Boolean(d.allowShell),
+    shellMode: normalizeShellMode(d.shellMode, d.allowShell, d.allowedCommands),
+    allowShell: normalizeShellMode(d.shellMode, d.allowShell, d.allowedCommands) === "full",
     allowedCommands: String(d.allowedCommands || ""),
     deniedCommands: String(d.deniedCommands || ""),
+    keepDefaultDenied: d.keepDefaultDenied !== false,
     isolatedWorktree: Boolean(d.isolatedWorktree),
     workers: Array.isArray(d.workers)
       ? d.workers.map((w) => ({
@@ -4430,15 +4788,53 @@ function validateDraft(draft, scope) {
       byName.set(name, entry);
     }
 
-    const hasShellAccess = hasDraftShellAccess(d.allowShell, d.allowedCommands);
+    const policyCtx = buildDraftShellPolicy(d);
     const verifyCommand = String(w.verifyCommand || "").trim();
-    if (verifyCommand && !hasShellAccess) {
+    const verifyEval = evaluateVerifyCommandForDraft(verifyCommand, policyCtx);
+    if (verifyCommand && verifyEval.state === "warn") {
+      const workerTag = "@" + (name || "Worker " + (i + 1));
+      const dec = verifyEval.decision || {};
+      let errMsg = "";
+      if (dec.reason === "shell_disabled") {
+        errMsg =
+          policyCtx.draftMode === "scoped"
+            ? workerTag +
+              " 填写了校验命令「" +
+              verifyCommand +
+              "」，请配置允许命令前缀或点击一键允许该前缀。"
+            : workerTag +
+              " 填写了校验命令「" +
+              verifyCommand +
+              "」，当前已禁用命令执行，请在上方调整「命令执行权限」或清空校验命令。";
+      } else if (dec.reason === "not_in_allowlist") {
+        const missingSeg = dec.segment || verifyCommand;
+        errMsg =
+          workerTag +
+          " 的校验命令「" +
+          verifyCommand +
+          "」不在当前允许命令前缀中（未匹配「" +
+          missingSeg +
+          "」），请添加对应前缀或改为允许全部命令。";
+      } else if (dec.reason === "denied_by_rule") {
+        errMsg =
+          workerTag +
+          " 的校验命令「" +
+          verifyCommand +
+          "」被安全拦截规则「" +
+          (dec.matchedRule || "") +
+          "」禁止，请修改校验命令或调整安全拦截规则。";
+      } else {
+        errMsg =
+          workerTag +
+          " 的校验命令「" +
+          verifyCommand +
+          "」不被当前命令策略允许（" +
+          (dec.detail || dec.reason || "策略拒绝") +
+          "）。";
+      }
       errors.push({
         fieldId: getLaunchFieldId(scope, "verifyCommand", i),
-        message:
-          "@" +
-          (name || "Worker " + (i + 1)) +
-          " 填写了校验命令，请先勾选「允许执行命令」或配置允许命令前缀，或清空校验命令。",
+        message: errMsg,
       });
       workerValid = false;
     }
@@ -4450,7 +4846,7 @@ function validateDraft(draft, scope) {
     };
     if (w.model && String(w.model).trim()) spec.model = String(w.model).trim();
     if (deps.length > 0) spec.dependsOn = deps;
-    if (hasShellAccess && verifyCommand) {
+    if (verifyCommand && verifyEval.state === "enabled") {
       spec.verifyCommand = verifyCommand;
     }
     if (workerValid) {
@@ -4534,10 +4930,7 @@ function validateDraft(draft, scope) {
 
 async function handleLaunchSwarm(formRoot) {
   syncDraftFromForm(formRoot);
-  syncLaunchFormVerifyShellHints(
-    formRoot,
-    hasDraftShellAccess(state.draft.allowShell, state.draft.allowedCommands)
-  );
+  syncLaunchFormVerifyShellHints(formRoot, buildDraftShellPolicy(state.draft));
   const scope = (formRoot && formRoot.getAttribute("data-launch-scope")) || "idle";
   const d = state.draft;
   const validation = validateDraft(d, scope);
@@ -4550,10 +4943,12 @@ async function handleLaunchSwarm(formRoot) {
   clearLaunchValidation(formRoot);
   const finalWorkers = validation.workers;
 
+  const shellMode = normalizeShellMode(d.shellMode, d.allowShell, d.allowedCommands);
+  const keepDefaultDenied = d.keepDefaultDenied !== false;
   const payload = {
     title: d.title.trim() || "Magpie 蜂群（" + finalWorkers.length + " 个 Worker）",
     allowWrite: Boolean(d.allowWrite),
-    allowShell: Boolean(d.allowShell),
+    allowShell: shellMode === "full",
     isolatedWorktree: Boolean(d.isolatedWorktree),
     workers: finalWorkers,
   };
@@ -4563,11 +4958,13 @@ async function handleLaunchSwarm(formRoot) {
   }
   const parsedAllowed = parseCmdPrefixes(d.allowedCommands);
   const parsedDenied = parseCmdPrefixes(d.deniedCommands);
-  if (parsedAllowed.length > 0) {
+  if (shellMode === "scoped" && parsedAllowed.length > 0) {
     payload.allowedCommands = parsedAllowed;
   }
-  if (parsedDenied.length > 0) {
+  if (!keepDefaultDenied) {
     payload.deniedCommands = parsedDenied;
+  } else if (parsedDenied.length > 0) {
+    payload.deniedCommands = normalizeCmdList([...DEFAULT_DENIED_COMMANDS, ...parsedDenied]);
   }
   if (validation.maxBudgetUsd !== null) {
     payload.maxBudgetUsd = validation.maxBudgetUsd;
@@ -6625,30 +7022,91 @@ function renderFormField(opts) {
   );
 }
 
-function getVerifyShellHintState(verifyCommand, hasShellAccess) {
-  if (hasShellAccess) return "enabled";
-  return String(verifyCommand || "").trim() ? "warn" : "note";
+function formatPrefixButtonLabel(prefixes) {
+  const joined = Array.isArray(prefixes) ? prefixes.join(", ") : String(prefixes || "");
+  const display = joined.length > 28 ? joined.slice(0, 27) + "…" : joined;
+  return "仅允许 " + display + " 前缀";
 }
 
-function renderVerifyShellHintHtml(verifyCommand, hasShellAccess) {
-  const hintState = getVerifyShellHintState(verifyCommand, hasShellAccess);
-  if (hintState === "enabled") return "";
-  if (hintState === "warn") {
+function renderVerifyShellHintHtml(verifyCommand, policyCtx) {
+  const info = evaluateVerifyCommandForDraft(verifyCommand, policyCtx);
+  if (info.state === "enabled") return "";
+  if (info.state === "warn") {
+    const cmd = String(verifyCommand || "").trim();
+    const dec = info.decision || {};
+    const targetSeg = dec.segment || cmd;
+    let msgHtml = "";
+    if (dec.reason === "shell_disabled") {
+      msgHtml =
+        info.draftMode === "scoped"
+          ? "已选择「仅限指定前缀」，但尚未配置允许前缀，无法运行 <code class=\"verify-shell-warning-code\">" +
+            escapeHtml(targetSeg) +
+            "</code>"
+          : "当前已禁用命令执行，无法运行校验命令 <code class=\"verify-shell-warning-code\">" +
+            escapeHtml(targetSeg) +
+            "</code>";
+    } else if (dec.reason === "not_in_allowlist") {
+      msgHtml =
+        "校验命令 <code class=\"verify-shell-warning-code\">" +
+        escapeHtml(targetSeg) +
+        "</code> 不在当前允许前缀中";
+    } else if (dec.reason === "denied_by_rule") {
+      msgHtml =
+        "校验命令 <code class=\"verify-shell-warning-code\">" +
+        escapeHtml(targetSeg) +
+        "</code> 被安全拦截规则 <code class=\"verify-shell-warning-code\">" +
+        escapeHtml(dec.matchedRule || "") +
+        "</code> 禁止";
+    } else {
+      msgHtml =
+        "校验命令 <code class=\"verify-shell-warning-code\">" +
+        escapeHtml(targetSeg) +
+        "</code> 不被当前命令策略允许";
+    }
+
+    const actions = [];
+    if (info.suggestedPrefixes.length > 0) {
+      const prefixPayload = info.suggestedPrefixes.join(", ");
+      actions.push(
+        '<button type="button" class="btn btn-sm btn-primary verify-shell-prefix-btn" data-action="allow-verify-prefix" data-prefix="' +
+          escapeHtml(prefixPayload) +
+          '">' +
+          escapeHtml(formatPrefixButtonLabel(info.suggestedPrefixes)) +
+          "</button>"
+      );
+    }
+    if (
+      (dec.reason === "shell_disabled" || dec.reason === "not_in_allowlist") &&
+      info.draftMode !== "full"
+    ) {
+      actions.push(
+        '<button type="button" class="btn btn-sm verify-shell-enable-btn" data-action="enable-allow-shell">改为允许全部命令</button>'
+      );
+    }
+
     return (
       '<div class="verify-shell-warning" role="status">' +
       '<span class="verify-shell-warning-text">' +
       '<span class="verify-shell-warning-icon" aria-hidden="true">&#9888;</span>' +
-      "<span>未开启「允许执行命令」，提交时将无法执行校验命令。</span>" +
+      "<span>" +
+      msgHtml +
       "</span>" +
-      '<button type="button" class="btn btn-sm verify-shell-enable-btn" data-action="enable-allow-shell">开启命令执行权限</button>' +
+      "</span>" +
+      (actions.length > 0
+        ? '<span class="verify-shell-warning-actions">' + actions.join("") + "</span>"
+        : "") +
       "</div>"
     );
   }
-  return '<div class="verify-shell-note">需勾选上方「允许执行命令」或配置允许命令前缀才能运行校验命令。</div>';
+  if (info.reason === "empty_allowlist") {
+    return '<div class="verify-shell-note">请先配置允许命令前缀，或在填写校验命令后一键添加对应前缀。</div>';
+  }
+  return '<div class="verify-shell-note">当前已禁用命令执行；如需运行校验命令，请在上方选择「仅限指定前缀」或「允许全部命令」。</div>';
 }
 
-function syncVerifyShellHintInRow(rowEl, hasShellAccess, verifyCommandOverride) {
+function syncVerifyShellHintInRow(rowEl, policyCtx, verifyCommandOverride) {
   if (!rowEl) return;
+  const ctx = policyCtx || buildDraftShellPolicy(state.draft);
   const verifyInput = rowEl.querySelector('[data-field="verifyCommand"]');
   const cmdVal =
     verifyCommandOverride !== undefined
@@ -6656,33 +7114,83 @@ function syncVerifyShellHintInRow(rowEl, hasShellAccess, verifyCommandOverride) 
       : verifyInput
       ? verifyInput.value
       : "";
-  const nextState = getVerifyShellHintState(cmdVal, Boolean(hasShellAccess));
+  const info = evaluateVerifyCommandForDraft(cmdVal, ctx);
   if (verifyInput) {
-    verifyInput.classList.toggle("input-warning", nextState === "warn");
+    verifyInput.classList.toggle("input-warning", info.state === "warn");
+    if (info.state === "enabled" && verifyInput.getAttribute("aria-invalid") === "true") {
+      clearLaunchFieldError(verifyInput);
+    }
   }
   const slot = rowEl.querySelector("[data-verify-shell-slot]");
-  if (slot && slot.getAttribute("data-verify-shell-state") !== nextState) {
-    slot.setAttribute("data-verify-shell-state", nextState);
-    slot.innerHTML = renderVerifyShellHintHtml(cmdVal, Boolean(hasShellAccess));
+  if (slot && slot.getAttribute("data-verify-shell-state") !== info.key) {
+    slot.setAttribute("data-verify-shell-state", info.key);
+    slot.innerHTML = renderVerifyShellHintHtml(cmdVal, ctx);
   }
 }
 
-function getFormShellAccess(formRoot) {
-  const shellEl = formRoot ? formRoot.querySelector('[data-top-check="allowShell"]') : null;
+function getFormShellPolicy(formRoot) {
+  const activeModeBtn = formRoot
+    ? formRoot.querySelector('[data-action="set-shell-mode"].is-active')
+    : null;
   const allowedEl = formRoot ? formRoot.querySelector('[data-top-field="allowedCommands"]') : null;
-  const allowShell = shellEl ? Boolean(shellEl.checked) : Boolean(state.draft.allowShell);
-  const allowedCommands = allowedEl ? allowedEl.value : state.draft.allowedCommands;
-  return hasDraftShellAccess(allowShell, allowedCommands);
+  const deniedEl = formRoot ? formRoot.querySelector('[data-top-field="deniedCommands"]') : null;
+  const keepDefEl = formRoot
+    ? formRoot.querySelector('[data-top-check="keepDefaultDenied"]')
+    : null;
+  const draftMode = normalizeShellMode(
+    activeModeBtn ? activeModeBtn.getAttribute("data-shell-mode") : state.draft.shellMode,
+    state.draft.allowShell,
+    allowedEl ? allowedEl.value : state.draft.allowedCommands
+  );
+  return buildDraftShellPolicy({
+    shellMode: draftMode,
+    allowShell: draftMode === "full",
+    allowedCommands: allowedEl ? allowedEl.value : state.draft.allowedCommands,
+    deniedCommands: deniedEl ? deniedEl.value : state.draft.deniedCommands,
+    keepDefaultDenied: keepDefEl ? Boolean(keepDefEl.checked) : state.draft.keepDefaultDenied,
+  });
 }
 
-function syncLaunchFormVerifyShellHints(formRoot, hasShellAccessOverride) {
+function syncShellPolicyControls(formRoot) {
   if (!formRoot) return;
-  const hasShellAccess =
-    hasShellAccessOverride !== undefined
-      ? Boolean(hasShellAccessOverride)
-      : getFormShellAccess(formRoot);
+  const mode = normalizeShellMode(
+    state.draft.shellMode,
+    state.draft.allowShell,
+    state.draft.allowedCommands
+  );
+  const keepDefaultDenied = state.draft.keepDefaultDenied !== false;
+  formRoot.querySelectorAll('[data-action="set-shell-mode"]').forEach((btn) => {
+    const isActive = btn.getAttribute("data-shell-mode") === mode;
+    btn.classList.toggle("is-active", isActive);
+    btn.setAttribute("aria-checked", isActive ? "true" : "false");
+  });
+  const policyPanel = formRoot.querySelector("[data-shell-policy-panel]");
+  if (policyPanel) {
+    policyPanel.classList.toggle("hidden", mode === "disabled");
+  }
+  const policyGrid = formRoot.querySelector("[data-shell-policy-grid]");
+  if (policyGrid) {
+    policyGrid.classList.toggle("single-col", mode !== "scoped");
+  }
+  const allowSection = formRoot.querySelector("[data-shell-allowlist-section]");
+  if (allowSection) {
+    allowSection.classList.toggle("hidden", mode !== "scoped");
+  }
+  const keepDefEl = formRoot.querySelector('[data-top-check="keepDefaultDenied"]');
+  if (keepDefEl) {
+    keepDefEl.checked = keepDefaultDenied;
+  }
+  const guardChips = formRoot.querySelector("[data-default-guard-chips]");
+  if (guardChips) {
+    guardChips.classList.toggle("is-disabled", !keepDefaultDenied);
+  }
+}
+
+function syncLaunchFormVerifyShellHints(formRoot, policyCtxOverride) {
+  if (!formRoot) return;
+  const ctx = policyCtxOverride || getFormShellPolicy(formRoot);
   formRoot.querySelectorAll(".worker-draft-row").forEach((rowEl) => {
-    syncVerifyShellHintInRow(rowEl, hasShellAccess);
+    syncVerifyShellHintInRow(rowEl, ctx);
   });
 }
 
@@ -6799,31 +7307,30 @@ function renderWorkerFieldset(scope, w, idx, totalWorkers, listId) {
     renderFormField({
       id: verifyId,
       label: "校验命令",
-      controlHtml:
-        '<input id="' +
-        escapeHtml(verifyId) +
-        '" class="input mono' +
-        (getVerifyShellHintState(
-          w.verifyCommand,
-          hasDraftShellAccess(state.draft.allowShell, state.draft.allowedCommands)
-        ) === "warn"
-          ? " input-warning"
-          : "") +
-        '" data-field="verifyCommand" placeholder="校验命令（可选，如 npm test 或 node --check ...）" value="' +
-        escapeHtml(w.verifyCommand) +
-        '" />',
-      afterControlHtml:
-        '<div class="verify-shell-hint-slot" data-verify-shell-slot data-verify-shell-state="' +
-        getVerifyShellHintState(
-          w.verifyCommand,
-          hasDraftShellAccess(state.draft.allowShell, state.draft.allowedCommands)
-        ) +
-        '">' +
-        renderVerifyShellHintHtml(
-          w.verifyCommand,
-          hasDraftShellAccess(state.draft.allowShell, state.draft.allowedCommands)
-        ) +
-        "</div>",
+      controlHtml: (() => {
+        const policyCtx = buildDraftShellPolicy(state.draft);
+        const evalInfo = evaluateVerifyCommandForDraft(w.verifyCommand, policyCtx);
+        return (
+          '<input id="' +
+          escapeHtml(verifyId) +
+          '" class="input mono' +
+          (evalInfo.state === "warn" ? " input-warning" : "") +
+          '" data-field="verifyCommand" placeholder="校验命令（可选，如 npm test 或 node --check ...）" value="' +
+          escapeHtml(w.verifyCommand) +
+          '" />'
+        );
+      })(),
+      afterControlHtml: (() => {
+        const policyCtx = buildDraftShellPolicy(state.draft);
+        const evalInfo = evaluateVerifyCommandForDraft(w.verifyCommand, policyCtx);
+        return (
+          '<div class="verify-shell-hint-slot" data-verify-shell-slot data-verify-shell-state="' +
+          escapeHtml(evalInfo.key) +
+          '">' +
+          renderVerifyShellHintHtml(w.verifyCommand, policyCtx) +
+          "</div>"
+        );
+      })(),
     }) +
     "</fieldset>"
   );
@@ -6853,10 +7360,36 @@ function buildLaunchFormHtml(scope) {
   const wsId = getLaunchFieldId(scope, "workspaceRoot");
   const budgetId = getLaunchFieldId(scope, "maxBudgetUsd");
   const allowWriteId = getLaunchFieldId(scope, "allowWrite");
-  const allowShellId = getLaunchFieldId(scope, "allowShell");
   const isolatedId = getLaunchFieldId(scope, "isolatedWorktree");
   const allowedCmdsId = getLaunchFieldId(scope, "allowedCommands");
   const deniedCmdsId = getLaunchFieldId(scope, "deniedCommands");
+  const keepDefaultDeniedId = getLaunchFieldId(scope, "keepDefaultDenied");
+  const shellMode = normalizeShellMode(d.shellMode, d.allowShell, d.allowedCommands);
+  const keepDefaultDenied = d.keepDefaultDenied !== false;
+  const defaultGuardChipsHtml = DEFAULT_DENIED_COMMANDS.map(
+    (cmd) => '<span class="shell-guard-chip">' + escapeHtml(cmd) + "</span>"
+  ).join("");
+  const shellModeOptions = [
+    { value: "disabled", label: "禁用命令" },
+    { value: "scoped", label: "仅限指定前缀" },
+    { value: "full", label: "允许全部命令" },
+  ];
+  const shellModeButtonsHtml = shellModeOptions
+    .map((opt) => {
+      const active = shellMode === opt.value;
+      return (
+        '<button type="button" role="radio" aria-checked="' +
+        (active ? "true" : "false") +
+        '" class="shell-mode-btn' +
+        (active ? " is-active" : "") +
+        '" data-action="set-shell-mode" data-shell-mode="' +
+        opt.value +
+        '">' +
+        opt.label +
+        "</button>"
+      );
+    })
+    .join("");
 
   const launching = state.busyAction === "launch";
   const isGatewayOffline = Boolean(state.gateway && state.gateway.online === false);
@@ -6931,6 +7464,7 @@ function buildLaunchFormHtml(scope) {
     }) +
     "</div>" +
     '<div class="checks-row">' +
+    '<div class="checks-group">' +
     '<label class="check-label" for="' +
     escapeHtml(allowWriteId) +
     '"><input id="' +
@@ -6939,13 +7473,6 @@ function buildLaunchFormHtml(scope) {
     (d.allowWrite ? " checked" : "") +
     " /> 允许写文件</label>" +
     '<label class="check-label" for="' +
-    escapeHtml(allowShellId) +
-    '"><input id="' +
-    escapeHtml(allowShellId) +
-    '" type="checkbox" data-top-check="allowShell"' +
-    (d.allowShell ? " checked" : "") +
-    " /> 允许执行命令</label>" +
-    '<label class="check-label" for="' +
     escapeHtml(isolatedId) +
     '"><input id="' +
     escapeHtml(isolatedId) +
@@ -6953,27 +7480,62 @@ function buildLaunchFormHtml(scope) {
     (d.isolatedWorktree ? " checked" : "") +
     " /> 独立 Git Worktree 隔离</label>" +
     "</div>" +
-    '<div class="form-grid">' +
+    '<div class="shell-mode-wrap">' +
+    '<span class="shell-mode-label">命令执行权限</span>' +
+    '<div class="shell-mode-group" role="radiogroup" aria-label="命令执行权限">' +
+    shellModeButtonsHtml +
+    "</div>" +
+    "</div>" +
+    "</div>" +
+    '<div class="shell-policy-panel' +
+    (shellMode === "disabled" ? " hidden" : "") +
+    '" data-shell-policy-panel>' +
+    '<div class="shell-policy-grid' +
+    (shellMode !== "scoped" ? " single-col" : "") +
+    '" data-shell-policy-grid>' +
+    '<div class="shell-allowlist-section' +
+    (shellMode !== "scoped" ? " hidden" : "") +
+    '" data-shell-allowlist-section>' +
     renderFormField({
       id: allowedCmdsId,
-      label: "允许命令前缀 (allowedCommands)",
+      label: "允许命令前缀",
       controlHtml:
         '<input id="' +
         escapeHtml(allowedCmdsId) +
-        '" class="input mono" data-top-field="allowedCommands" placeholder="可选，逗号分隔，如 npm test, git status" value="' +
+        '" class="input mono" data-top-field="allowedCommands" placeholder="逗号分隔，如 npm test, git status" value="' +
         escapeHtml(d.allowedCommands) +
         '" />',
+      afterControlHtml: '<span class="shell-field-hint">仅允许匹配前缀的命令运行</span>',
     }) +
-    renderFormField({
-      id: deniedCmdsId,
-      label: "禁止命令前缀 (deniedCommands)",
-      controlHtml:
-        '<input id="' +
-        escapeHtml(deniedCmdsId) +
-        '" class="input mono" data-top-field="deniedCommands" placeholder="可选，逗号分隔（默认拒绝 rm, sudo, git push 等）" value="' +
-        escapeHtml(d.deniedCommands) +
-        '" />',
-    }) +
+    "</div>" +
+    '<div class="shell-denylist-section" data-shell-denylist-section>' +
+    '<div class="shell-guard-head">' +
+    '<span class="shell-guard-title">安全拦截规则</span>' +
+    '<label class="check-label shell-guard-toggle" for="' +
+    escapeHtml(keepDefaultDeniedId) +
+    '"><input id="' +
+    escapeHtml(keepDefaultDeniedId) +
+    '" type="checkbox" data-top-check="keepDefaultDenied"' +
+    (keepDefaultDenied ? " checked" : "") +
+    " /> 保留默认安全拦截</label>" +
+    "</div>" +
+    '<div class="shell-guard-chips' +
+    (keepDefaultDenied ? "" : " is-disabled") +
+    '" data-default-guard-chips aria-label="默认安全拦截命令">' +
+    defaultGuardChipsHtml +
+    "</div>" +
+    '<div class="shell-extra-deny-row">' +
+    '<label class="shell-extra-deny-label" for="' +
+    escapeHtml(deniedCmdsId) +
+    '">额外禁止命令</label>' +
+    '<input id="' +
+    escapeHtml(deniedCmdsId) +
+    '" class="input mono" data-top-field="deniedCommands" placeholder="可选，逗号分隔，如 docker, curl" value="' +
+    escapeHtml(d.deniedCommands) +
+    '" />' +
+    "</div>" +
+    "</div>" +
+    "</div>" +
     "</div>" +
     '<div class="worker-draft-list">' +
     workerRows +
@@ -7001,8 +7563,9 @@ function syncDraftFromForm(formRoot) {
   const deniedCmdsEl = formRoot.querySelector('[data-top-field="deniedCommands"]');
   const budgetEl = formRoot.querySelector('[data-top-field="maxBudgetUsd"]');
   const writeEl = formRoot.querySelector('[data-top-check="allowWrite"]');
-  const shellEl = formRoot.querySelector('[data-top-check="allowShell"]');
   const wtEl = formRoot.querySelector('[data-top-check="isolatedWorktree"]');
+  const keepDefEl = formRoot.querySelector('[data-top-check="keepDefaultDenied"]');
+  const activeModeBtn = formRoot.querySelector('[data-action="set-shell-mode"].is-active');
 
   if (titleEl) state.draft.title = titleEl.value;
   if (modelEl) state.draft.model = modelEl.value;
@@ -7011,8 +7574,16 @@ function syncDraftFromForm(formRoot) {
   if (deniedCmdsEl) state.draft.deniedCommands = deniedCmdsEl.value;
   if (budgetEl) state.draft.maxBudgetUsd = budgetEl.value;
   if (writeEl) state.draft.allowWrite = writeEl.checked;
-  if (shellEl) state.draft.allowShell = shellEl.checked;
   if (wtEl) state.draft.isolatedWorktree = wtEl.checked;
+  if (keepDefEl) state.draft.keepDefaultDenied = keepDefEl.checked;
+  if (activeModeBtn) {
+    state.draft.shellMode = normalizeShellMode(
+      activeModeBtn.getAttribute("data-shell-mode"),
+      state.draft.allowShell,
+      state.draft.allowedCommands
+    );
+    state.draft.allowShell = state.draft.shellMode === "full";
+  }
 
   const rows = formRoot.querySelectorAll(".worker-draft-row");
   if (rows.length > 0) {
@@ -7071,10 +7642,7 @@ function patchWorkerRowElement(rowEl, scope, w, idx, totalWorkers, listId, force
     }
   }
 
-  syncVerifyShellHintInRow(
-    rowEl,
-    hasDraftShellAccess(state.draft.allowShell, state.draft.allowedCommands)
-  );
+  syncVerifyShellHintInRow(rowEl, buildDraftShellPolicy(state.draft));
 
   const removeBtn = rowEl.querySelector('[data-action="remove-worker"]');
   if (removeBtn) {
@@ -7140,13 +7708,14 @@ function patchLaunchForm(formRoot, scope, opts) {
     }
     const topChecks = [
       ["allowWrite", d.allowWrite],
-      ["allowShell", d.allowShell],
       ["isolatedWorktree", d.isolatedWorktree],
+      ["keepDefaultDenied", d.keepDefaultDenied !== false],
     ];
     for (const [key, val] of topChecks) {
       const el = formRoot.querySelector('[data-top-check="' + key + '"]');
       if (el) el.checked = Boolean(val);
     }
+    syncShellPolicyControls(formRoot);
   }
 
   // 5. Reconcile worker rows in place
@@ -7155,10 +7724,7 @@ function patchLaunchForm(formRoot, scope, opts) {
   const existingRows = Array.from(listEl.querySelectorAll(":scope > .worker-draft-row"));
   if (!o.syncWorkers && existingRows.length === d.workers.length) {
     if (o.syncTopFields) {
-      syncLaunchFormVerifyShellHints(
-        formRoot,
-        hasDraftShellAccess(d.allowShell, d.allowedCommands)
-      );
+      syncLaunchFormVerifyShellHints(formRoot, buildDraftShellPolicy(d));
     }
     return;
   }
@@ -9103,32 +9669,19 @@ function wireEvents() {
     if (target.getAttribute("aria-invalid") === "true") {
       clearLaunchFieldError(target);
     }
-    if (target.getAttribute("data-top-check") === "allowShell") {
-      const enabled = Boolean(target.checked);
-      state.draft.allowShell = enabled;
-      const hasShellAccess = getFormShellAccess(formRoot);
-      if (hasShellAccess) {
-        formRoot
-          .querySelectorAll('[data-field="verifyCommand"][aria-invalid="true"]')
-          .forEach((el) => {
-            clearLaunchFieldError(el);
-          });
-      }
-      syncLaunchFormVerifyShellHints(formRoot, hasShellAccess);
-    } else if (target.getAttribute("data-top-field") === "allowedCommands") {
+    if (target.getAttribute("data-top-field") === "allowedCommands") {
       state.draft.allowedCommands = target.value;
-      const hasShellAccess = getFormShellAccess(formRoot);
-      if (hasShellAccess) {
-        formRoot
-          .querySelectorAll('[data-field="verifyCommand"][aria-invalid="true"]')
-          .forEach((el) => {
-            clearLaunchFieldError(el);
-          });
-      }
-      syncLaunchFormVerifyShellHints(formRoot, hasShellAccess);
+      syncLaunchFormVerifyShellHints(formRoot, getFormShellPolicy(formRoot));
+    } else if (target.getAttribute("data-top-field") === "deniedCommands") {
+      state.draft.deniedCommands = target.value;
+      syncLaunchFormVerifyShellHints(formRoot, getFormShellPolicy(formRoot));
+    } else if (target.getAttribute("data-top-check") === "keepDefaultDenied") {
+      state.draft.keepDefaultDenied = Boolean(target.checked);
+      syncShellPolicyControls(formRoot);
+      syncLaunchFormVerifyShellHints(formRoot, getFormShellPolicy(formRoot));
     } else if (target.getAttribute("data-field") === "verifyCommand") {
       const rowEl = target.closest(".worker-draft-row");
-      syncVerifyShellHintInRow(rowEl, getFormShellAccess(formRoot), target.value);
+      syncVerifyShellHintInRow(rowEl, getFormShellPolicy(formRoot), target.value);
     }
   };
   document.addEventListener("input", handleLaunchFieldEdit);
@@ -9531,22 +10084,58 @@ function wireEvents() {
         patchLaunchForm(formRoot, scope, { busyOnly: true });
         return;
       }
+      if (action === "set-shell-mode") {
+        const nextMode = normalizeShellMode(
+          btn.getAttribute("data-shell-mode"),
+          false,
+          state.draft.allowedCommands
+        );
+        state.draft.shellMode = nextMode;
+        state.draft.allowShell = nextMode === "full";
+        syncShellPolicyControls(formRoot);
+        syncLaunchFormVerifyShellHints(formRoot, buildDraftShellPolicy(state.draft));
+        return;
+      }
+      if (action === "allow-verify-prefix") {
+        const rowEl = btn.closest(".worker-draft-row");
+        const verifyInput = rowEl && rowEl.querySelector('[data-field="verifyCommand"]');
+        const prefixToAdd = String(btn.getAttribute("data-prefix") || "").trim();
+        const prefixesToAdd = parseCmdPrefixes(prefixToAdd);
+        if (prefixesToAdd.length === 0) return;
+        const allowedEl = formRoot.querySelector('[data-top-field="allowedCommands"]');
+        const activeModeBtn = formRoot.querySelector('[data-action="set-shell-mode"].is-active');
+        const currentMode = normalizeShellMode(
+          activeModeBtn ? activeModeBtn.getAttribute("data-shell-mode") : state.draft.shellMode,
+          state.draft.allowShell,
+          allowedEl ? allowedEl.value : state.draft.allowedCommands
+        );
+        const existingAllowed =
+          currentMode === "scoped"
+            ? parseCmdPrefixes(allowedEl ? allowedEl.value : state.draft.allowedCommands)
+            : [];
+        const mergedAllowed = normalizeCmdList([...existingAllowed, ...prefixesToAdd]);
+        state.draft.shellMode = "scoped";
+        state.draft.allowShell = false;
+        state.draft.allowedCommands = mergedAllowed.join(", ");
+        if (allowedEl) allowedEl.value = state.draft.allowedCommands;
+        syncShellPolicyControls(formRoot);
+        syncLaunchFormVerifyShellHints(formRoot, buildDraftShellPolicy(state.draft));
+        if (verifyInput && typeof verifyInput.focus === "function") {
+          verifyInput.focus();
+        } else if (allowedEl && typeof allowedEl.focus === "function") {
+          allowedEl.focus();
+        }
+        return;
+      }
       if (action === "enable-allow-shell") {
         const rowEl = btn.closest(".worker-draft-row");
         const verifyInput = rowEl && rowEl.querySelector('[data-field="verifyCommand"]');
+        state.draft.shellMode = "full";
         state.draft.allowShell = true;
-        const shellEl = formRoot.querySelector('[data-top-check="allowShell"]');
-        if (shellEl) shellEl.checked = true;
-        formRoot
-          .querySelectorAll('[data-field="verifyCommand"][aria-invalid="true"]')
-          .forEach((el) => {
-            clearLaunchFieldError(el);
-          });
-        syncLaunchFormVerifyShellHints(formRoot, true);
+        syncShellPolicyControls(formRoot);
+        syncLaunchFormVerifyShellHints(formRoot, buildDraftShellPolicy(state.draft));
         if (verifyInput && typeof verifyInput.focus === "function") {
           verifyInput.focus();
-        } else if (shellEl && typeof shellEl.focus === "function") {
-          shellEl.focus();
         }
         return;
       }
@@ -9914,6 +10503,9 @@ async function main() {
 
   const buildRes = await esbuild.build({
     entryPoints: [entryPath],
+    alias: {
+      "@magpie/shell-policy": path.join(REPO_ROOT, "scripts", "shell-policy.mjs"),
+    },
     bundle: true,
     minify: true,
     charset: "utf8",

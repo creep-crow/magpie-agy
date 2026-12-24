@@ -437,3 +437,175 @@ describe("Swarm progress persistence throttling and unchanged index write skippi
     });
   });
 });
+
+describe("Unified swarm live metadata and delta snapshot builders", () => {
+  it("deep-clones stagingConflicts and normalizes tokens across live and recent-terminal delta snapshots", async () => {
+    await withTempEnv(async ({ tmpDir, env }) => {
+      const swarmId = "swarm_delta_clone_norm";
+      const runtime = createMockRuntime({
+        tmpDir,
+        env,
+        swarmId,
+        persistThrottleMs: 10_000,
+        workers: [
+          {
+            name: "w1",
+            role: "author",
+            phase: 0,
+            status: "working",
+            model: "openai/gpt-5",
+            allowWrite: true,
+            allowShell: false,
+            isolatedWorktree: true,
+            worktreePath: null,
+            branch: null,
+            baseCommit: null,
+            stepsExecuted: 3,
+            wakeups: 1,
+            verifyResult: null,
+            // Intentionally omit dependsOn, filesRead, filesModified, and tokens to test hardening & normalization
+            lastSummary: "done",
+            error: null,
+            stagingConflicts: [{ path: "shared.txt", workers: ["left", "right"], reason: "overlap" }],
+            inbox: [],
+            queuedInScheduler: false,
+          },
+        ],
+      });
+      activeSwarms.set(swarmId, runtime);
+
+      try {
+        // Live path handles missing optional worker arrays and normalizes missing tokens
+        const liveMeta = getMagpieSwarmLiveMeta(swarmId, env);
+        assert.equal(liveMeta.swarmId, swarmId);
+        assert.equal(liveMeta.boardLength, 1);
+        assert.equal(liveMeta.firstBoardSeq, 1);
+        assert.equal(liveMeta.lastBoardSeq, 1);
+
+        const liveDelta = getMagpieSwarmDeltaSnapshot(swarmId, 0, env);
+        assert.ok(liveDelta);
+        assert.deepEqual(liveDelta.delta.workers[0].dependsOn, []);
+        assert.deepEqual(liveDelta.delta.workers[0].filesRead, []);
+        assert.deepEqual(liveDelta.delta.workers[0].filesModified, []);
+        assert.deepEqual(liveDelta.delta.workers[0].tokens, {
+          prompt: 0,
+          completion: 0,
+          total: 0,
+          cached: 0,
+          cacheWrite: 0,
+          reasoning: 0,
+          estimatedCostUsd: null,
+          reportedUsageCalls: 0,
+          missingUsageCalls: 0,
+          unpricedCalls: 0,
+          failedAttemptUsage: {
+            attempts: 0,
+            promptTokens: 0,
+            completionTokens: 0,
+            totalTokens: 0,
+            cachedTokens: 0,
+            cacheWriteTokens: 0,
+            reasoningTokens: 0,
+            estimatedCostUsd: null,
+            missingUsageCalls: 0,
+            unpricedCalls: 0,
+          },
+        });
+
+        // Finalize and evict runtime into recentTerminalSnapshots
+        runtime.workers[0].status = "done";
+        runtime.workers[0].tokens = { prompt: 150, completion: 50 };
+        await finalizeSwarmIfIdle(runtime);
+        assert.equal(activeSwarms.has(swarmId), false, "Expected finalized swarm to be evicted from activeSwarms");
+
+        const recentMeta = getMagpieSwarmLiveMeta(swarmId, env);
+        assert.ok(recentMeta, "Expected recentTerminalSnapshots to serve metadata after eviction");
+        assert.equal(recentMeta.status, "completed");
+        assert.equal(recentMeta.canRetryLive, false);
+        assert.equal(recentMeta.boardLength, 1);
+
+        const recentDelta1 = getMagpieSwarmDeltaSnapshot(swarmId, 0, env);
+        assert.ok(recentDelta1, "Expected recentTerminalSnapshots to serve delta after eviction");
+        assert.equal(recentDelta1.delta.status, "completed");
+        assert.equal(recentDelta1.delta.workers[0].tokens.prompt, 150);
+        assert.equal(recentDelta1.delta.workers[0].tokens.completion, 50);
+        assert.equal(recentDelta1.delta.workers[0].tokens.total, 200);
+        assert.equal(recentDelta1.delta.workers[0].tokens.cached, 0);
+        assert.equal(recentDelta1.delta.workers[0].tokens.estimatedCostUsd, null);
+        assert.ok(recentDelta1.delta.workers[0].tokens.failedAttemptUsage);
+
+        // Mutate returned stagingConflicts deeply and verify cached snapshot is unaffected
+        assert.deepEqual(recentDelta1.delta.workers[0].stagingConflicts, [
+          { path: "shared.txt", workers: ["left", "right"], reason: "overlap" },
+        ]);
+        recentDelta1.delta.workers[0].stagingConflicts[0].path = "mutated.txt";
+        recentDelta1.delta.workers[0].stagingConflicts[0].workers.push("mutated-worker");
+
+        const recentDelta2 = getMagpieSwarmDeltaSnapshot(swarmId, 0, env);
+        assert.deepEqual(recentDelta2.delta.workers[0].stagingConflicts, [
+          { path: "shared.txt", workers: ["left", "right"], reason: "overlap" },
+        ]);
+      } finally {
+        if (runtime._persistTimer) clearTimeout(runtime._persistTimer);
+        activeSwarms.delete(swarmId);
+      }
+    });
+  });
+
+  it("enforces invalid swarmId, out-of-range sinceSeq, and trim-gap cursor validation on live and recent-terminal paths", async () => {
+    await withTempEnv(async ({ tmpDir, env }) => {
+      assert.equal(getMagpieSwarmLiveMeta("", env), null);
+      assert.equal(getMagpieSwarmLiveMeta("../escape", env), null);
+      assert.equal(getMagpieSwarmDeltaSnapshot("", 0, env), null);
+      assert.equal(getMagpieSwarmDeltaSnapshot("../escape", 0, env), null);
+
+      const swarmId = "swarm_delta_cursor_bounds";
+      const runtime = createMockRuntime({ tmpDir, env, swarmId, persistThrottleMs: 10_000 });
+      const nowIso = new Date().toISOString();
+      // Simulate trimmed board starting at seq 5
+      runtime.board = [
+        { seq: 5, timestamp: nowIso, from: "w1", to: ["@all"], kind: "status", text: "msg 5" },
+        { seq: 6, timestamp: nowIso, from: "w1", to: ["@all"], kind: "status", text: "msg 6" },
+      ];
+      activeSwarms.set(swarmId, runtime);
+
+      try {
+        for (const phase of ["live", "recent"]) {
+          if (phase === "recent") {
+            runtime.workers[0].status = "done";
+            await finalizeSwarmIfIdle(runtime);
+            assert.equal(activeSwarms.has(swarmId), false);
+          }
+
+          const meta = getMagpieSwarmLiveMeta(swarmId, env);
+          assert.equal(meta.boardLength, 2);
+          assert.equal(meta.firstBoardSeq, 5);
+          assert.equal(meta.lastBoardSeq, 6);
+
+          // Invalid cursors
+          assert.equal(getMagpieSwarmDeltaSnapshot(swarmId, -1, env), null);
+          assert.equal(getMagpieSwarmDeltaSnapshot(swarmId, 1.5, env), null);
+          assert.equal(getMagpieSwarmDeltaSnapshot(swarmId, 7, env), null);
+          // Trim gap: firstBoardSeq (5) > sinceSeq (3) + 1
+          assert.equal(getMagpieSwarmDeltaSnapshot(swarmId, 3, env), null);
+
+          // Valid cursors: 0, 4 (adjacent to firstBoardSeq 5), 5, and 6
+          const fromZero = getMagpieSwarmDeltaSnapshot(swarmId, 0, env);
+          assert.equal(fromZero.delta.boardDelta.length, 2);
+          const fromFour = getMagpieSwarmDeltaSnapshot(swarmId, 4, env);
+          assert.equal(fromFour.delta.boardDelta.length, 2);
+          const fromFive = getMagpieSwarmDeltaSnapshot(swarmId, 5, env);
+          assert.deepEqual(
+            fromFive.delta.boardDelta.map((m) => m.seq),
+            [6],
+          );
+          const fromSix = getMagpieSwarmDeltaSnapshot(swarmId, 6, env);
+          assert.deepEqual(fromSix.delta.boardDelta, []);
+        }
+      } finally {
+        if (runtime._persistTimer) clearTimeout(runtime._persistTimer);
+        activeSwarms.delete(swarmId);
+      }
+    });
+  });
+});

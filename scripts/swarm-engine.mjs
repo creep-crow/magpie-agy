@@ -2059,6 +2059,34 @@ function collectIsolatedUpstreamWorkers(runtime, worker) {
   return upstreams;
 }
 
+function hasStaleUpstreamWorktreeSnapshots(runtime, worker) {
+  if (!worker) return false;
+  const canStageFromSwarmRepo = !worker.customWorkspaceRoot || worker.customWorkspaceRoot === runtime.workspaceRoot;
+  if (!canStageFromSwarmRepo) {
+    return false;
+  }
+  const currentUpstreams = collectIsolatedUpstreamWorkers(runtime, worker);
+  const staged = worker.stagedUpstreamSnapshots;
+  if (currentUpstreams.length === 0) {
+    return Boolean(staged && typeof staged === "object" && Object.keys(staged).length > 0);
+  }
+  if (!staged || typeof staged !== "object") {
+    return true;
+  }
+  if (Object.keys(staged).length !== currentUpstreams.length) {
+    return true;
+  }
+  for (const upstream of currentUpstreams) {
+    if (!Object.hasOwn(staged, upstream.name)) {
+      return true;
+    }
+    if (!upstream.snapshotCommit || staged[upstream.name] !== upstream.snapshotCommit) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function getDeferredCleanupErrorPrefix(workerName) {
   return `Worker @${workerName} is still active after stop drain timeout`;
 }
@@ -2184,6 +2212,7 @@ function invalidateWorkerWorktreeRuntime(w, { discarded = false, clearHistory = 
   w.baseCommit = null;
   w.mainBaseCommit = null;
   w.snapshotCommit = null;
+  w.stagedUpstreamSnapshots = null;
   if ("actor" in w) {
     w.actor = null;
   }
@@ -2297,6 +2326,9 @@ async function executeWorkerJob(runtime, worker, reason) {
           worker.baseCommit = wt.baseCommit;
           worker.mainBaseCommit = wt.mainBaseCommit || wt.baseCommit;
           worker.snapshotCommit = wt.baseCommit;
+          worker.stagedUpstreamSnapshots = Object.fromEntries(
+            upstreamWorktrees.map((u) => [u.name, u.snapshotCommit || null]),
+          );
           worker.worktreeDiscarded = false;
           worker.worktreeMerged = false;
           if (Array.isArray(runtime.mergedWorktreeWorkers)) {
@@ -3256,6 +3288,7 @@ export async function startMagpieSwarm(params = {}, env = process.env) {
       baseCommit: null,
       mainBaseCommit: null,
       snapshotCommit: null,
+      stagedUpstreamSnapshots: null,
       stagingConflicts: null,
       verifyCommand,
       maxSteps: Math.max(1, Math.min(50, Number(spec?.maxSteps ?? params.maxSteps) || 16)),
@@ -3963,26 +3996,92 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
   activeSwarms.set(safeId, live);
 
   try {
-    // Collect stale downstream worktrees before mutating worker statuses so a concurrent
-    // stop or cleanup failure leaves worker state consistent.
-    const staleDownstreamWorktrees = [];
+    // Collect stale worktrees (cascade-failed downstream dependents plus directly retried
+    // workers whose worktree is missing or pinned to stale upstream snapshots) before
+    // mutating worker statuses so a concurrent stop or cleanup failure leaves state consistent.
+    const staleWorktrees = [];
+    const staleWorktreePathSet = new Set();
+    const addStaleWorktree = (w) => {
+      if (!w?.worktreePath) return;
+      const absWt = path.resolve(w.worktreePath);
+      if (staleWorktreePathSet.has(absWt)) return;
+      staleWorktreePathSet.add(absWt);
+      staleWorktrees.push({
+        worker: w,
+        worktreePath: w.worktreePath,
+        branch: w.branch || getWorkerWorktreeBranch(live.swarmId, w.name),
+      });
+    };
+
     for (const w of resetDownstreamWorkers) {
-      if (w.worktreePath) {
-        staleDownstreamWorktrees.push({
-          worktreePath: w.worktreePath,
-          branch: w.branch || getWorkerWorktreeBranch(live.swarmId, w.name),
-        });
+      addStaleWorktree(w);
+    }
+
+    const staleRetriedWorkerSet = new Set();
+    for (const w of retriedWorkers) {
+      const missingWorktree = w.isolatedWorktree && (!w.worktreePath || !fs.existsSync(w.worktreePath));
+      const staleUpstreams = hasStaleUpstreamWorktreeSnapshots(live, w);
+      if (missingWorktree || staleUpstreams) {
+        staleRetriedWorkerSet.add(w.name);
+        addStaleWorktree(w);
       }
     }
 
-    if (staleDownstreamWorktrees.length > 0) {
-      await cleanupFn({
+    if (staleWorktrees.length > 0) {
+      const cleanupResult = await cleanupFn({
         workspaceRoot: live.workspaceRoot,
-        worktrees: staleDownstreamWorktrees,
+        worktrees: staleWorktrees.map(({ worktreePath, branch }) => ({ worktreePath, branch })),
       });
+
+      // Revalidate runtime state immediately after async worktree cleanup resolves.
+      if (isSwarmStopped(live) || live._evicted) {
+        throw new Error(`Cannot retry stopped swarm "${safeId}".`);
+      }
+
+      const removedPaths = Array.isArray(cleanupResult?.removed) ? cleanupResult.removed : [];
+      const rawErrors = Array.isArray(cleanupResult?.errors) ? cleanupResult.errors : [];
+      const removedSet = new Set(
+        removedPaths.filter((p) => typeof p === "string" && p.trim()).map((p) => path.resolve(p)),
+      );
+
+      const unremovedEntries = [];
+      let clearedRemovedWorktreePath = false;
+      for (const entry of staleWorktrees) {
+        const absWt = path.resolve(entry.worktreePath);
+        if (removedSet.has(absWt)) {
+          if (entry.worker.worktreePath && path.resolve(entry.worker.worktreePath) === absWt) {
+            entry.worker.worktreePath = null;
+            clearedRemovedWorktreePath = true;
+          }
+        } else {
+          unremovedEntries.push(entry);
+        }
+      }
+
+      const cleanupErrors = rawErrors.filter((e) => e != null && String(e).trim()).map((e) => String(e).trim());
+      if (unremovedEntries.length > 0 && cleanupErrors.length === 0) {
+        for (const entry of unremovedEntries) {
+          cleanupErrors.push(
+            `Failed to remove worktree ${entry.worktreePath} (@${entry.worker.name}): removal was not confirmed.`,
+          );
+        }
+      }
+
+      if (cleanupErrors.length > 0 || unremovedEntries.length > 0) {
+        if (clearedRemovedWorktreePath) {
+          await schedulePersist(live);
+        }
+        const unremovedDesc =
+          unremovedEntries.length > 0
+            ? ` Unremoved worktree(s): ${unremovedEntries.map((e) => `@${e.worker.name} (${e.worktreePath})`).join(", ")}.`
+            : "";
+        throw new Error(
+          `Failed to clean up stale worktree(s) before retry for swarm "${safeId}": ${cleanupErrors.join(" | ")}.${unremovedDesc}`,
+        );
+      }
     }
 
-    // Revalidate runtime state immediately after async worktree cleanup resolves.
+    // Revalidate runtime state before mutating board/workers or dispatching.
     if (isSwarmStopped(live) || live._evicted) {
       throw new Error(`Cannot retry stopped swarm "${safeId}".`);
     }
@@ -4026,6 +4125,7 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
       w.failedByUpstreamCascade = false;
       w.waitingOnPeer = null;
       w.inbox = [];
+      w.stagedUpstreamSnapshots = null;
       if (w.worktreePath || w.isolatedWorktree) {
         invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
       }
@@ -4039,7 +4139,7 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
       w.verifyResult = null;
       w.failedByUpstreamCascade = false;
       w.waitingOnPeer = null;
-      if (w.isolatedWorktree && (!w.worktreePath || !fs.existsSync(w.worktreePath))) {
+      if (staleRetriedWorkerSet.has(w.name)) {
         invalidateWorkerWorktreeRuntime(w, { discarded: false, clearHistory: true });
       }
       if (w.actor !== null) {
@@ -4073,7 +4173,7 @@ export async function retryFailedWorkers(swarmId, options = {}, env = process.en
     live._retryInProgress = false;
     if (!live._evicted && TERMINAL_SWARM_STATUSES.has(live.status)) {
       if (!evictSettledTerminalRuntime(live)) {
-        void settleAndEvictTerminalRuntimeIfReady(live);
+        await settleAndEvictTerminalRuntimeIfReady(live);
       }
     }
   }

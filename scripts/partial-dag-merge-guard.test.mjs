@@ -425,7 +425,35 @@ test("explicit allowPartialFinalize merges completed workers, persists partialMe
     assert.ok(wA?.worktreePath && fs.existsSync(wA.worktreePath));
     assert.ok(wB?.worktreePath && fs.existsSync(wB.worktreePath));
 
-    // Explicitly finalize partial merge
+    // Omitted and literal false must block partial finalization cleanly
+    const omittedRes = await mergeMagpieSwarmWorktrees(swarmId, env);
+    assert.equal(omittedRes.mergeResult.ok, false);
+    assert.equal(omittedRes.mergeResult.partialMergeBlocked, true);
+    assert.equal(omittedRes.snapshot.partialMergeFinalized, false);
+    assert.equal(omittedRes.snapshot.canRetryLive, true);
+
+    const explicitFalseRes = await mergeMagpieSwarmWorktrees(swarmId, env, { allowPartialFinalize: false });
+    assert.equal(explicitFalseRes.mergeResult.ok, false);
+    assert.equal(explicitFalseRes.mergeResult.partialMergeBlocked, true);
+    assert.equal(explicitFalseRes.snapshot.partialMergeFinalized, false);
+    assert.equal(explicitFalseRes.snapshot.canRetryLive, true);
+
+    // Non-boolean truthy values ("false", 1) must be rejected and must not apply files, remove worktrees, or disable retry
+    for (const invalidValue of ["false", 1]) {
+      await assert.rejects(
+        () => mergeMagpieSwarmWorktrees(swarmId, env, { allowPartialFinalize: invalidValue }),
+        /'allowPartialFinalize' must be a boolean/i,
+      );
+      assert.equal(fs.existsSync(path.join(repoDir, "a.txt")), false);
+      assert.equal(fs.existsSync(path.join(repoDir, "b.txt")), false);
+      assert.equal(fs.existsSync(wA.worktreePath), true);
+      assert.equal(fs.existsSync(wB.worktreePath), true);
+      const unchangedSnap = await getMagpieSwarmSnapshot(swarmId, env);
+      assert.equal(unchangedSnap.partialMergeFinalized, false);
+      assert.equal(unchangedSnap.canRetryLive, true);
+    }
+
+    // Explicitly finalize partial merge with literal true
     const { snapshot: finalizedSnap, mergeResult } = await mergeMagpieSwarmWorktrees(swarmId, env, {
       allowPartialFinalize: true,
     });
@@ -463,7 +491,7 @@ test("explicit allowPartialFinalize merges completed workers, persists partialMe
   }
 });
 
-test("MCP magpie_swarm_control merge exposes partial merge block and forwards allowPartialFinalize", async () => {
+test("MCP merge entry points strictly validate allowPartialFinalize (omitted, false, 'false', 1, true)", async () => {
   const { tmpRoot, repoDir, dataDir } = await initTempGitRepo("magpie-partial-dag-mcp-");
   const state = { failC: true, cWrote: false, dReadOutputs: [] };
   const gateway = await startScriptedMockGateway(createFourWorkerDagHandler(state));
@@ -478,7 +506,7 @@ test("MCP magpie_swarm_control merge exposes partial merge block and forwards al
       MAGPIE_API_KEY: "test-key",
     };
 
-    const { swarmId } = await startMagpieSwarm(
+    const { swarmId, snapshot: failedSnap } = await startMagpieSwarm(
       {
         title: "MCP Partial Finalize Test",
         workspaceRoot: repoDir,
@@ -496,8 +524,12 @@ test("MCP magpie_swarm_control merge exposes partial merge block and forwards al
       },
       env,
     );
+    const wA = failedSnap.workers.find((w) => w.name === "A");
+    assert.ok(wA?.worktreePath && fs.existsSync(wA.worktreePath));
 
     const server = new MagpieMcpServer();
+
+    // Omitted allowPartialFinalize blocks cleanly
     const blockedRes = await server.handleToolCall("magpie_swarm_control", {
       action: "merge",
       swarmId,
@@ -506,14 +538,61 @@ test("MCP magpie_swarm_control merge exposes partial merge block and forwards al
     assert.equal(blockedRes.structuredContent?.mergeResult?.partialMergeBlocked, true);
     assert.match(blockedRes.text, /Partial merge blocked/i);
     assert.match(blockedRes.text, /allowPartialFinalize/i);
+    assert.equal(fs.existsSync(path.join(repoDir, "a.txt")), false);
+    assert.equal(fs.existsSync(wA.worktreePath), true);
 
+    // Literal false blocks cleanly
+    const falseRes = await server.handleToolCall("magpie_ui_merge_worktrees", {
+      swarmId,
+      allowPartialFinalize: false,
+    });
+    assert.equal(falseRes.structuredContent?.mergeResult?.ok, false);
+    assert.equal(falseRes.structuredContent?.mergeResult?.partialMergeBlocked, true);
+    assert.equal(falseRes.structuredContent?.swarm?.partialMergeFinalized, false);
+    assert.equal(falseRes.structuredContent?.swarm?.canRetryLive, true);
+    assert.equal(fs.existsSync(path.join(repoDir, "a.txt")), false);
+    assert.equal(fs.existsSync(wA.worktreePath), true);
+
+    // Non-boolean truthy values ("false", 1) must reject at both MCP entry points without mutating repo/worktrees/retryability
+    for (const invalidValue of ["false", 1]) {
+      await assert.rejects(
+        () =>
+          server.handleToolCall("magpie_swarm_control", {
+            action: "merge",
+            swarmId,
+            allowPartialFinalize: invalidValue,
+          }),
+        /'allowPartialFinalize' must be a boolean/i,
+      );
+      await assert.rejects(
+        () =>
+          server.handleToolCall("magpie_ui_merge_worktrees", {
+            swarmId,
+            allowPartialFinalize: invalidValue,
+          }),
+        /'allowPartialFinalize' must be a boolean/i,
+      );
+      assert.equal(fs.existsSync(path.join(repoDir, "a.txt")), false);
+      assert.equal(fs.existsSync(wA.worktreePath), true);
+      const unchangedSnap = await getMagpieSwarmSnapshot(swarmId, env);
+      assert.equal(unchangedSnap.partialMergeFinalized, false);
+      assert.equal(unchangedSnap.canRetryLive, true);
+    }
+
+    // Only literal true opts into irreversible partial finalization
     const finalizedRes = await server.handleToolCall("magpie_ui_merge_worktrees", {
       swarmId,
       allowPartialFinalize: true,
     });
     assert.equal(finalizedRes.structuredContent?.mergeResult?.ok, true);
     assert.equal(finalizedRes.structuredContent?.swarm?.partialMergeFinalized, true);
+    assert.equal(finalizedRes.structuredContent?.swarm?.canRetryLive, false);
     assert.equal(await fsp.readFile(path.join(repoDir, "a.txt"), "utf8"), "from-A\n");
+    assert.equal(fs.existsSync(wA.worktreePath), false);
+    await assert.rejects(
+      () => retryFailedWorkers(swarmId, {}, env),
+      /finalized partial merge already merged and cleaned up upstream worktrees/i,
+    );
   } finally {
     if (prevPluginData === undefined) delete process.env.PLUGIN_DATA;
     else process.env.PLUGIN_DATA = prevPluginData;

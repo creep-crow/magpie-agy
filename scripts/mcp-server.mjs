@@ -128,6 +128,14 @@ function normalizeOptionalWorkerFilterArg(rawWorkers) {
   throw new Error("'workers' must be a non-empty array of worker names (omit 'workers' to target all workers).");
 }
 
+function normalizeOptionalBooleanArg(rawValue, fieldName) {
+  if (rawValue === undefined) return undefined;
+  if (typeof rawValue !== "boolean") {
+    throw new Error(`'${fieldName}' must be a boolean (true or false).`);
+  }
+  return rawValue;
+}
+
 function normalizeObjectArrayArg(val, fieldName) {
   if (Array.isArray(val)) return val;
   if (typeof val === "string" && val.trim().startsWith("[")) {
@@ -1930,8 +1938,7 @@ class MagpieMcpServer {
 
   async #mergeSwarmWorktrees(swarmId, args = {}) {
     const workers = normalizeOptionalWorkerFilterArg(args.workers);
-    const allowPartialFinalize =
-      args.allowPartialFinalize !== undefined ? Boolean(args.allowPartialFinalize) : undefined;
+    const allowPartialFinalize = normalizeOptionalBooleanArg(args.allowPartialFinalize, "allowPartialFinalize");
     const mergeOptions = {
       ...(workers !== undefined ? { workers } : {}),
       ...(allowPartialFinalize !== undefined ? { allowPartialFinalize } : {}),

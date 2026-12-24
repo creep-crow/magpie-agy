@@ -2723,6 +2723,14 @@ function normalizeWorkerNameFilter(rawWorkers) {
   return names;
 }
 
+function normalizeAllowPartialFinalizeOption(rawValue) {
+  if (rawValue === undefined) return false;
+  if (typeof rawValue !== "boolean") {
+    throw new Error("'allowPartialFinalize' must be a boolean (true or false).");
+  }
+  return rawValue === true;
+}
+
 function getMergedWorkerNameSet(runtimeOrSnapshot) {
   const merged = new Set();
   for (const w of runtimeOrSnapshot?.workers || []) {
@@ -2820,7 +2828,7 @@ async function performWorktreeMerge(runtimeOrSnapshot, env = process.env, option
   const allWorkers = Array.isArray(runtimeOrSnapshot.workers) ? runtimeOrSnapshot.workers : [];
   const allWorkerByName = new Map(allWorkers.map((w) => [w.name, w]));
   const requestedNames = normalizeWorkerNameFilter(options?.workers);
-  const allowPartialFinalize = Boolean(options?.allowPartialFinalize);
+  const allowPartialFinalize = normalizeAllowPartialFinalizeOption(options?.allowPartialFinalize);
 
   if (requestedNames) {
     const unknown = requestedNames.filter((name) => !allWorkerByName.has(name));
@@ -4519,12 +4527,15 @@ export async function previewMagpieSwarmWorktrees(swarmId, env = process.env, op
 export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env, options = {}) {
   const safeId = sanitizeSwarmId(swarmId);
   const dataDir = resolveDataDir(env);
+  // Validate partial-finalize consent at entry; any in-flight merge coalescing must key on this consent.
+  const allowPartialFinalize = normalizeAllowPartialFinalizeOption(options?.allowPartialFinalize);
+  const normalizedOptions = { ...options, allowPartialFinalize };
   const active = activeSwarms.get(safeId);
   const live = active && active.dataDir === dataDir ? active : getRecentRecoverableRuntime(dataDir, safeId);
 
   if (live) {
     assertSwarmNotRunningForWorktreeMutation(live, safeId, "merge");
-    const mergeResult = await performWorktreeMerge(live, env, options);
+    const mergeResult = await performWorktreeMerge(live, env, normalizedOptions);
     const snap = buildSnapshot(live);
     if (live.status !== "running") {
       updateRecentTerminalSnapshotIfCached(dataDir, snap);
@@ -4540,7 +4551,7 @@ export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env, opti
     throw new Error(`Swarm "${safeId}" not found.`);
   }
   assertSwarmNotRunningForWorktreeMutation(diskSnap, safeId, "merge");
-  const mergeResult = await performWorktreeMerge(diskSnap, env, options);
+  const mergeResult = await performWorktreeMerge(diskSnap, env, normalizedOptions);
   return {
     snapshot: diskSnap,
     mergeResult,

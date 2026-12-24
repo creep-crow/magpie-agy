@@ -2920,6 +2920,11 @@ function getMergedWorkerNameSet(runtimeOrSnapshot) {
 
 function assertSwarmNotRunningForWorktreeMutation(target, safeId, actionLabel) {
   if (!target || typeof target !== "object") return;
+  if (target._retryInProgress) {
+    throw new Error(
+      `Cannot ${actionLabel} worktrees while swarm "${safeId}" has a retry in progress. Stop the swarm first.`,
+    );
+  }
   if (target.status === "running") {
     const ownerPid = target.ownerPid;
     const foreignAlive =
@@ -4793,7 +4798,19 @@ export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env, opti
 
   if (live) {
     assertSwarmNotRunningForWorktreeMutation(live, safeId, "merge");
-    const mergeResult = await performWorktreeMerge(live, env, options);
+    const liveDataDir = live.dataDir || dataDir;
+    const liveSwarmFilePath = live.filePath || getSwarmFilePath(safeId, env);
+    const { mergeResult } = await runSerializedWorktreeMerge({
+      dataDir: liveDataDir,
+      swarmId: safeId,
+      swarmFilePath: liveSwarmFilePath,
+      workersKey,
+      execute: async () => {
+        assertSwarmNotRunningForWorktreeMutation(live, safeId, "merge");
+        const result = await performWorktreeMergeUnlocked(live, env, options);
+        return { mergeResult: result };
+      },
+    });
     const snap = buildSnapshot(live);
     if (live.status !== "running") {
       updateRecentTerminalSnapshotIfCached(dataDir, snap);
@@ -4821,6 +4838,14 @@ export async function mergeMagpieSwarmWorktrees(swarmId, env = process.env, opti
     swarmFilePath,
     workersKey,
     execute: async () => {
+      const currentActive = activeSwarms.get(safeId);
+      const currentLive =
+        currentActive && currentActive.dataDir === dataDir
+          ? currentActive
+          : getRecentRecoverableRuntime(dataDir, safeId);
+      if (currentLive) {
+        assertSwarmNotRunningForWorktreeMutation(currentLive, safeId, "merge");
+      }
       const freshDiskSnap = await readSnapshotFromDisk(safeId, env);
       if (!freshDiskSnap) {
         throw new Error(`Swarm "${safeId}" not found.`);

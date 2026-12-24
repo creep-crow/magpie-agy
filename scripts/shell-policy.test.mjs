@@ -594,3 +594,28 @@ test("swarm snapshots persist top-level and per-worker allowedCommands/deniedCom
   assert.throws(() => assertOptionalCommandList("npm test", "allowedCommands"), /must be an array of strings/);
   assert.throws(() => assertOptionalCommandList([123], "deniedCommands"), /must be a string/);
 });
+
+test("shell-policy.mjs executes cleanly when global process is undefined (browser bundle safety)", async () => {
+  const vm = await import("node:vm");
+  const source = await fsp.readFile(new URL("./shell-policy.mjs", import.meta.url), "utf8");
+  const transformed =
+    source.replace(/^export\s+/gm, "") +
+    "\nglobalThis.__exports = { DEFAULT_DENIED_COMMANDS, resolveShellPolicy, evaluateShellPolicy };";
+  const sandbox = { globalThis: {} };
+  sandbox.globalThis = sandbox;
+  vm.runInNewContext(transformed, sandbox, { filename: "shell-policy-browser.mjs" });
+  const {
+    DEFAULT_DENIED_COMMANDS: browserDefaults,
+    resolveShellPolicy: browserResolve,
+    evaluateShellPolicy: browserEval,
+  } = sandbox.__exports;
+  assert.deepEqual(Array.from(browserDefaults), Array.from(DEFAULT_DENIED_COMMANDS));
+  const policy = browserResolve({ allowShell: false, allowedCommands: ["git status"] });
+  assert.equal(policy.platform, "linux");
+  assert.equal(browserEval("git status", policy, { purpose: "verify" }).allowed, true);
+  assert.equal(browserEval("npm test", policy, { purpose: "verify" }).reason, "not_in_allowlist");
+  assert.equal(
+    browserEval("rm -rf tmp", browserResolve({ allowShell: true }), { purpose: "verify" }).reason,
+    "denied_by_rule",
+  );
+});

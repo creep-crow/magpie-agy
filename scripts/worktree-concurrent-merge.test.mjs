@@ -442,9 +442,9 @@ test("cross-process concurrent mergeMagpieSwarmWorktrees serializes via sibling 
   }
 });
 
-test("mergeSwarmWorktrees preserves existing destPath on disk when op.srcPath is missing (ENOENT) while still rolling back earlier writes", async () => {
+test("mergeSwarmWorktrees stages source bytes before publishing and preserves concurrently created destPath when source vanishes right before copyFile", async () => {
   const { tmpRoot, repoDir, dataDir, baseCommit } = await initTempGitRepo("magpie-rollback-guard-");
-  const origLstat = fsp.lstat;
+  const origCopyFile = fsp.copyFile;
 
   try {
     const wt = await createWorkerWorktree({
@@ -465,22 +465,16 @@ test("mergeSwarmWorktrees preserves existing destPath on disk when op.srcPath is
     await fsp.writeFile(firstSrc, "first file content\n", "utf8");
     await fsp.writeFile(secondSrc, "second file content\n", "utf8");
 
-    // Simulate a race inside the apply loop right after `a-first.txt` has been copied:
-    // 1. lstat(secondDest) returns ENOENT (as if not yet on disk),
-    // 2. a concurrent merge writes `secondDest` and removes `secondSrc` before copyFile runs.
+    // Simulate a race right before copyFile reads `secondSrc` after `a-first.txt` has been published:
+    // concurrently create `b-raced.txt` in main and remove its source before copyFile executes.
     let raceInjected = false;
-    fsp.lstat = async (targetPath, ...rest) => {
-      if (!raceInjected && fs.existsSync(firstDest) && path.resolve(String(targetPath)) === path.resolve(secondDest)) {
+    fsp.copyFile = async (src, dest, ...rest) => {
+      if (!raceInjected && fs.existsSync(firstDest) && path.resolve(String(src)) === path.resolve(secondSrc)) {
         raceInjected = true;
-        try {
-          return await origLstat(targetPath, ...rest);
-        } catch (err) {
-          await fsp.writeFile(secondDest, "written by winning merge\n", "utf8");
-          await fsp.rm(secondSrc, { force: true });
-          throw err;
-        }
+        await fsp.writeFile(secondDest, "written by winning merge\n", "utf8");
+        await fsp.rm(secondSrc, { force: true });
       }
-      return origLstat(targetPath, ...rest);
+      return origCopyFile.call(fsp, src, dest, ...rest);
     };
 
     await assert.rejects(
@@ -508,11 +502,83 @@ test("mergeSwarmWorktrees preserves existing destPath on disk when op.srcPath is
     assert.equal(
       fs.existsSync(secondDest),
       true,
-      "expected existing destPath to be preserved when op.srcPath is missing",
+      "expected concurrently created destPath to be preserved when source vanishes before copyFile",
     );
     assert.equal(await fsp.readFile(secondDest, "utf8"), "written by winning merge\n");
   } finally {
-    fsp.lstat = origLstat;
+    fsp.copyFile = origCopyFile;
+    await fsp.rm(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+test("mergeSwarmWorktrees preserves concurrently created destPath when race hits right before publishing staged bytes", async () => {
+  const { tmpRoot, repoDir, dataDir, baseCommit } = await initTempGitRepo("magpie-publish-race-");
+  const origCopyFile = fsp.copyFile;
+
+  try {
+    const wt = await createWorkerWorktree({
+      workspaceRoot: repoDir,
+      swarmId: "swarm-publish-race",
+      workerName: "w1",
+      dataDir,
+      baseCommit,
+    });
+
+    const firstRel = "a-first.txt";
+    const secondRel = "nested/b-raced.txt";
+    const firstSrc = path.join(wt.worktreePath, firstRel);
+    const secondSrc = path.join(wt.worktreePath, secondRel);
+    const firstDest = path.join(repoDir, firstRel);
+    const secondDest = path.join(repoDir, secondRel);
+
+    await fsp.writeFile(firstSrc, "first file content\n", "utf8");
+    await fsp.mkdir(path.dirname(secondSrc), { recursive: true });
+    await fsp.writeFile(secondSrc, "second file content\n", "utf8");
+
+    // Simulate a race right before copyFile publishes staged bytes to `secondDest` (after staging
+    // and lstat(secondDest) === ENOENT have already succeeded): concurrently create `secondDest`
+    // in main and remove `secondSrc`.
+    let raceInjected = false;
+    fsp.copyFile = async (src, dest, ...rest) => {
+      if (!raceInjected && fs.existsSync(firstDest) && path.resolve(String(dest)) === path.resolve(secondDest)) {
+        raceInjected = true;
+        await fsp.mkdir(path.dirname(secondDest), { recursive: true });
+        await fsp.writeFile(secondDest, "written by winning merge\n", "utf8");
+        await fsp.rm(secondSrc, { force: true });
+      }
+      return origCopyFile.call(fsp, src, dest, ...rest);
+    };
+
+    await assert.rejects(
+      () =>
+        mergeSwarmWorktrees({
+          workspaceRoot: repoDir,
+          workers: [
+            {
+              name: "w1",
+              worktreePath: wt.worktreePath,
+              branch: wt.branch,
+              baseCommit: wt.baseCommit,
+              mainBaseCommit: baseCommit,
+              dependsOn: [],
+            },
+          ],
+        }),
+      (err) => err?.code === "EEXIST",
+    );
+
+    assert.equal(raceInjected, true);
+    // `a-first.txt` was written by this failing merge call and must be rolled back
+    assert.equal(fs.existsSync(firstDest), false, "expected earlier file written by failing merge to be rolled back");
+    // `nested/b-raced.txt` was never written by this call and must be preserved on disk
+    assert.equal(
+      fs.existsSync(secondDest),
+      true,
+      "expected concurrently created destPath to be preserved when publish fails with EEXIST",
+    );
+    assert.equal(await fsp.readFile(secondDest, "utf8"), "written by winning merge\n");
+  } finally {
+    fsp.copyFile = origCopyFile;
     await fsp.rm(tmpRoot, { recursive: true, force: true });
   }
 });

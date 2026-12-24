@@ -1682,11 +1682,25 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
   const rollbackEntries = [];
   let backupDir = null;
   let backupCounter = 0;
+  let stagingDir = null;
+  let stageCounter = 0;
   let preserveBackupDir = false;
 
   try {
     for (const op of plannedOperations) {
+      let stagedSrcPath = null;
+      if (op.action !== "deleted") {
+        // Stage source bytes BEFORE inspecting/mutating destPath or registering rollback
+        // so a missing/vanished source fails before touching repoRoot.
+        if (!stagingDir) {
+          stagingDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-merge-stage-"));
+        }
+        stagedSrcPath = path.join(stagingDir, `stage-${stageCounter++}`);
+        await fsp.copyFile(op.srcPath, stagedSrcPath);
+      }
+
       let prior = null;
+      let rollbackRegistered = false;
       try {
         const st = await fsp.lstat(op.destPath);
         if (st.isFile()) {
@@ -1695,7 +1709,7 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
           }
           const backupPath = path.join(backupDir, `bak-${backupCounter++}`);
           await fsp.copyFile(op.destPath, backupPath);
-          prior = { existed: true, rel: op.rel, destPath: op.destPath, backupPath, mode: st.mode };
+          prior = { existed: true, fileWritten: false, rel: op.rel, destPath: op.destPath, backupPath, mode: st.mode };
         } else {
           prior = { existed: true, skipRestore: true, rel: op.rel, destPath: op.destPath };
         }
@@ -1716,25 +1730,63 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
               }
             }
           }
-          prior = { existed: false, rel: op.rel, destPath: op.destPath, createdDirs };
+          prior = {
+            existed: false,
+            fileWritten: false,
+            skipRestore: op.action === "deleted",
+            rel: op.rel,
+            destPath: op.destPath,
+            createdDirs,
+          };
         } else {
           throw err;
         }
       }
 
-      if (op.action !== "deleted") {
-        await fsp.access(op.srcPath);
-      }
-
-      if (!prior.skipRestore) {
-        rollbackEntries.push(prior);
-      }
-
       if (op.action === "deleted") {
         await fsp.rm(op.destPath, { force: true });
+        if (!prior.skipRestore) {
+          rollbackEntries.push(prior);
+        }
       } else {
-        await fsp.mkdir(path.dirname(op.destPath), { recursive: true });
-        await fsp.copyFile(op.srcPath, op.destPath);
+        if (prior.createdDirs?.length > 0) {
+          await fsp.mkdir(path.dirname(op.destPath), { recursive: true });
+          if (!prior.skipRestore && !rollbackRegistered) {
+            rollbackEntries.push(prior);
+            rollbackRegistered = true;
+          }
+        }
+
+        const overwriteExisting = prior.existed && !prior.wasDirectory;
+        try {
+          if (overwriteExisting) {
+            await fsp.copyFile(stagedSrcPath, op.destPath);
+          } else {
+            await fsp.copyFile(stagedSrcPath, op.destPath, fs.constants.COPYFILE_EXCL);
+          }
+        } catch (copyErr) {
+          // If an existing regular file may have been partially truncated mid-write,
+          // ensure rollback restores its backup; open-time errors never modified destPath.
+          const openTimeCodes = new Set(["EACCES", "EPERM", "EISDIR", "ENOENT", "EEXIST", "ENOTDIR", "EROFS"]);
+          if (
+            overwriteExisting &&
+            !prior.skipRestore &&
+            !rollbackRegistered &&
+            !(copyErr && openTimeCodes.has(copyErr.code))
+          ) {
+            rollbackEntries.push(prior);
+            rollbackRegistered = true;
+          }
+          throw copyErr;
+        } finally {
+          await fsp.rm(stagedSrcPath, { force: true }).catch(() => {});
+        }
+
+        prior.fileWritten = true;
+        if (!prior.skipRestore && !rollbackRegistered) {
+          rollbackEntries.push(prior);
+          rollbackRegistered = true;
+        }
       }
       filesApplied.push(op.rel);
     }
@@ -1743,13 +1795,22 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
     for (let i = rollbackEntries.length - 1; i >= 0; i--) {
       const entry = rollbackEntries[i];
       try {
-        if (entry.existed) {
+        if (entry.wasDirectory) {
+          if (entry.fileWritten) {
+            await fsp.rm(entry.destPath, { force: true });
+          }
+          for (const dir of entry.removedDirs || []) {
+            await fsp.mkdir(dir, { recursive: true });
+          }
+        } else if (entry.existed) {
           await fsp.mkdir(path.dirname(entry.destPath), { recursive: true });
           await fsp.copyFile(entry.backupPath, entry.destPath);
           await fsp.chmod(entry.destPath, entry.mode).catch(() => {});
           await fsp.rm(entry.backupPath, { force: true }).catch(() => {});
         } else {
-          await fsp.rm(entry.destPath, { force: true });
+          if (entry.fileWritten) {
+            await fsp.rm(entry.destPath, { force: true });
+          }
           for (const dir of entry.createdDirs) {
             await fsp.rmdir(dir).catch(() => {});
           }
@@ -1761,7 +1822,7 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
         rollbackFailures.push({
           file: entry.rel,
           destPath: entry.destPath,
-          backupPath: entry.existed ? entry.backupPath : null,
+          backupPath: entry.existed && entry.backupPath ? entry.backupPath : null,
           error: rollbackErr instanceof Error ? rollbackErr.message : String(rollbackErr),
         });
       }
@@ -1789,6 +1850,9 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
     }
     throw applyErr;
   } finally {
+    if (stagingDir) {
+      await fsp.rm(stagingDir, { recursive: true, force: true }).catch(() => {});
+    }
     if (backupDir && !preserveBackupDir) {
       await fsp.rm(backupDir, { recursive: true, force: true }).catch(() => {});
     }

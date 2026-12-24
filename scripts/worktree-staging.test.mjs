@@ -1443,6 +1443,7 @@ test("fan-in createWorkerWorktree stages single-level and nested directory-to-fi
 test("mergeSwarmWorktrees preserves untracked files and rolls back replaced directories on mid-merge failure", async () => {
   const { repoDir, dataDir } = await initTempGitRepo("magpie-dir-to-file-rollback-");
   const worktrees = [];
+  const prevUmask = process.platform !== "win32" ? process.umask(0o022) : null;
 
   try {
     await fsp.mkdir(path.join(repoDir, "foo"), { recursive: true });
@@ -1464,10 +1465,16 @@ test("mergeSwarmWorktrees preserves untracked files and rolls back replaced dire
     await fsp.writeFile(path.join(wt.worktreePath, "empty-dir"), "new-file-empty-dir\n", "utf8");
     await fsp.writeFile(path.join(wt.worktreePath, "zzz"), "new-file-zzz\n", "utf8");
 
-    // In main repo: pre-existing empty directory at `empty-dir/`, plus non-empty directory `zzz/` with untracked file
+    // In main repo: pre-existing empty directory tree at `empty-dir/`, plus non-empty directory `zzz/` with untracked file
     await fsp.mkdir(path.join(repoDir, "empty-dir", "nested-empty"), { recursive: true });
     await fsp.mkdir(path.join(repoDir, "zzz"), { recursive: true });
     await fsp.writeFile(path.join(repoDir, "zzz", "keep-untracked.txt"), "do-not-delete\n", "utf8");
+
+    if (process.platform !== "win32") {
+      await fsp.chmod(path.join(repoDir, "foo"), 0o700);
+      await fsp.chmod(path.join(repoDir, "empty-dir"), 0o700);
+      await fsp.chmod(path.join(repoDir, "empty-dir", "nested-empty"), 0o750);
+    }
 
     await assert.rejects(
       () =>
@@ -1491,14 +1498,138 @@ test("mergeSwarmWorktrees preserves untracked files and rolls back replaced dire
     assert.equal((await fsp.lstat(path.join(repoDir, "zzz"))).isDirectory(), true);
     assert.equal(await fsp.readFile(path.join(repoDir, "zzz", "keep-untracked.txt"), "utf8"), "do-not-delete\n");
 
-    // Replaced `foo/` directory and deleted `foo/bar.txt` must be fully restored
-    assert.equal((await fsp.lstat(path.join(repoDir, "foo"))).isDirectory(), true);
+    // Replaced `foo/` directory and deleted `foo/bar.txt` must be fully restored with original directory mode
+    const fooStat = await fsp.lstat(path.join(repoDir, "foo"));
+    assert.equal(fooStat.isDirectory(), true);
     assert.equal(await fsp.readFile(path.join(repoDir, "foo", "bar.txt"), "utf8"), "original-bar\n");
 
-    // Replaced pre-existing empty directory tree at `empty-dir/` must be restored as directories
-    assert.equal((await fsp.lstat(path.join(repoDir, "empty-dir"))).isDirectory(), true);
-    assert.equal((await fsp.lstat(path.join(repoDir, "empty-dir", "nested-empty"))).isDirectory(), true);
+    // Replaced pre-existing empty directory tree at `empty-dir/` must be restored with original modes
+    const emptyDirStat = await fsp.lstat(path.join(repoDir, "empty-dir"));
+    const nestedEmptyStat = await fsp.lstat(path.join(repoDir, "empty-dir", "nested-empty"));
+    assert.equal(emptyDirStat.isDirectory(), true);
+    assert.equal(nestedEmptyStat.isDirectory(), true);
+
+    if (process.platform !== "win32") {
+      assert.equal(fooStat.mode & 0o777, 0o700);
+      assert.equal(emptyDirStat.mode & 0o777, 0o700);
+      assert.equal(nestedEmptyStat.mode & 0o777, 0o750);
+    }
   } finally {
+    if (prevUmask !== null) {
+      process.umask(prevUmask);
+    }
+    if (worktrees.length > 0) {
+      await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
+    }
+    await fsp.rm(repoDir, { recursive: true, force: true }).catch(() => {});
+    await fsp.rm(dataDir, { recursive: true, force: true }).catch(() => {});
+  }
+});
+
+test("mergeSwarmWorktrees restores nested directory modes on rollback when empty-dir removal fails partway through", async () => {
+  const { repoDir, dataDir } = await initTempGitRepo("magpie-dir-partial-rmdir-rollback-");
+  const worktrees = [];
+  const originalRmdir = fsp.rmdir;
+  const prevUmask = process.platform !== "win32" ? process.umask(0o022) : null;
+
+  try {
+    await fsp.mkdir(path.join(repoDir, "deep", "mid"), { recursive: true });
+    await fsp.writeFile(path.join(repoDir, "deep", "mid", "leaf.txt"), "original-leaf\n", "utf8");
+    runGitSync(["add", "."], repoDir);
+    runGitSync(["commit", "-m", "baseline deep/mid/leaf.txt"], repoDir);
+
+    const wt = await createWorkerWorktree({
+      swarmId: "swarm-partial-rmdir",
+      workerName: "worker",
+      workspaceRoot: repoDir,
+      dataDir,
+    });
+    worktrees.push(wt);
+
+    // Worker deletes `deep/mid/leaf.txt` and replaces both `deep/` and `empty-tree/` with regular files
+    await fsp.rm(path.join(wt.worktreePath, "deep"), { recursive: true, force: true });
+    await fsp.writeFile(path.join(wt.worktreePath, "deep"), "file-replacing-deep\n", "utf8");
+    await fsp.writeFile(path.join(wt.worktreePath, "empty-tree"), "file-replacing-empty-tree\n", "utf8");
+
+    // Pre-existing nested empty directory tree at `empty-tree/`
+    await fsp.mkdir(path.join(repoDir, "empty-tree", "a", "inner"), { recursive: true });
+    await fsp.mkdir(path.join(repoDir, "empty-tree", "b"), { recursive: true });
+
+    if (process.platform !== "win32") {
+      await fsp.chmod(path.join(repoDir, "deep", "mid"), 0o710);
+      await fsp.chmod(path.join(repoDir, "deep"), 0o700);
+      await fsp.chmod(path.join(repoDir, "empty-tree", "a", "inner"), 0o750);
+      await fsp.chmod(path.join(repoDir, "empty-tree", "a"), 0o710);
+      await fsp.chmod(path.join(repoDir, "empty-tree", "b"), 0o700);
+      await fsp.chmod(path.join(repoDir, "empty-tree"), 0o700);
+    }
+
+    // Let the first rmdir inside `empty-tree/` succeed, then fail the second rmdir inside `empty-tree/`
+    const emptyTreeRoot = path.resolve(path.join(repoDir, "empty-tree"));
+    let emptyTreeRmdirCount = 0;
+    fsp.rmdir = async (target, ...rest) => {
+      const resolved = path.resolve(String(target));
+      if (resolved === emptyTreeRoot || resolved.startsWith(`${emptyTreeRoot}${path.sep}`)) {
+        emptyTreeRmdirCount += 1;
+        if (emptyTreeRmdirCount === 2) {
+          const err = new Error(`EACCES: simulated partway rmdir failure at ${resolved}`);
+          err.code = "EACCES";
+          throw err;
+        }
+      }
+      return originalRmdir.call(fsp, target, ...rest);
+    };
+
+    await assert.rejects(
+      () =>
+        mergeSwarmWorktrees({
+          workspaceRoot: repoDir,
+          workers: [
+            {
+              name: "worker",
+              worktreePath: wt.worktreePath,
+              branch: wt.branch,
+              baseCommit: wt.baseCommit,
+              mainBaseCommit: wt.mainBaseCommit,
+              dependsOn: [],
+            },
+          ],
+        }),
+      (err) => err && err.code === "EACCES" && !err.rollbackFailures,
+    );
+
+    assert.equal(emptyTreeRmdirCount, 2);
+
+    // Pruned nested parent directories and deleted file must be fully restored with original modes
+    const deepStat = await fsp.lstat(path.join(repoDir, "deep"));
+    const midStat = await fsp.lstat(path.join(repoDir, "deep", "mid"));
+    assert.equal(deepStat.isDirectory(), true);
+    assert.equal(midStat.isDirectory(), true);
+    assert.equal(await fsp.readFile(path.join(repoDir, "deep", "mid", "leaf.txt"), "utf8"), "original-leaf\n");
+
+    // Partially removed nested empty directory tree must be fully restored with original modes
+    const emptyTreeStat = await fsp.lstat(path.join(repoDir, "empty-tree"));
+    const emptyAStat = await fsp.lstat(path.join(repoDir, "empty-tree", "a"));
+    const emptyInnerStat = await fsp.lstat(path.join(repoDir, "empty-tree", "a", "inner"));
+    const emptyBStat = await fsp.lstat(path.join(repoDir, "empty-tree", "b"));
+    assert.equal(emptyTreeStat.isDirectory(), true);
+    assert.equal(emptyAStat.isDirectory(), true);
+    assert.equal(emptyInnerStat.isDirectory(), true);
+    assert.equal(emptyBStat.isDirectory(), true);
+
+    if (process.platform !== "win32") {
+      assert.equal(deepStat.mode & 0o777, 0o700);
+      assert.equal(midStat.mode & 0o777, 0o710);
+      assert.equal(emptyTreeStat.mode & 0o777, 0o700);
+      assert.equal(emptyAStat.mode & 0o777, 0o710);
+      assert.equal(emptyInnerStat.mode & 0o777, 0o750);
+      assert.equal(emptyBStat.mode & 0o777, 0o700);
+    }
+  } finally {
+    fsp.rmdir = originalRmdir;
+    if (prevUmask !== null) {
+      process.umask(prevUmask);
+    }
     if (worktrees.length > 0) {
       await cleanupSwarmWorktrees({ workspaceRoot: repoDir, worktrees }).catch(() => {});
     }

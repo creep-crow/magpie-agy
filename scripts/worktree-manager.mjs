@@ -254,9 +254,24 @@ function compareWorktreeOperations(a, b) {
   return aPath.localeCompare(bPath);
 }
 
-async function pruneEmptyParentDirs(startDir, rootDir) {
+async function pruneEmptyParentDirs(startDir, rootDir, { onDirRemoved } = {}) {
+  const removedDirs = [];
   let dir = startDir;
   while (dir && dir !== rootDir && isSameOrInside(dir, rootDir)) {
+    let mode;
+    try {
+      const st = await fsp.lstat(dir);
+      if (!st.isDirectory()) break;
+      mode = st.mode & 0o7777;
+    } catch (err) {
+      if (err && err.code === "ENOENT") {
+        const parent = path.dirname(dir);
+        if (parent === dir) break;
+        dir = parent;
+        continue;
+      }
+      break;
+    }
     try {
       await fsp.rmdir(dir);
     } catch (err) {
@@ -268,13 +283,19 @@ async function pruneEmptyParentDirs(startDir, rootDir) {
       }
       break;
     }
+    const dirEntry = { path: dir, mode };
+    removedDirs.unshift(dirEntry);
+    if (typeof onDirRemoved === "function") {
+      onDirRemoved(dirEntry);
+    }
     const parent = path.dirname(dir);
     if (parent === dir) break;
     dir = parent;
   }
+  return removedDirs;
 }
 
-async function removeEmptyDirectoryTree(targetPath, rootDir) {
+async function removeEmptyDirectoryTree(targetPath, rootDir, { onDirRemoved } = {}) {
   if (!targetPath || targetPath === rootDir || !isSameOrInside(targetPath, rootDir)) {
     const err = new Error(`Refusing to remove directory outside root boundary: ${targetPath}`);
     err.code = "EPERM";
@@ -305,16 +326,36 @@ async function removeEmptyDirectoryTree(targetPath, rootDir) {
       }
       await collectEmptyDirs(childPath);
     }
-    dirsDeepestFirst.push(dirPath);
+    dirsDeepestFirst.push({ path: dirPath, mode: st.mode & 0o7777 });
   }
 
   await collectEmptyDirs(targetPath);
 
-  for (const dirPath of dirsDeepestFirst) {
-    await fsp.rmdir(dirPath);
+  const removedDirs = [];
+  for (const dirEntry of dirsDeepestFirst) {
+    await fsp.rmdir(dirEntry.path);
+    removedDirs.unshift(dirEntry);
+    if (typeof onDirRemoved === "function") {
+      onDirRemoved(dirEntry);
+    }
   }
 
-  return [...dirsDeepestFirst].reverse();
+  return removedDirs;
+}
+
+async function createDirsShallowestFirst(dirs) {
+  for (const dir of dirs || []) {
+    await fsp.mkdir(dir.path, { recursive: true });
+  }
+}
+
+async function restoreDirModesDeepestFirst(dirs) {
+  for (let i = (dirs?.length || 0) - 1; i >= 0; i--) {
+    const dir = dirs[i];
+    if (typeof dir?.mode === "number") {
+      await fsp.chmod(dir.path, dir.mode).catch(() => {});
+    }
+  }
 }
 
 /**
@@ -1787,18 +1828,34 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
 
   try {
     for (const op of plannedOperations) {
-      let prior = null;
+      let destStat = null;
       try {
-        const st = await fsp.lstat(op.destPath);
-        if (st.isFile()) {
+        destStat = await fsp.lstat(op.destPath);
+      } catch (err) {
+        if (err?.code !== "ENOENT") {
+          throw err;
+        }
+      }
+
+      let prior = null;
+      let priorPushed = false;
+      if (destStat) {
+        if (destStat.isFile()) {
           if (!backupDir) {
             backupDir = await fsp.mkdtemp(path.join(os.tmpdir(), "magpie-merge-backup-"));
           }
           const backupPath = path.join(backupDir, `bak-${backupCounter++}`);
           await fsp.copyFile(op.destPath, backupPath);
-          prior = { existed: true, rel: op.rel, destPath: op.destPath, backupPath, mode: st.mode };
-        } else if (st.isDirectory() && op.action !== "deleted") {
-          const removedDirs = await removeEmptyDirectoryTree(op.destPath, repoRoot);
+          prior = {
+            existed: true,
+            rel: op.rel,
+            destPath: op.destPath,
+            backupPath,
+            mode: destStat.mode,
+            removedDirs: [],
+          };
+        } else if (destStat.isDirectory() && op.action !== "deleted") {
+          const removedDirs = [];
           prior = {
             existed: true,
             wasDirectory: true,
@@ -1806,39 +1863,51 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
             destPath: op.destPath,
             removedDirs,
           };
+          await removeEmptyDirectoryTree(op.destPath, repoRoot, {
+            onDirRemoved(dirEntry) {
+              removedDirs.unshift(dirEntry);
+              if (!priorPushed) {
+                rollbackEntries.push(prior);
+                priorPushed = true;
+              }
+            },
+          });
         } else {
           prior = { existed: true, skipRestore: true, rel: op.rel, destPath: op.destPath };
         }
-      } catch (err) {
-        if (err && err.code === "ENOENT") {
-          const createdDirs = [];
-          if (op.action !== "deleted") {
-            let dir = path.dirname(op.destPath);
-            while (dir && dir !== repoRoot && isSameOrInside(dir, repoRoot)) {
-              try {
-                await fsp.access(dir);
-                break;
-              } catch {
-                createdDirs.push(dir);
-                const parent = path.dirname(dir);
-                if (parent === dir) break;
-                dir = parent;
-              }
+      } else {
+        const createdDirs = [];
+        if (op.action !== "deleted") {
+          let dir = path.dirname(op.destPath);
+          while (dir && dir !== repoRoot && isSameOrInside(dir, repoRoot)) {
+            try {
+              await fsp.access(dir);
+              break;
+            } catch {
+              createdDirs.push(dir);
+              const parent = path.dirname(dir);
+              if (parent === dir) break;
+              dir = parent;
             }
           }
-          prior = { existed: false, rel: op.rel, destPath: op.destPath, createdDirs };
-        } else {
-          throw err;
         }
+        prior = { existed: false, rel: op.rel, destPath: op.destPath, createdDirs, removedDirs: [] };
       }
 
-      if (!prior.skipRestore) {
+      if (!prior.skipRestore && !priorPushed) {
         rollbackEntries.push(prior);
+        priorPushed = true;
       }
 
       if (op.action === "deleted") {
         await fsp.rm(op.destPath, { force: true });
-        await pruneEmptyParentDirs(path.dirname(op.destPath), repoRoot);
+        await pruneEmptyParentDirs(path.dirname(op.destPath), repoRoot, {
+          onDirRemoved(dirEntry) {
+            if (prior.removedDirs) {
+              prior.removedDirs.unshift(dirEntry);
+            }
+          },
+        });
       } else {
         await fsp.mkdir(path.dirname(op.destPath), { recursive: true });
         await fsp.copyFile(op.srcPath, op.destPath);
@@ -1851,19 +1920,33 @@ export async function mergeSwarmWorktrees({ workspaceRoot, workers = [] }) {
       const entry = rollbackEntries[i];
       try {
         if (entry.wasDirectory) {
-          await fsp.rm(entry.destPath, { force: true });
-          for (const dir of entry.removedDirs || []) {
-            await fsp.mkdir(dir, { recursive: true });
+          try {
+            const currentStat = await fsp.lstat(entry.destPath);
+            if (!currentStat.isDirectory()) {
+              await fsp.rm(entry.destPath, { force: true });
+            }
+          } catch (statErr) {
+            if (statErr?.code !== "ENOENT") {
+              throw statErr;
+            }
           }
+          await createDirsShallowestFirst(entry.removedDirs);
+          await restoreDirModesDeepestFirst(entry.removedDirs);
         } else if (entry.existed) {
+          await createDirsShallowestFirst(entry.removedDirs);
           await fsp.mkdir(path.dirname(entry.destPath), { recursive: true });
           await fsp.copyFile(entry.backupPath, entry.destPath);
           await fsp.chmod(entry.destPath, entry.mode).catch(() => {});
           await fsp.rm(entry.backupPath, { force: true }).catch(() => {});
+          await restoreDirModesDeepestFirst(entry.removedDirs);
         } else {
           await fsp.rm(entry.destPath, { force: true });
           for (const dir of entry.createdDirs) {
             await fsp.rmdir(dir).catch(() => {});
+          }
+          if (entry.removedDirs?.length) {
+            await createDirsShallowestFirst(entry.removedDirs);
+            await restoreDirModesDeepestFirst(entry.removedDirs);
           }
         }
       } catch (rollbackErr) {
